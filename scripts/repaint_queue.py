@@ -2,17 +2,21 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import fcntl
+import hashlib
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import requests
 
 if __package__:
+    from .repaint_video import review
     from .repaint_inputs import select_source
 else:
+    from repaint_video import review
     from repaint_inputs import select_source
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,12 +54,12 @@ class Queue:
             raise ValueError("需要 HTTPS 平台地址")
         self.org = config["REPAINT_API_KEY"]
 
-    def request(self, path, method="GET", **kwargs):
+    def request(self, path, method="GET", *, content_type="image/png", **kwargs):
         headers = {"Authorization": f"Bearer {self.org}"}
         if method in {"PATCH", "POST"}:
             headers["X-Operator"] = "partner-studio"
         if method == "POST":
-            headers["Content-Type"] = "image/png"
+            headers["Content-Type"] = content_type
         response = requests.request(method, self.base + path, headers=headers,
                                     allow_redirects=False, timeout=(12, 120), **kwargs)
         if not 200 <= response.status_code < 300:
@@ -77,7 +81,7 @@ class Queue:
         while True:
             page = self.request(path, params=dict(params))
             yield from page["items"]
-            cursor = page["nextCursor"]
+            cursor = page.get("nextCursor")
             if cursor is None:
                 return
             if not cursor or cursor in seen:
@@ -126,7 +130,7 @@ class Queue:
                     run = task.get("runId")
                     if run and task.get("status") == 3 and (self.workdir(project, run) / "started").exists():
                         resume.append({**entry, "runId": run})
-        return {"scope": "organization", "pending": pending, "resume": resume}
+        return {"scope": "platform", "pending": pending, "resume": resume}
 
     @staticmethod
     def workdir(project, run=None):
@@ -139,6 +143,21 @@ class Queue:
     def detail(self, project):
         detail = self.request("/projects/" + quote(project, safe=""))
         return detail["repaintTask"] or {}
+
+    def task_inputs(self, project, run):
+        task = self.detail(project)
+        if task.get("runId") != run:
+            raise ValueError("本轮任务已变更，请重新取单")
+        items, skipped = [], []
+        for item in task["items"]:
+            if item["done"] is not False:
+                continue
+            if not (item.get("inputUrl") or "").strip():
+                skipped.append({"assetId": item["assetId"], "reason": "缺少任务原图"})
+                continue
+            items.append(item)
+        return {"projectId": project, "runId": run, "status": task["status"],
+                "total": len(items), "items": items, "skipped": skipped}
 
     @contextmanager
     def start(self, project, run):
@@ -179,24 +198,50 @@ class Queue:
         if item is None:
             raise ValueError("资产已移出本轮")
         if item["done"]:
+            if not item.get("variantId") or item["variantId"] != item.get("currentVariantId"):
+                raise ValueError("已交付项的回执和当前主图不一致，请核对平台记录")
             return {"done": True, "variantId": item["variantId"], "alreadyDelivered": True}
         if task["status"] != 3:
             raise ValueError("本轮尚未开工或已结束")
-        route = "/projects/{}/assets/{}".format(quote(project, safe=""), quote(asset, safe=""))
-        current = self.request(route)
-        if not ((current.get("primaryImage") or {}).get("url") or "").strip():
-            return {"assetId": asset, "done": False, "skipped": "missing-primary-image"}
+        route = "/repaint/projects/{}/runs/{}/assets/{}".format(
+            quote(project, safe=""), quote(run, safe=""), quote(asset, safe=""))
+        if not (item.get("inputUrl") or "").strip():
+            return {"assetId": asset, "done": False, "skipped": "missing-task-input"}
         if file.stat().st_size > 10 * 1024 * 1024:
             raise ValueError("回传文件超过 10 MiB")
         with file.open("rb") as stream:
-            if stream.read(8) != b"\x89PNG\r\n\x1a\n":
-                raise ValueError("回传文件须为 PNG")
+            signature = stream.read(12)
+            if signature.startswith(b"\x89PNG\r\n\x1a\n"):
+                content_type = "image/png"
+            elif signature.startswith(b"\xff\xd8\xff"):
+                content_type = "image/jpeg"
+            elif signature.startswith((b"GIF87a", b"GIF89a")):
+                content_type = "image/gif"
+            elif signature.startswith(b"RIFF") and signature[8:12] == b"WEBP":
+                content_type = "image/webp"
+            else:
+                raise ValueError("回传文件须为 PNG、JPEG、WebP 或 GIF")
+            stream.seek(0)
+            digest = hashlib.sha256(stream.read()).hexdigest()
             stream.seek(0)
             receipt = self.request(route + "/candidates", "POST",
-                                   params={"setAsPrimary": "true"}, data=stream)
+                                   params={"setAsPrimary": "true"}, data=stream, content_type=content_type)
         if not (receipt.get("done") is True and receipt.get("runId") == run
                 and receipt.get("assetId") == asset and receipt.get("variantId")):
             raise ValueError("回传结果需重新读取任务详情核对")
+        # Keep the server acknowledgement even if the verification GET loses its connection.
+        journal = self.workdir(project, run) / "upload-acks"
+        journal.mkdir(parents=True, exist_ok=True)
+        record = journal / (hashlib.sha256(asset.encode()).hexdigest() + ".json")
+        with tempfile.NamedTemporaryFile("w", dir=journal, delete=False) as ack:
+            json.dump({"assetId": asset, "sha256": digest, "receipt": receipt}, ack)
+        os.replace(ack.name, record)
+        verified = self.detail(project)
+        current = next((i for i in verified.get("items", []) if i["assetId"] == asset), {})
+        if (verified.get("runId") != run or current.get("done") is not True
+                or current.get("variantId") != receipt["variantId"]
+                or current.get("currentVariantId") != receipt["variantId"]):
+            raise ValueError("平台主图尚未核验，请回读任务项后再决定是否重试")
         return receipt
 
 
@@ -205,12 +250,19 @@ def main():
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("poll")
     commands.add_parser("task").add_argument("project")
+    inputs = commands.add_parser("task-inputs", help="读取本轮未完成项及平台提供的原图")
+    inputs.add_argument("project")
+    inputs.add_argument("run")
     assets = commands.add_parser("assets", help="按类型分页读取全集资产")
     assets.add_argument("project")
     assets.add_argument("--types", default="character,scene,prop", help="用逗号分隔资产类型")
     selection = assets.add_mutually_exclusive_group()
     selection.add_argument("--primary-only", action="store_true", help="只返回有定妆图 URL 的待选素材")
     selection.add_argument("--repaint-inputs", action="store_true", help="选择已定妆资产的 sourceImage 原图，列出跳过原因")
+    video = commands.add_parser("review-video", help="从接口获取分集原视频并按原图时间取核对帧")
+    for field in ("project", "run", "asset"):
+        video.add_argument(field)
+    video.add_argument("--whole-episode", action="store_true", help="均匀抽取全片画面")
     start = commands.add_parser("start", help="持有本轮独占锁至输入换行或关闭会话")
     start.add_argument("project")
     start.add_argument("run")
@@ -232,6 +284,10 @@ def main():
         return
     elif args.cmd == "task":
         result = queue.detail(args.project)
+    elif args.cmd == "task-inputs":
+        result = queue.task_inputs(args.project, args.run)
+    elif args.cmd == "review-video":
+        result = review(queue, args.project, args.run, args.asset, args.whole_episode)
     elif args.cmd == "assets":
         result = queue.assets(args.project, args.types.split(","), primary_only=args.primary_only,
                               repaint_inputs=args.repaint_inputs)
