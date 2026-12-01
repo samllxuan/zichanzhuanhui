@@ -24,3 +24,16 @@
 4. 结束时重新读取全量台账，核对每个允许类型的入选资产均有输出或明确的未交付原因。逐项核对原片文件、设定图相对路径、有效回执及生效主图；单独列出跳过或排除的资产。平台状态 2 仅表示平台轮次结束，全部入选资产完成核对后才报告整项目完成。
 
 交付 JSON 顶层记录 projectId、platformRunId、独立执行编号、assets、skipped。每条入选资产记录 assetId、type、episodeNumber、name、groupId、groupStatus、sourceImageUrl、inputVariantId（如有）、imagePath；人物额外记录 personId、castRole、roleSource 和 roleEvidence。已上传项补充 variantId、primaryImageUrl，并在本地回执记录图片 SHA-256。暂定项保留 groupEvidence，跳过或未交付项记录原因。同组资产共享同一个 imagePath。
+
+## 平台 Key 建组、拆组与结轮后补关联
+
+v1 对接文档第 7 节规定，两项写操作都在 `/api/open/v1` 下，通过平台 Key 和 `X-Operator` 鉴权，无需传 `runId`。
+
+| 操作 | 方法与相对路径 | 核验 |
+| --- | --- | --- |
+| 建组 | `POST /projects/{projectId}/asset-links`，正文为 `{"groups":[{"assetIds":["A","B"]}],"dryRun":true}`。预检通过后将 `dryRun` 改为 `false`。 | 核对 `linked`、`skipped`、`movedFrom` 和 `propagatedAssetIds`，再从各成员详情回读组号、成员和主图。 |
+| 移出成员 | `DELETE /projects/{projectId}/asset-links/{assetId}` | 回读该成员及原组其他成员。原组只剩一个成员时，对外显示为未关联。 |
+
+按第 7.0 节，状态 1 或 3 时，修改涉及尚未交付的清单成员可能返回 `409 REPAINT_LINK_CONFLICT`。按原清单和已核实的联动范围交付后再补关联。结轮后的关系变更保留既有主图、轮次快照和交付回执。
+
+2026-11-26 13:55（北京时间）在 14553 测试服实测。「测试1125-1」已结束轮次中的第 5、6 集「荒漠公路」预检、建组和拆组均返回 HTTP 200。建组后从两条资产分别回读，均属于同一组。测试结束时已拆回独立状态。全程核对了两条资产的主图版本、状态 2、原轮次 ID 及全部 65 项的成员快照和历史交付回执。网页 `/workflow` 先前返回的 401 仅适用于网页登录鉴权。

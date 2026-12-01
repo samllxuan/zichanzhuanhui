@@ -1,16 +1,29 @@
 """Resolve an asset's original episode via the API and export timestamped review frames."""
-import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlsplit
 
 import requests
+
+if __package__:
+    from .repaint_lock import acquire
+else:
+    from repaint_lock import acquire
+
+
+def video_tool(name):
+    if os.name == "nt" and not shutil.which(name) and os.environ.get("LOCALAPPDATA"):
+        link = Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "WinGet" / "Links" / (name + ".exe")
+        if link.is_file():
+            return str(link)
+    return name
 
 
 def frame_context(item):
@@ -86,7 +99,7 @@ def resolve(queue, project, run, asset):
 
 
 def probe(file):
-    raw = subprocess.check_output(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+    raw = subprocess.check_output([video_tool("ffprobe"), "-v", "error", "-protocol_whitelist", "file,pipe",
                                    "-select_streams", "v:0", "-show_entries", "stream=codec_type:format=duration",
                                    "-of", "json", str(file)], timeout=60)
     data = json.loads(raw)
@@ -111,7 +124,7 @@ def media_file(url, directory, episode=None):
     target = directory / (hashlib.sha256(identity.encode()).hexdigest() + ".video")
     legacy = directory / (hashlib.sha256(url.encode()).hexdigest() + ".video")
     with target.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        acquire(lock)
         if not target.exists() and legacy.is_file():
             os.link(legacy, target)
         if target.exists():
@@ -169,7 +182,7 @@ def review(queue, project, run, asset, whole_episode=False):
         dest = output / f"{ms:09d}ms.jpg"
         with tempfile.TemporaryDirectory(dir=output) as scratch:
             temp = Path(scratch) / "frame.jpg"
-            subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
+            subprocess.run([video_tool("ffmpeg"), "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
                             "-ss", f"{ms / 1000:.3f}", "-i", str(local), "-map", "0:v:0", "-frames:v", "1",
                             "-pix_fmt", "yuvj420p", "-threads", "1", "-q:v", "2", str(temp)], check=True, timeout=60)
             if temp.is_file() and temp.stat().st_size:

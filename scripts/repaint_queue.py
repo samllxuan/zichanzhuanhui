@@ -1,7 +1,6 @@
 """Read the live repaint queue and deliver locally generated images to a specific run."""
 import argparse
 from contextlib import ExitStack, contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -13,38 +12,61 @@ from urllib.parse import quote, urlsplit
 import requests
 
 if __package__:
+    from .repaint_lock import acquire
     from .repaint_video import review
     from .repaint_inputs import select_source
 else:
+    from repaint_lock import acquire
     from repaint_video import review
     from repaint_inputs import select_source
 
 ROOT = Path(__file__).resolve().parents[1]
-MAX_ACTIVE_PROJECTS = 2
+MAX_ACTIVE_PROJECTS = 5
 
 
 @contextmanager
 def project_slot():
     directory = ROOT / "runs" / ".repaint-slots"
     directory.mkdir(parents=True, exist_ok=True)
-    for index in range(MAX_ACTIVE_PROJECTS):
-        with (directory / f"{index}.lock").open("a") as slot:
-            try:
-                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                continue
-            yield True
-            return
-    yield False
+    with ExitStack() as lease:
+        # Serialize admission only. Existing workers can release their slots at any time.
+        with (directory / "admission.lock").open("a") as gate:
+            acquire(gate)
+            occupied = set()
+            for path in directory.glob("*.lock"):
+                if path.stem.isdecimal():
+                    with path.open("a+") as probe:
+                        try:
+                            acquire(probe, wait=False)
+                        except BlockingIOError:
+                            occupied.add(int(path.stem))
+            # Slots outside the new limit still count until their original workers finish.
+            available = len(occupied) < MAX_ACTIVE_PROJECTS
+            if available:
+                index = next(i for i in range(MAX_ACTIVE_PROJECTS) if i not in occupied)
+                slot = lease.enter_context((directory / f"{index}.lock").open("a"))
+                try:
+                    acquire(slot, wait=False)
+                except BlockingIOError:
+                    available = False
+        yield available
 
 
-def configuration():
+def configuration(environment="prod"):
+    files = {"prod": ".env", "test": ".env.test"}
+    config_file = ROOT / files[environment]
     values = {}
-    for line in (ROOT / ".env").read_text().splitlines():
+    for line in config_file.read_text(encoding="utf-8-sig").splitlines():
         if line.strip() and not line.lstrip().startswith("#") and "=" in line:
             name, value = line.split("=", 1)
             values[name.strip()] = value.strip().strip("\"'")
-    return {**values, **os.environ}
+    if environment == "prod":
+        values.update(os.environ)
+    for name in ("REPAINT_API_BASE_URL", "REPAINT_API_KEY"):
+        if not values.get(name, "").strip():
+            raise ValueError(f"{config_file.name} 缺少 {name}")
+    values["REPAINT_ENVIRONMENT"] = environment
+    return values
 
 
 class Queue:
@@ -53,6 +75,7 @@ class Queue:
         if urlsplit(self.base).scheme != "https":
             raise ValueError("需要 HTTPS 平台地址")
         self.org = config["REPAINT_API_KEY"]
+        self.runs_dir = ROOT / ("runs-test" if config.get("REPAINT_ENVIRONMENT") == "test" else "runs")
 
     def request(self, path, method="GET", *, content_type="image/png", **kwargs):
         headers = {"Authorization": f"Bearer {self.org}"}
@@ -132,13 +155,50 @@ class Queue:
                         resume.append({**entry, "runId": run})
         return {"scope": "platform", "pending": pending, "resume": resume}
 
-    @staticmethod
-    def workdir(project, run=None):
+    def workdir(self, project, run=None):
         for part in (project,) if run is None else (project, run):
             if not part or part in (".", "..") or Path(part).name != part:
                 raise ValueError("无效的项目或轮次编号")
-        folder = ROOT / "runs" / project / "auto"
+        folder = self.runs_dir / project / "auto"
         return folder if run is None else folder / run
+
+    def assignment_problem(self, project, run):
+        """Use the dispatch records for this environment, including earlier rounds."""
+        current = self.workdir(project, run) / "dispatch.json"
+        caller = os.environ.get("CODEX_THREAD_ID")
+        owners = set()
+        pending = False
+        for path in self.runs_dir.glob("*/auto/*/dispatch.json"):
+            record_project = path.parents[2].name
+            try:
+                record = json.loads(path.read_text(encoding="utf-8-sig"))
+                if not isinstance(record, dict):
+                    raise ValueError("invalid dispatch record")
+            except (OSError, ValueError):
+                if record_project == project:
+                    return {"reason": "invalid-dispatch", "projectId": project}
+                continue
+            owner = record.get("threadId")
+            if record_project == project:
+                if (record.get("projectId", project) != project
+                        or record.get("runId", path.parent.name) != path.parent.name
+                        or (owner is not None and not isinstance(owner, str))):
+                    return {"reason": "invalid-dispatch", "projectId": project}
+                if owner:
+                    owners.add(owner)
+                elif path == current:
+                    return {"reason": "dispatch-pending", "projectId": project}
+                else:
+                    pending = True
+            elif caller and caller == owner:
+                return {"reason": "thread-assigned-elsewhere", "assignedProjectId": record_project}
+        if len(owners) > 1:
+            return {"reason": "conflicting-dispatch", "projectId": project}
+        if pending and not owners:
+            return {"reason": "dispatch-pending", "projectId": project}
+        if owners and caller not in owners:
+            return {"reason": "wrong-thread", "projectId": project, "assignedThreadId": next(iter(owners))}
+        return None
 
     def detail(self, project):
         detail = self.request("/projects/" + quote(project, safe=""))
@@ -162,11 +222,15 @@ class Queue:
     @contextmanager
     def start(self, project, run):
         folder = self.workdir(project, run)
+        problem = self.assignment_problem(project, run)
+        if problem:
+            yield {"working": False, **problem}
+            return
         folder.mkdir(parents=True, exist_ok=True)
         with ExitStack() as stack:
             lock = stack.enter_context((folder / "worker.lock").open("a"))
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquire(lock, wait=False)
             except BlockingIOError:
                 yield {"working": False, "reason": "already-running"}
                 return
@@ -191,6 +255,9 @@ class Queue:
             yield {"working": True, "runId": run, "status": 3}
 
     def deliver(self, project, run, asset, file):
+        problem = self.assignment_problem(project, run)
+        if problem:
+            raise ValueError(json.dumps(problem, ensure_ascii=False))
         task = self.detail(project)
         if task.get("runId") != run:
             raise ValueError("本轮任务已变更，请重新取单")
@@ -247,6 +314,8 @@ class Queue:
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--env", choices=("prod", "test"), default="prod",
+                        help="选择平台环境，默认 prod（正式服）")
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("poll")
     commands.add_parser("task").add_argument("project")
@@ -271,7 +340,7 @@ def main():
         send.add_argument(field)
     send.add_argument("file", type=Path)
     args = parser.parse_args()
-    queue = Queue(configuration())
+    queue = Queue(configuration(args.env))
     if args.cmd == "poll":
         result = queue.pending()
     elif args.cmd == "start":

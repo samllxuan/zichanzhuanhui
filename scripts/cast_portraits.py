@@ -13,7 +13,8 @@ def make_board(files, output):
     columns = min(5, len(files))
     board = np.full((ceil(len(files) / columns) * 190, columns * 156, 3), 248, np.uint8)
     for i, path in enumerate(files):
-        image = cv2.imread(str(path))
+        encoded = np.frombuffer(path.read_bytes(), dtype=np.uint8)
+        image = cv2.imdecode(encoded, cv2.IMREAD_COLOR) if encoded.size else None
         if image is None:
             raise ValueError(f"无法读取设定图 {path}")
         portrait = image[:, :int(image.shape[1] * 0.40)].copy()
@@ -36,8 +37,10 @@ def make_board(files, output):
         x, y = (i % columns) * 156, (i // columns) * 190
         board[y:y+164, x:x+156] = crop
         cv2.putText(board, path.stem, (x+4, y+183), cv2.FONT_HERSHEY_SIMPLEX, .52, (40, 40, 40), 1)
-    if not cv2.imwrite(str(output), board):
+    ok, encoded_board = cv2.imencode(output.suffix, board)
+    if not ok:
         raise OSError(f"无法保存正脸对照 {output}")
+    output.write_bytes(encoded_board.tobytes())
 
 
 if __name__ == "__main__":
