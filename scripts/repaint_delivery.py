@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import time
+from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
@@ -82,7 +83,7 @@ def content_type(data):
     raise ValueError("回传文件须为 PNG、JPEG、WebP 或 GIF")
 
 
-def media_digest(url):
+def media_digest(url, *, max_bytes=MAX_BYTES):
     # Fetch original bytes without the platform credentials or implicit netrc auth.
     with requests.Session() as media:
         media.trust_env = False
@@ -101,7 +102,7 @@ def media_digest(url):
                 total = 0
                 for block in response.iter_content(65536):
                     total += len(block)
-                    if total > MAX_BYTES:
+                    if max_bytes is not None and total > max_bytes:
                         raise ValueError("平台主图超出成图大小范围")
                     digest.update(block)
                 return digest.hexdigest()
@@ -115,6 +116,16 @@ def member_ids(rows):
     if not all(isinstance(x, str) and x for x in ids) or len(set(ids)) != len(ids):
         raise ValueError("关联成员编号不完整或重复")
     return sorted(ids)
+
+
+def source_version(image):
+    image = image or {}
+    if image.get("variantId") or not image.get("url"):
+        return image.get("variantId")
+    parts = urlsplit(image["url"])
+    key = parse_qs(parts.query).get("key")
+    identity = json.dumps([parts.netloc, parts.path, key]) if key else image["url"]
+    return "url-sha256:" + hashlib.sha256(identity.encode()).hexdigest()
 
 
 def baseline(item, info):
@@ -131,14 +142,8 @@ def baseline(item, info):
     variants = [(c.get("variantId") or c.get("id")) if isinstance(c, dict) else c for c in candidates]
     if not all(isinstance(v, str) and v for v in variants):
         raise ValueError("无法核对候选图版本")
-    source = info.get("sourceImage") or {}
     primary = info.get("primaryImage") or {}
-    source_id = source.get("variantId")
-    if not source_id and source.get("url"):
-        parts = urlsplit(source["url"])
-        key = parse_qs(parts.query).get("key")
-        identity = json.dumps([parts.netloc, parts.path, key]) if key else source["url"]
-        source_id = "url-sha256:" + hashlib.sha256(identity.encode()).hexdigest()
+    source_id = source_version(info.get("sourceImage"))
     if not primary.get("variantId") or primary["variantId"] != item.get("currentVariantId") or not source_id:
         raise ValueError("当前主图或原图版本无法核对")
     return {"memberIds": members, "linkGroupId": info["linkGroupId"], "sourceVariantId": source_id,
@@ -211,22 +216,36 @@ def save_backoff(folder, delay):
         write_record(path, {"notBefore": max(previous, time.time() + delay)})
 
 
+@contextmanager
+def upload_lock(folder, asset):
+    lock = folder / "upload-locks" / record_name(asset).replace(".json", ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a+b") as lease:
+        acquire(lease)
+        yield
+
+
 def reconcile(queue, project, run, asset, file):
     folder = queue.workdir(project, run)
     name = record_name(asset)
     pending = folder / "upload-pending" / name
     verified = folder / "upload-verified" / name
     ack_path = folder / "upload-acks" / name
-    lock = folder / "upload-locks" / name.replace(".json", ".lock")
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with lock.open("a+b") as lease:
-        acquire(lease)
+    with upload_lock(folder, asset):
         path = pending if pending.exists() else verified
         state = read_record(path) if path.exists() else {}
         if state and (state["projectId"], state["runId"], state["assetId"]) != (project, run, asset):
             raise ValueError("本地回传记录归属不匹配")
         if state.get("notBefore", 0) > time.time():
             raise ValueError(f"本项按退避时间暂缓至 {state['notBefore']} (Unix)")
+        if (state.get("attempts") == 0 and "baseline" not in state and not ack_path.exists()
+                and not verified.exists() and state.get("file") != output_path(file, folder)):
+            # A transport error while reading inputs may leave a zero-POST journal.
+            # A newly approved input version can supersede it before any upload.
+            accepted = (folder.parents[1] / "pre-dispatch" / "artwork" / "accepted").resolve()
+            if (file.resolve().is_relative_to(accepted)
+                    and (folder / state["file"]).resolve().is_relative_to(accepted)):
+                state = {}
         try:
             return deliver_locked(queue, project, run, asset, file, state, pending, verified, ack_path)
         except (ValueError, OSError, RuntimeError, requests.RequestException) as exc:
@@ -262,6 +281,10 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
         item = next((i for i in task["items"] if i["assetId"] == asset), None)
         if not item or not isinstance(item.get("done"), bool):
             raise ValueError("资产已移出本轮或完成状态缺失")
+        if not item["done"]:
+            links = queue.dispatch_link_check(project, task)
+            if links and asset in links["conflicting"]:
+                raise ValueError("平台交付项覆盖了需要不同成图的资产，暂停该项回传")
         if item["done"] is False and not (item.get("inputUrl") or "").strip():
             if "baseline" in state or ack:
                 raise ValueError("已开始回传的任务原图缺失")
@@ -279,6 +302,8 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
         if (state and state["sha256"] != digest) or (ack and (ack.get("sha256") != digest
                 or ack.get("assetId") != asset or not check_receipt(ack.get("receipt"), asset, run))):
             raise ValueError("本地成图、上传记录或回执不匹配")
+        if not item["done"]:
+            queue.check_artwork_upload(project, task, item, file, digest)
         info = queue.request(asset_route)
         current = baseline(item, info)
         if "baseline" not in state:
@@ -414,6 +439,8 @@ def verify_uploads(queue, project, run):
             groups.setdefault(row["linkGroupId"], set()).add(key)
     opening = folder / "input-versions.json"
     versions = read_record(opening) if opening.exists() else {}
+    changes_path = folder / "post-run-links.json"
+    post_run = read_record(changes_path) if changes_path.exists() and task.get("status") == 2 else {}
     inputs = folder / "task-inputs.json"
     inputs_by_id = {}
     if inputs.exists():
@@ -421,7 +448,14 @@ def verify_uploads(queue, project, run):
         if snapshot.get("runId") != run or snapshot.get("projectId") != project:
             raise ValueError("开工清单与当前项目或轮次不符")
         inputs_by_id = {i["assetId"]: i for i in snapshot["items"]}
+    archive = folder / "pre-dispatch-links.json"
+    bound = read_record(archive) if archive.is_file() else {}
+    frozen = bound.get("dispatchedItems")
+    if frozen is not None and (bound.get("projectId") != project or bound.get("boundRunId") != run
+                               or bound.get("environment") != queue.environment):
+        raise ValueError("派单快照的项目、环境或轮次不符")
     issues = []
+    image_digests = {}
     for item in items:
         asset = item["assetId"]
         name = record_name(asset)
@@ -436,9 +470,31 @@ def verify_uploads(queue, project, run):
             path = folder / "upload-verified" / name
             group = row["linkGroupId"]
             members = member_ids(item["memberIds"])
+            if frozen is not None and frozen.get(asset) != members:
+                raise ValueError("代表项或成员与首次绑定的派单不一致")
             actual = groups[group] if group else {asset}
-            if actual != set(members):
+            expected_live = members
+            if asset in post_run:
+                change = post_run[asset]
+                if (group != change["after"]["linkGroupId"] or change["before"]["memberIds"] != members
+                        or change["after"]["primaryVariantId"] != item["variantId"]):
+                    raise ValueError("结轮后关联的回读记录与清单或主图不符")
+                expected_live = change["after"]["memberIds"]
+                group = change["before"]["linkGroupId"]
+            if actual != set(expected_live):
                 raise ValueError("实际关联成员与派单不一致")
+            for member in members:
+                if member == asset:
+                    continue
+                picture = assets[member].get("primaryImage") or {}
+                url = picture.get("url")
+                if not url or not picture.get("variantId"):
+                    raise ValueError(f"同组成员 {member} 缺少生效主图")
+                if url != row["primaryImage"].get("url"):
+                    if url not in image_digests:
+                        image_digests[url] = media_digest(url)
+                    if image_digests[url] != ack.get("sha256"):
+                        raise ValueError(f"同组成员 {member} 的生效主图与验收图不一致")
             if asset in inputs_by_id and members != member_ids(inputs_by_id[asset]["memberIds"]):
                 raise ValueError("派单成员与开工清单不一致")
             version = versions.get(asset, {})
@@ -451,12 +507,16 @@ def verify_uploads(queue, project, run):
                 raise ValueError("实际分组、成图摘要或回执与上传记录不一致")
             if not prior.get("capturedBeforeUpload") and not (opened and asset in inputs_by_id):
                 raise ValueError("缺少上传前的分组或成员记录")
-        except (ValueError, TypeError, KeyError, OSError) as exc:
-            issues.append({"assetId": asset, "reason": str(exc)})
+        except (ValueError, TypeError, KeyError, OSError, requests.RequestException) as exc:
+            issues.append({"assetId": asset, "reason": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)})
     total = len(items)
+    verified = total - len(issues)
+    if frozen is not None:
+        for asset in sorted(frozen.keys() - {i["assetId"] for i in items}):
+            issues.append({"assetId": asset, "reason": "结轮清单遗漏首次绑定的代表项"})
     complete = (not issues and detail.get("repaintStatus") == task.get("status") == 2
                 and task.get("done", total) == total and not next((folder / "upload-pending").glob("*.json"), None))
     result = {"projectId": project, "runId": run, "complete": complete, "total": total,
-              "verified": total - len(issues), "issues": issues}
+              "verified": verified, "issues": issues}
     write_record(folder / "upload-verification.json", result)
     return result

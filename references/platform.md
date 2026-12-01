@@ -1,18 +1,19 @@
 # 平台接口与交付
 
-本文采用测试服对接说明 2026-11-25（67f7cbe）。以工作区配置的 HTTPS API 根路径（含 /api/open/v1）和授权凭据访问平台。平台 API 使用 Authorization Bearer，请求写入带 X-Operator；下载平台返回的媒体 URL 时单独请求，不转发凭据。
+本文的测试服派单与修图接口以 2026-12-01 修订 2 为准。以工作区配置的 HTTPS API 根路径（含 /api/open/v1）和授权凭据访问平台。平台 API 使用 Authorization Bearer，写操作带 X-Operator。下载媒体时单独请求。
 
 | 请求（相对 API 根路径） | 用途 |
 | --- | --- |
 | GET /projects | 按游标遍历平台 Key 可见的各组织项目。repaintStatus 0 为未发起，1 为待领取，3 为处理中，2 为已转绘。 |
 | GET /projects/{projectId} | 核对项目、创作目标和 repaintTask 的 runId、status、交付信息。runId 由平台提供。派单原图为未完成任务项的 inputUrl。通过同一项的 assetId 回传，用项目详情该项的 done、variantId 和 currentVariantId 核验。 |
 | GET /repaint/projects/{projectId} | 直接取本轮清单。关联组使用清单中的代表 assetId 交付一次。 |
+| GET、POST /repaint/projects/{projectId}/runs | 测试服状态 0 时先 GET 预览，核对每个 linkGroupId、assetId、memberIds 和单项。向同一路径 POST 刚核验的 token，保存 runId 并回读项目详情。 |
 | GET /projects/{projectId}/episodes | 按 episodeId 或 episodeNumber 匹配分集。sourceVideo.url 是原片，sourceVideo.previewUrl 是转码预览。 |
 | PATCH /projects/{projectId} | 开工时提交 repaintStatus 为 3 和本轮 runId；核验响应中的 status 和 runId。 |
 | GET /projects/{projectId}/assets?types=character,scene,prop | 每页 limit=200，传回 nextCursor 直至为空。按 assetId 去重，读取 sourceImage、primaryImage。重复记录内容有变化时重新读取。 |
 | GET /projects/{projectId}/assets/{assetId} | 取角色详情、候选帧或原片视频等核对信息，上传前核对原片版本、当前主图和关联成员。 |
 | POST /repaint/projects/{projectId}/runs/{runId}/assets/{assetId}/candidates?setAsPrimary=true | 平台派单使用平台 Key，携带 X-Operator，按同一任务项上传 PNG。核对 done 为 true，variantId、currentVariantId 与回执一致。接口支持 PNG、JPEG、WebP、GIF，Content-Type 与实际内容匹配，单图上限 10 MiB。工作区定妆成品使用验收通过的无额外标注 PNG。映射文件的 imagePath、成品包和平台主图指向同一份图片内容。 |
-| POST /projects/{projectId}/assets/{assetId}/candidates?setAsPrimary=true | 仅供单独取得组织 Key 授权的普通资产操作。平台 Key 的派单使用上一行的轮次接口。 |
+| GET、POST /projects/{projectId}/assets/{assetId}/candidates | 测试服结轮后，使用平台 Key 修图前先 GET 保存 correctionToken、轮次、主图版本和成员。上传修正版设主图时携带原 X-Repaint-Correction-Token；409 时保留冲突供核对。普通派单走带 runId 的地址。 |
 
 先打开本项原图，与同一项的 description、character、scene、effectiveEra 一起核对目标和视觉特征。图文对照仍无法判断时取 episodeSourceVideo.url，复用本轮缓存的分集原片。refShot 是从 1 开始的原片镜号，refTime 是从片头起算的秒数，0 有效。先看参考时间前后的短片段，仍无法确认才扩大范围，记录实际采用时间。缺少来源时用分集接口按集匹配 sourceVideo.url，或补查资产详情。视频与图片下载均不转发平台 Key。链接过期后重新取详情刷新。最后一项成功后由平台自动切换到状态 2，回读项目清单和项目列表确认。
 
@@ -41,13 +42,15 @@
 
 ## 平台 Key 建组、拆组与结轮后补关联
 
-v1 对接文档第 7 节规定，两项写操作都在 `/api/open/v1` 下，通过平台 Key 和 `X-Operator` 鉴权，无需传 `runId`。
+关联写操作位于 `/api/open/v1` 下，使用平台 Key 和 `X-Operator`。派单前或结轮后使用下表的请求。修改待接单清单时，按下文另带当前 `runId`。
 
 | 操作 | 方法与相对路径 | 核验 |
 | --- | --- | --- |
 | 建组 | `POST /projects/{projectId}/asset-links`，正文为 `{"groups":[{"assetIds":["A","B"]}],"dryRun":true}`。预检通过后将 `dryRun` 改为 `false`。 | 核对 `linked`、`skipped`、`movedFrom` 和 `propagatedAssetIds`，再从各成员详情回读组号、成员和主图。 |
 | 移出成员 | `DELETE /projects/{projectId}/asset-links/{assetId}` | 回读该成员及原组其他成员。原组只剩一个成员时，对外显示为未关联。 |
 
-按第 7.0 节，状态 1 或 3 时，修改涉及尚未交付的清单成员可能返回 `409 REPAINT_LINK_CONFLICT`。按原清单和已核实的联动范围交付后再补关联。结轮后的关系变更保留既有主图、轮次快照和交付回执。
+平台根据分组生成交付清单，同组向代表资产交付一次。测试服平台 Key 文档第 5 节支持在状态 1、零交付时调用 `POST /projects/{projectId}/asset-links`，正文含当前 `runId`、`groups` 和 `dryRun`。每批最多 50 组，每组 2–200 个成员。先预检预计数量和成员，正式提交后从回执读取有效的 `runId`，供下一批或开工使用。响应丢失时用原 `runId` 和原批次重试。各成员保留既有主图。状态 3 的待交付成员仍冻结，结轮后可按授权补关联。见[派单前准备](schedule.md#派单前准备)。
 
-2026-11-26 13:55（北京时间）在 14553 测试服实测。「测试1125-1」已结束轮次中的第 5、6 集「荒漠公路」预检、建组和拆组均返回 HTTP 200。建组后从两条资产分别回读，均属于同一组。测试结束时已拆回独立状态。全程核对了两条资产的主图版本、状态 2、原轮次 ID 及全部 65 项的成员快照和历史交付回执。网页 `/workflow` 先前返回的 401 仅适用于网页登录鉴权。
+测试服全流程在关联回读后核对派单预览并自动创建轮次。`readyForDispatch` 表示关联已核验，`dispatch.runId` 对应已在平台回读的派单。组号、成员集合、单项或实际清单不符时暂停该项目的派单或开工。关联、派单和结轮修图的接口约定见[测试服文档](https://local.zhihuixing.cc:14553/api/open/guide/video?scope=repaint)。
+
+结轮后补关联时，在当前项目保存修改前后的成员与主图版本，并回读本轮的交付回执及数量。

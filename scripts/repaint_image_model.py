@@ -15,8 +15,11 @@ else:
 
 
 def image_digest(image):
+    digest = hashlib.sha256()
     with image.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def record_model(folder, image, *, tool, model=None, family=None, source=None, reference=None, requested=None):

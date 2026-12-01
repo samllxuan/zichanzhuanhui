@@ -9,6 +9,7 @@ import sqlite3
 import threading
 
 import requests
+from scripts.repaint_settings import review_receipt_url
 
 from .platform import CatalogLoading, is_replaced
 from .rework import pending_reviews
@@ -44,7 +45,7 @@ def prepare_batch(project, text, pictures, secret):
     ticket = batch_ticket(secret,batch)
     text += (f"\n\n重绘清单编号：{batch}\n回执通知凭证：{ticket}\n"
              "正式服的每张图回传后，核对当前主图与回执的 variantId。使用队列 deliver 或 resume-uploads 时"
-             "传 --review-ticket 和上述凭证。其他回传工具请向 https://re.divinlove.com/api/rework/receipt "
+             f"传 --review-ticket 和上述凭证。其他回传工具请向 {review_receipt_url()} "
              "发送 POST JSON（projectId、assetId、variantId），Authorization 使用 Bearer 加上述凭证。"
              "通知待重试时仅重发通知。")
     return batch, text, members

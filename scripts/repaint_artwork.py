@@ -1,0 +1,619 @@
+"""Prepare and approve group artwork independently of a platform delivery run."""
+import hashlib
+import json
+import os
+import re
+import tempfile
+import uuid
+from pathlib import Path
+from urllib.parse import quote
+
+import requests
+
+if __package__:
+    from .repaint_cleanup import read_record
+    from .repaint_delivery import (MAX_BYTES, PlatformError, content_type, media_digest, member_ids, record_name,
+                                   source_version, upload_lock, write_record)
+    from .repaint_inputs import project_brief, render_group_prompt, select_source
+    from .repaint_links import check_phase, intake_sources, plan_groups
+    from .repaint_lock import acquire
+else:
+    from repaint_cleanup import read_record
+    from repaint_delivery import (MAX_BYTES, PlatformError, content_type, media_digest, member_ids, record_name,
+                                  source_version, upload_lock, write_record)
+    from repaint_inputs import project_brief, render_group_prompt, select_source
+    from repaint_links import check_phase, intake_sources, plan_groups
+    from repaint_lock import acquire
+
+
+def artwork_folder(queue, project):
+    return queue.workdir(project).parent / "pre-dispatch" / "artwork"
+
+
+def drawing_paused(queue, project):
+    scope = artwork_folder(queue, project) / "scope.json"
+    if not scope.is_file():
+        return False
+    config = read_record(scope)
+    return config.get("projectId", project) != project or bool(config.get("hold"))
+
+
+def check_access(queue, project):
+    problem = queue.assignment_problem(project, "pre-dispatch")
+    if problem:
+        raise ValueError(f"项目执行窗口不匹配 {problem}")
+    if drawing_paused(queue, project):
+        raise ValueError("该项目的按组转绘已暂停")
+
+
+def digest_record(value):
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def check_face_review(folder, snapshot, approval):
+    human = any(m["type"] == "character" and (m.get("character") or {}).get("form")
+                not in ("非人形态", "非人形", "动物", "动物形态", "动物形", "animal") for m in snapshot["members"])
+    if not human:
+        return
+    review = approval.get("faceReview")
+    if (not isinstance(review, dict) or review.get("decision") != "approved"
+            or review.get("inputId") != approval["inputId"] or review.get("sha256") != approval["sha256"]
+            or not isinstance(review.get("observation"), str) or not review["observation"].strip()):
+        raise ValueError("缺少对应最终 PNG 的人物正脸目视验收记录")
+    faces = folder / "faces"
+    cast = read_record(faces / "cast.json")
+    person = review.get("personId")
+    assigned = cast.get("assetPersonIds")
+    portraits = cast.get("portraits")
+    if (not isinstance(person, str) or not person.strip()
+            or cast.get("projectId") != snapshot["projectId"] or cast.get("environment") != snapshot["environment"]
+            or not isinstance(assigned, dict) or any(assigned.get(m["assetId"]) != person for m in snapshot["members"])):
+        raise ValueError("本组成图的人物与本项目已登记的 personId 不一致")
+    ref = portraits.get(person) if isinstance(portraits, dict) else None
+    if not isinstance(ref, str) or not ref:
+        raise ValueError("本项目尚未登记该人物的正脸")
+    portrait = (faces / ref).resolve()
+    if (Path(ref).is_absolute() or not portrait.is_relative_to(faces.resolve()) or not portrait.is_file()
+            or hashlib.sha256(portrait.read_bytes()).hexdigest() != review.get("portraitSha256")):
+        raise ValueError("验收使用的正脸与该人物当前定脸不一致")
+
+
+def approved_image(folder, ids, key):
+    path = folder / "approvals" / (digest_record(ids) + ".json")
+    if not path.exists():
+        return None
+    approval = read_record(path)
+    digest = approval.get("sha256", "")
+    if (approval.get("inputId") != key or approval.get("memberIds") != ids
+            or not re.fullmatch("[0-9a-f]{64}", digest)):
+        return None
+    try:
+        check_face_review(folder, read_record(folder / "inputs" / (key + ".json")), approval)
+    except (KeyError, OSError, ValueError):
+        return None
+    file = folder / "accepted" / key / (digest + ".png")
+    if file.is_file() and hashlib.sha256(file.read_bytes()).hexdigest() == digest:
+        return str(file)
+    return None
+
+
+def verified_plan(queue, project):
+    folder = artwork_folder(queue, project).parent
+    receipt = folder / "latest.json"
+    if not receipt.is_file():
+        raise ValueError("请先将本地分组写回平台并回读")
+    record = read_record(receipt)
+    groups = plan_groups(record, project, queue.environment)
+    if record.get("verified") is not True:
+        raise ValueError("平台关联尚未核验通过")
+    scope_path = folder / "intake-scope.json"
+    if scope_path.is_file():
+        scope = read_record(scope_path)
+        if (scope.get("projectId") != project or scope.get("environment") != queue.environment
+                or "assetIds" not in scope or not scope.get("preparationId")
+                or scope["preparationId"] != record.get("preparationId")
+                or scope.get("afterRunId") != record.get("afterRunId")):
+            raise ValueError("本次盘点还没有对应的关联回执")
+    if (folder / "plan.json").is_file():
+        staged = read_record(folder / "plan.json")
+        if (sorted(plan_groups(staged, project, queue.environment)) != sorted(groups)
+                or staged.get("afterRunId") != record.get("afterRunId")):
+            raise ValueError("当前分组方案尚未核验")
+    return record, groups
+
+
+def plan_key(plan, project, environment):
+    groups = sorted(plan_groups(plan, project, environment))
+    return digest_record([environment, project, plan.get("afterRunId"), groups])
+
+
+def begin_preparation(queue, project):
+    """Register the intended delivery scope before reviewing any original frames."""
+    check_access(queue, project)
+    folder = artwork_folder(queue, project).parent
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "intake-scope.json"
+    route = "/projects/" + quote(project, safe="")
+    with (folder / "links.lock").open("a+") as lock:
+        acquire(lock)
+        prior = read_record(path) if path.is_file() else {}
+        if not path.exists():
+            write_record(path, {"projectId": project, "environment": queue.environment})
+        detail = queue.request(route)
+        after = (detail.get("repaintTask") or {}).get("runId") if detail.get("repaintStatus") == 2 else None
+        check_phase(queue, route, project, after)
+        scope = {"projectId": project, "environment": queue.environment, "afterRunId": after}
+        latest = folder / "latest.json"
+        receipt = read_record(latest) if latest.is_file() else {}
+        reusable = ("assetIds" in prior and prior.get("afterRunId") == after and prior.get("projectId") == project
+                    and prior.get("environment") == queue.environment
+                    and not (receipt.get("boundRunId") and receipt.get("preparationId") == prior.get("preparationId")))
+        scope["preparationId"] = (prior.get("preparationId") if reusable else None) or str(uuid.uuid4())
+        # Even a failure in the subsequent paginated read must leave the project
+        # registered. A partial inventory must never authorize a dispatch.
+        if scope["preparationId"] != prior.get("preparationId"):
+            (folder / "artwork" / "request.json").unlink(missing_ok=True)
+        write_record(path, scope)
+        inventory = queue.assets(project, repaint_inputs=True)
+        scope["assetIds"] = member_ids(inventory["items"])
+        scope["sourceVersions"] = intake_sources(inventory)
+        if reusable and (scope["assetIds"] != prior["assetIds"] or scope["sourceVersions"] != prior.get("sourceVersions")):
+            scope["preparationId"] = str(uuid.uuid4())
+            (folder / "artwork" / "request.json").unlink(missing_ok=True)
+        check_phase(queue, route, project, after)
+        write_record(path, scope)
+        return inventory
+
+
+def preparing_dispatch(queue, project):
+    folder = artwork_folder(queue, project)
+    return ((folder.parent / "intake-scope.json").is_file() or (folder / "request.json").is_file()
+            or (queue.workdir(project, "pre-dispatch") / "dispatch.json").is_file()
+            or bool(unfinished_regroup(queue, project)))
+
+
+def unfinished_regroup(queue, project):
+    journal = artwork_folder(queue, project).parent / "pending-links.json"
+    if journal.is_file():
+        state = read_record(journal)
+        if not state.get("complete"):
+            return state
+    return None
+
+
+def dispatch_problem(queue, project, task):
+    if task.get("status") not in (1, 3) or not preparing_dispatch(queue, project):
+        return None
+    if unfinished_regroup(queue, project):
+        return {"reason": "awaiting-verified-links", "detail": "待接单轮次正在改组，完成平台清单回读后再开工"}
+    folder = artwork_folder(queue, project).parent
+    run = task["runId"]
+    coverage = {}
+    try:
+        intake = folder / "intake-scope.json"
+        scope = read_record(intake) if intake.exists() else None
+        if scope is not None and "assetIds" not in scope:
+            raise ValueError("本次盘点尚未完成")
+        actual, seen = set(), set()
+        for row in task["items"]:
+            ids = member_ids(row["memberIds"])
+            if row["assetId"] not in ids or seen.intersection(ids):
+                raise ValueError("派单成员重复或缺少代表资产")
+            seen.update(ids)
+            actual.add(tuple(ids))
+        if scope is not None:
+            required = set(member_ids(scope["assetIds"]))
+            coverage = {"expectedAssets": len(required), "receivedAssets": len(seen),
+                        "missingMembers": sorted(required - seen)}
+        receipt, groups = verified_plan(queue, project)
+        previous = receipt.get("boundRunId")
+        if previous and previous != run:
+            report = queue.workdir(project, previous) / "upload-verification.json"
+            closed = read_record(report) if report.is_file() else {}
+            if (closed.get("complete") is True and closed.get("projectId") == project
+                    and closed.get("runId") == previous):
+                return None  # An unrelated later run has no open preparation.
+            raise ValueError("本次关联回执已用于另一张尚未核销的派单")
+        request = folder / "artwork" / "request.json"
+        if request.exists() and read_record(request)["planKey"] != plan_key(receipt, project, queue.environment):
+            raise ValueError("本次转绘请求与关联回执不一致")
+        dispatch = folder / "dispatch-request.json"
+        if dispatch.is_file():
+            saved = read_record(dispatch)
+            if saved.get("preparationId") == receipt.get("preparationId") and saved.get("planKey") == plan_key(receipt, project, queue.environment):
+                if saved.get("runId") not in (None, run):
+                    raise ValueError("原派单已被替换，请核对本次轮次")
+                delivered_to = {row["assetId"]: member_ids(row["memberIds"]) for row in task["items"]}
+                if delivered_to != saved["items"]:
+                    raise ValueError("实际派单代表项或成员与核验预览不一致")
+        planned = {a for group in groups for a in group}
+        required = set(member_ids(scope["assetIds"])) if scope is not None else planned
+        if not required or required - planned:
+            raise ValueError("关联方案没有覆盖本次待转绘资产")
+        expected = {tuple(group) for group in groups if required.intersection(group)}
+        expected_assets = {a for group in expected for a in group}
+        if actual != expected:
+            return {"reason": "dispatch-groups-mismatch", "detail": "派单清单与核验分组不一致",
+                    "expectedGroups": len(expected), "receivedItems": len(task["items"]),
+                    "missingMembers": sorted(expected_assets - seen), "unexpectedMembers": sorted(seen - expected_assets)}
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        return {"reason": "awaiting-verified-links", "detail": str(exc), **coverage}
+    return None
+
+
+def require_dispatch(queue, project, task):
+    problem = dispatch_problem(queue, project, task)
+    if problem:
+        raise ValueError(problem["detail"])
+
+
+def request_repaint(queue, project, plan, *, auto_dispatch=False):
+    check_access(queue, project)
+    folder = artwork_folder(queue, project)
+    key = plan_key(plan, project, queue.environment)
+    reserved = queue.workdir(project, "pre-dispatch") / "dispatch.json"
+    if (reserved.is_file() or auto_dispatch) and not (folder.parent / "intake-scope.json").exists():
+        begin_preparation(queue, project)
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with (folder.parent / "links.lock").open("a+") as lock:
+        acquire(lock)
+        check_phase(queue, "/projects/" + quote(project, safe=""), project, plan.get("afterRunId"))
+        write_record(folder.parent / "plan.json", plan)
+        intake = folder.parent / "intake-scope.json"
+        scope = read_record(intake) if intake.exists() else {}
+        write_record(folder / "request.json", {"planKey": key, "preparationId": scope.get("preparationId"),
+                                               "autoDispatch": auto_dispatch})
+
+
+def pending_artwork(queue, project):
+    folder = artwork_folder(queue, project)
+    request = folder / "request.json"
+    if not request.is_file() or drawing_paused(queue, project):
+        return None
+    receipt = folder.parent / "latest.json"
+    if not receipt.is_file():
+        return None
+    record = read_record(receipt)
+    if record.get("boundRunId"):
+        # Once bound, scheduling belongs to the run (including readback after closure).
+        return None
+    scope_path = folder.parent / "intake-scope.json"
+    required = None
+    if scope_path.is_file():
+        scope = read_record(scope_path)
+        if "assetIds" not in scope or scope.get("preparationId") != record.get("preparationId"):
+            return None
+        required = set(scope["assetIds"])
+    key = read_record(request)["planKey"]
+    if record.get("verified") is not True or key != plan_key(record, project, queue.environment):
+        return None
+    staged = folder.parent / "plan.json"
+    if staged.is_file() and key != plan_key(read_record(staged), project, queue.environment):
+        return None
+    manifest = folder / "worklist.json"
+    work = read_record(manifest) if manifest.is_file() else {}
+    total = sum(required is None or bool(required.intersection(g["assetIds"])) for g in record["groups"])
+    ready = 0
+    skipped = 0
+    if work.get("planKey") == key:
+        skipped = len(work.get("skipped", []))
+        for entry in work["items"]:
+            path = folder / "approvals" / (digest_record(entry["memberIds"]) + ".json")
+            if path.is_file():
+                approval = read_record(path)
+                if (approval.get("inputId") == entry["inputId"] and
+                        (folder / "accepted" / entry["inputId"] / (approval["sha256"] + ".png")).is_file()):
+                    try:
+                        check_face_review(folder, load_input(queue, project, entry["inputId"]), approval)
+                    except (KeyError, OSError, ValueError):
+                        continue
+                    ready += 1
+    if ready < total:
+        return {"totalGroups": total, "acceptedGroups": ready, "skippedGroups": skipped}
+    return None
+
+
+def group_snapshot(queue, project, ids, brief):
+    members, sources = [], {}
+    group_ids = set()
+    route = "/projects/" + quote(project, safe="") + "/assets/"
+    for asset in ids:
+        info = queue.request(route + quote(asset, safe=""))
+        actual = set(member_ids(info["linkGroupMembers"])) | {asset}
+        if info["assetId"] != asset or actual != set(ids) or (len(ids) > 1 and not info["linkGroupId"]):
+            raise ValueError("平台关联成员与归组方案不一致")
+        url, reason = select_source(info)
+        if reason:
+            raise ValueError(f"{asset} {reason}")
+        sources[asset] = url
+        group_ids.add(info["linkGroupId"] if len(ids) > 1 else None)
+        member = {k: info[k] for k in ("assetId", "type", "name", "description", "character", "scene",
+                  "prop", "episodeId", "episodeNumber", "episodeGenres", "refShot", "refTime", "era",
+                  "effectiveEra") if info.get(k) is not None}
+        member["sourceVariantId"] = source_version(info["sourceImage"])
+        members.append(member)
+    if len(group_ids) != 1 or len({m["type"] for m in members}) != 1:
+        raise ValueError("成员的组号或资产类型不一致")
+    return {"projectId": project, "environment": queue.environment, "linkGroupId": group_ids.pop(),
+            "projectBrief": brief, "members": members}, sources
+
+
+def preparation_brief(queue, project, detail, plan):
+    task = detail.get("repaintTask") or {}
+    run = task.get("runId")
+    if (run and task.get("status") in (1, 3) and run != plan.get("afterRunId")
+            and plan.get("boundRunId") in (None, run) and not dispatch_problem(queue, project, task)):
+        return project_brief(detail)
+    return project_brief(dict(detail, repaintTask=None))
+
+
+def group_inputs(queue, project):
+    check_access(queue, project)
+    plan, groups = verified_plan(queue, project)
+    detail = queue.request("/projects/" + quote(project, safe=""))
+    if detail.get("projectId") != project:
+        raise ValueError("平台返回了其他项目")
+    brief = preparation_brief(queue, project, detail, plan)
+    items, skipped = [], []
+    folder = artwork_folder(queue, project)
+    key = plan_key(plan, project, queue.environment)
+    intake = folder.parent / "intake-scope.json"
+    if intake.is_file():
+        required = set(read_record(intake)["assetIds"])
+        groups = [ids for ids in groups if required.intersection(ids)]
+    for ids in groups:
+        try:
+            snapshot, urls = group_snapshot(queue, project, ids, brief)
+        except ValueError as exc:
+            skipped.append({"memberIds": ids, "reason": str(exc)})
+            continue
+        input_id = digest_record(snapshot)
+        write_record(folder / "inputs" / (input_id + ".json"), snapshot)
+        items.append(dict(snapshot, inputId=input_id, memberIds=ids, sourceUrls=urls,
+                          acceptedImage=approved_image(folder, ids, input_id)))
+    write_record(folder / "worklist.json", {"planKey": key, "items": [
+        {"inputId": item["inputId"], "memberIds": item["memberIds"]} for item in items], "skipped": skipped})
+    return {"projectId": project, "total": len(items), "items": items, "skipped": skipped}
+
+
+def load_input(queue, project, key):
+    if not re.fullmatch("[0-9a-f]{64}", key):
+        raise ValueError("无效的取材编号")
+    snapshot = read_record(artwork_folder(queue, project) / "inputs" / (key + ".json"))
+    if (snapshot["projectId"] != project or snapshot["environment"] != queue.environment
+            or digest_record(snapshot) != key):
+        raise ValueError("转绘取材记录不匹配")
+    return snapshot
+
+
+def validate_input(queue, project, snapshot, detail, *, brief=None):
+    if detail.get("projectId") != project:
+        raise ValueError("平台返回了其他项目")
+    ids = member_ids(snapshot["members"])
+    folder = artwork_folder(queue, project).parent
+    for path in (folder / "latest.json", folder / "plan.json"):
+        if path.is_file() and ids not in plan_groups(read_record(path), project, queue.environment):
+            raise ValueError("转绘方案已调整该组的成员")
+    actual, sources = group_snapshot(queue, project, ids, project_brief(detail) if brief is None else brief)
+    if actual != snapshot:
+        raise ValueError("分组、原图版本或创作资料变化，请重新核对该组")
+    return sources
+
+
+def artwork_prompt(queue, project, key, design, reference_asset=None):
+    check_access(queue, project)
+    plan, _ = verified_plan(queue, project)
+    snapshot = load_input(queue, project, key)
+    detail = queue.request("/projects/" + quote(project, safe=""))
+    validate_input(queue, project, snapshot, detail, brief=preparation_brief(queue, project, detail, plan))
+    members = snapshot["members"]
+    selected = [m for m in members if m["assetId"] == reference_asset] if reference_asset is not None else members
+    if not selected:
+        raise ValueError("选用的参考资产不在该组")
+    prompt = render_group_prompt(snapshot["projectBrief"], selected, design)
+    path = artwork_folder(queue, project) / "prompts" / key / (digest_record(prompt) + ".json")
+    write_record(path, {"inputId": key, "referenceAssetId": selected[0]["assetId"] if len(selected) == 1 else None,
+                        "referenceAssetIds": member_ids(selected), "prompt": prompt})
+    return prompt
+
+
+def save_approval(queue, project, approval):
+    folder = artwork_folder(queue, project)
+    ids = approval["memberIds"]
+    path = folder / "approvals" / (digest_record(ids) + ".json")
+    # Order the local acceptance against start binding the dispatch. Release the
+    # plan lock before taking the upload lock, which also guards reconciliation.
+    with (folder.parent / "links.lock").open("a+") as lock:
+        acquire(lock)
+        plan, _ = verified_plan(queue, project)
+        run = plan.get("boundRunId")
+        work = queue.workdir(project, run)
+        archive = work / "pre-dispatch-links.json"
+        assigned = read_record(archive).get("dispatchedItems", {}) if run and archive.is_file() else {}
+        asset = next((rep for rep, group in assigned.items() if group == ids), None)
+        if asset is None:
+            write_record(path, approval)
+            return
+    with upload_lock(work, asset):
+        for log in ("upload-acks", "upload-verified", "upload-pending"):
+            record = work / log / record_name(asset)
+            if record.is_file():
+                state = read_record(record)
+                submitted = log != "upload-pending" or state.get("attempts") or state.get("readOnly")
+                if submitted and state.get("sha256") != approval["sha256"]:
+                    raise ValueError("已发起回传或已有回执，请保留原验收图并核对本轮回执")
+        write_record(path, approval)
+
+
+def accept_artwork(queue, project, key, file, face_review=None):
+    check_access(queue, project)
+    plan, _ = verified_plan(queue, project)
+    snapshot = load_input(queue, project, key)
+    detail = queue.request("/projects/" + quote(project, safe=""))
+    validate_input(queue, project, snapshot, detail, brief=preparation_brief(queue, project, detail, plan))
+    ids = member_ids(snapshot["members"])
+    with file.open("rb") as source:
+        data = source.read(MAX_BYTES + 1)
+    if content_type(data) != "image/png":
+        raise ValueError("验收成品须为 PNG")
+    digest = hashlib.sha256(data).hexdigest()
+    folder = artwork_folder(queue, project)
+    approval = {"inputId": key, "memberIds": ids, "sha256": digest}
+    if face_review is not None:
+        approval["faceReview"] = read_record(face_review)
+    check_face_review(folder, snapshot, approval)
+    directory = folder / "accepted" / key
+    directory.mkdir(parents=True, exist_ok=True)
+    out = directory / (digest + ".png")
+    tmp = tempfile.NamedTemporaryFile(dir=directory, delete=False)
+    temp_path = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        temp_path.replace(out)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    save_approval(queue, project, approval)
+    delivery = auto_deliver(queue, project, only_members=ids)
+    return {**approval, "delivery": delivery} if delivery is not None else approval
+
+
+def match_dispatch_input(queue, project, detail, item, key):
+    ids = member_ids(item["memberIds"])
+    expected = load_input(queue, project, key)
+    if member_ids(expected["members"]) != ids:
+        raise ValueError("取材记录与派单成员不一致")
+    sources = validate_input(queue, project, expected, detail)
+    # The dispatch can select a different frame from the current asset source.
+    asset = item["assetId"]
+    if (item["inputUrl"] != sources[asset] and
+            media_digest(item["inputUrl"], max_bytes=None) != media_digest(sources[asset], max_bytes=None)):
+        raise ValueError("派单原图与本组成图使用的原图不同")
+
+
+def dispatch_artwork(queue, project, detail, item):
+    folder = artwork_folder(queue, project)
+    ids = member_ids(item["memberIds"])
+    path = folder / "approvals" / (digest_record(ids) + ".json")
+    if not path.is_file():
+        return {}
+    try:
+        key = read_record(path)["inputId"]
+        match_dispatch_input(queue, project, detail, item, key)
+        file = approved_image(folder, ids, key)
+        if not file:
+            raise ValueError("本地验收成图缺失或摘要已变化")
+    except (FileNotFoundError, ValueError) as exc:
+        return {"preparationIssue": str(exc)}
+    return {"preparedImage": file}
+
+
+def check_artwork_upload(queue, project, task, item, file, digest):
+    folder = artwork_folder(queue, project)
+    file = file.resolve()
+    archived = queue.workdir(project, task["runId"]) / "pre-dispatch-links.json"
+    accepted_file = file.is_relative_to((folder / "accepted").resolve())
+    if not accepted_file and not (preparing_dispatch(queue, project) and archived.is_file()):
+        return  # Ordinary run-specific uploads use their original checks.
+    check_access(queue, project)
+    ids = member_ids(item["memberIds"])
+    if archived.is_file():
+        assigned = read_record(archived).get("dispatchedItems")
+        if assigned is not None and assigned.get(item["assetId"]) != ids:
+            raise ValueError("派单代表或成员与本轮首次绑定的清单不一致")
+    record = folder / "approvals" / (digest_record(ids) + ".json")
+    if not record.is_file():
+        raise ValueError("该派单成员组合尚无验收图")
+    approval = read_record(record)
+    key = approval.get("inputId", "")
+    if (approval.get("memberIds") != ids or approval.get("sha256") != digest
+            or not re.fullmatch("[0-9a-f]{64}", key)
+            or (accepted_file and file != (folder / "accepted" / key / (digest + ".png")).resolve())):
+        raise ValueError("成图与当前分组的验收记录不一致")
+    check_face_review(folder, load_input(queue, project, key), approval)
+    detail = queue.request("/projects/" + quote(project, safe=""))
+    active = detail.get("repaintTask") or {}
+    if active.get("runId") != task["runId"] or active.get("status") != 3:
+        raise ValueError("本轮已不在交付状态")
+    match_dispatch_input(queue, project, detail, item, key)
+
+
+def deliver_groups(queue, project, run):
+    check_access(queue, project)
+    task = queue.detail(project)
+    if task.get("runId") != run or task.get("status") not in (2, 3):
+        raise ValueError("请先按平台当前派单开工")
+    return deliver_approved(queue, project, task)
+
+
+def deliver_approved(queue, project, task, *, only_members=None, automatic=False, skip_pending=False):
+    run = task["runId"]
+    require_dispatch(queue, project, task)
+    folder = artwork_folder(queue, project)
+    delivered, skipped = [], []
+    done = 0
+    for item in task["items"]:
+        asset = item["assetId"]
+        ids = member_ids(item["memberIds"])
+        if only_members is not None and ids != only_members:
+            continue
+        if item["done"]:
+            done += 1
+            continue
+        if skip_pending and (queue.workdir(project, run) / "upload-pending" / record_name(asset)).exists():
+            continue
+        path = folder / "approvals" / (digest_record(ids) + ".json")
+        if not path.is_file():
+            if not automatic:
+                skipped.append({"assetId": asset, "reason": "该派单成员组合尚无验收图"})
+            continue
+        try:
+            approval = read_record(path)
+            key, digest = approval["inputId"], approval["sha256"]
+            if not all(isinstance(token, str) and re.fullmatch("[0-9a-f]{64}", token) for token in (key, digest)):
+                raise ValueError("成图验收记录无效")
+            receipt = queue.deliver(project, run, asset, folder / "accepted" / key / (digest + ".png"))
+        except (PlatformError, requests.RequestException) as exc:
+            if not automatic:
+                raise
+            skipped.append({"assetId": asset, "reason": str(exc) if isinstance(exc, PlatformError) else type(exc).__name__})
+            if isinstance(exc, PlatformError) and exc.status == 429:
+                break
+            continue
+        except (KeyError, ValueError, FileNotFoundError) as exc:
+            skipped.append({"assetId": asset, "reason": str(exc)})
+            continue
+        (delivered if receipt.get("done") else skipped).append(receipt)
+    return {"projectId": project, "runId": run, "alreadyDone": done, "delivered": delivered, "skipped": skipped}
+
+
+def auto_deliver(queue, project, run=None, *, only_members=None, skip_pending=False):
+    folder = artwork_folder(queue, project)
+    request = folder / "request.json"
+    if not request.is_file() or drawing_paused(queue, project):
+        return None
+    try:
+        # Re-read after persisting an approval or receiving the start acknowledgement.
+        task = queue.detail(project)
+        if task.get("status") != 3 or (run is not None and run != task.get("runId")):
+            return None
+        run = task["runId"]
+        work = queue.workdir(project, run)
+        archive = work / "pre-dispatch-links.json"
+        if not (work / "started").is_file() or not archive.is_file():
+            return None
+        plan, _ = verified_plan(queue, project)
+        bound = read_record(archive)
+        intent = read_record(request)
+        key = intent.get("planKey")
+        if (plan.get("boundRunId") != run or bound.get("boundRunId") != run or bound.get("verified") is not True
+                or plan.get("preparationId") != bound.get("preparationId")
+                or intent.get("preparationId", plan.get("preparationId")) != plan.get("preparationId")
+                or key != plan_key(bound, project, queue.environment) or key != plan_key(plan, project, queue.environment)):
+            return None
+        return deliver_approved(queue, project, task, only_members=only_members, automatic=True, skip_pending=skip_pending)
+    except (requests.RequestException, PlatformError, ValueError, OSError, KeyError) as exc:
+        return {"runId": run, "deferred": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)}

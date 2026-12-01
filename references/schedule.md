@@ -4,7 +4,7 @@
 
 ## 准备运行环境
 
-解包后将整个 skill 目录保存在工作区的 skills/ 下。队列脚本用自身所在 scripts 目录的上一级定位 .env 和 runs，正脸脚本同样从上一级定位 models。当前转绘工作区已具备工作区级 scripts；在新的专用工作区，将包内 scripts/ 下的 Python 文件放入工作区根目录的 scripts/ 后，从根目录运行下列命令。各次扫描与手动工作使用同一工作区，才能共享锁、输入快照和上传回执。
+解包后将整个 skill 目录保存在工作区的 skills/ 下。队列脚本用自身所在 scripts 目录的上一级定位 .env 和 runs，正脸脚本同样从上一级定位 models。当前转绘工作区已具备工作区级 scripts；在新的专用工作区，将包内整个 scripts/ 目录（含 `repaint-settings.ini`）放到工作区根目录后，从根目录运行下列命令。各次扫描与手动工作使用同一工作区，才能共享锁、输入快照和上传回执。
 
 队列使用 Python 3 和 requests，支持 Windows、macOS 和 Linux。在 Windows 的 Codex 桌面应用打开项目文件夹，使用项目虚拟环境的 `.venv\Scripts\python.exe -X utf8` 执行下文的 Python 命令。工作区根目录的 `.env` 保存正式服地址和 Key，`.env.test` 保存测试服地址和 Key。每套文件都配置 `REPAINT_API_BASE_URL`（HTTPS，含 `/api/open/v1`）和 `REPAINT_API_KEY`，凭据文件仅限当前用户读写。
 
@@ -13,9 +13,74 @@
 | 正式服（默认） | `python3 scripts/repaint_queue.py poll` | `runs/` |
 | 测试服 | `python3 scripts/repaint_queue.py --env test poll` | `runs-test/` |
 
+队列从 `scripts/repaint-settings.ini` 读取部署参数。`worker` 节指定共享并发上限与锁目录，各环境段指定凭据文件、运行目录、操作方标识和自动派单开关。正式服审核回执使用其 `review_receipt_url`。平台 Key 保存在独立的私有凭据文件中。
+
 `--env` 放在子命令前，同样适用于 `task`、`assets`、`start` 和 `deliver`。测试模式从 `.env.test` 同时读取地址与 Key。正式模式沿用原有进程环境变量覆盖配置的行为。
 
 生成阶段需要当前执行环境具有图像生成工具。正脸总览使用 OpenCV（含 FaceDetectorYN）与 NumPy，在工作区 models/yunet.onnx 放置 YuNet 模型。可使用项目已有虚拟环境，或取得[OpenCV Zoo 的 YuNet 模型](https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx)。
+
+## 派单前准备
+
+获得待派单项目 ID 或该项目的准备通知后，由项目执行窗口先盘点资产、看原图和剧情，按能否共用同一张定妆图归组。项目状态 0 时可准备首次派单。上轮状态 2 时可为下一轮准备，方案的 `afterRunId` 填入已结束轮次的实际 ID。状态 1 时清单已经生成。
+
+全剧自动关联从 `begin-preparation PROJECT_ID` 开始。该命令在读取原片前登记本次准备，返回入选资产和跳过原因，并保存本次应覆盖的资产 ID。测试服在子命令前加 `--env test`。测试服状态 0 的项目使用 `prepare-links PROJECT_ID PLAN.json --repaint` 时，执行窗口在关联核验通过后自动获取派单预览，核对平台组号、成员及单项，提交该预览的 token，回读正式清单。返回的 `dispatch.runId` 供本项目持锁开工。仅要求建组时省略 `--repaint`。正式服继续领取平台已发起的派单。
+
+若预览为空或分组有差异，按错误原因核对本项目的派单范围和关联，再由原专窗续跑。网络中断后，测试轮询的 `prepareDispatch` 由原专窗执行 `dispatch-prepared PROJECT_ID`。它从项目详情和已保存的 token 核对创建结果，已存在的轮次须与预览匹配。轮次被撤回或替换后，保留本次记录。将 `prepareInventory`、`prepareLinks`、`prepareDispatch`、`prepareArtwork` 和已派单的 `pending`、`resume` 按项目合并调度；`poll` 只读。
+
+在尚未派单、专窗已登记且方案待编写时，轮询在 `prepareInventory` 返回该项目，由原专窗接续盘点和看图归组。写关联前会复查入选成员及原图版本。取材后发生变化的项目须刷新盘点并复核受影响分组。为拆旧组纳入方案的范围外独立成员无需出图。已经授权出图的组若暂时缺素材，会保留在 `prepareArtwork` 的待核数量中。
+
+支持待接单改组的部署收到状态 1、零交付的新派单时，项目执行对话直接从这一轮的成员和原图开始本地归组。将项目、环境、原始 `runId` 和覆盖本轮成员的 `groups` 一起存入方案，然后执行 `prepare-links PROJECT_ID PLAN.json --repaint`。轮次外成员沿用原关联。命令向建组接口提交本轮 ID，每批最多 50 组，先预检再提交，以回执返回的 ID 处理下一批。全部通过后逐项回读代表、成员和原图及主图版本。按结果的 `dispatch.runId` 开工、出图和回传。同一项目继续使用已绑定的执行对话，窗口中断可使用原方案重试。
+
+如果平台已开工、有交付、轮次被其他操作替换，或改组接口不支持所需的拆分，按实际回执处理冲突。提前派单、出现单成员项或本机尚无归组记录本身都不构成撤单理由。对缺少应交成员的清单保留已做的本地盘点和分组，向用户报告具体差异。
+
+先按主 Skill [复核错并和漏并](../SKILL.md#写回关联前复核分组)，再把确认的成员归属保存到对应环境的 `runs-test/PROJECT_ID/pre-dispatch/plan.json` 或 `runs/PROJECT_ID/pre-dispatch/plan.json`。例如测试服方案为 `{"environment":"test","projectId":"PROJECT_ID","groups":[{"assetIds":["A","B"]},{"assetIds":["C"]}]}`。正式服环境值为 `prod`。单成员组表示该项应独立。拆旧组时，将整个旧组的成员归属一起列清，包括这次无需出图的成员。
+
+同一场景组出现多个不同的已知时段时，先对照各自原帧拆分需要不同照明的状态。若画面中固定灯光、窗外和布景都支持共用一张图，在该组的 `sharedLightingEvidence` 写明观察到的依据，供写回和核验时查看。
+
+测试服执行 `python3 scripts/repaint_queue.py --env test prepare-links PROJECT_ID PLAN.json`，把 `PLAN.json` 换为本次方案的实际路径。正式服省略 `--env test`。命令预检建组方案、提交变更、按需移出独立成员，最后回读成员、组号和主图版本。中断后用相同方案续跑，已符合的组直接回读。轮询的 `prepareLinks` 列出本机已登记、仍待准备的项目及其方案路径，调度窗口将其交给对应项目窗口处理。普通项目列表中的状态 0 本身不表示该项目已要求准备转绘。
+
+一个旧组要拆成多个共图组时，脚本保留旧组里最大的一部分，显式移出转往其他组的成员，再按方案重建这些组。网络中断后重新读取当前成员，只执行尚缺的操作。最终逐项核对平台成员、组号以及原主图版本。
+
+已获转绘授权时，回读返回 `verified: true` 即按组使用已核对的原图、项目和分集资料生成并验收。尚无轮次时，成图保存在项目的 `pre-dispatch/artwork/`，逐组记录平台组号、成员 ID、原图版本、提示词和成图摘要。独立项按自身资产 ID 记录。平台派单可与本地出图并行。回传时才需要有效的 `runId` 和清单代表项；按实际成员和原图版本匹配已验收图片，来源或造型有变化的组重新核对。
+
+在测试环境使用以下入口，正式环境省略 `--env test`。命令前缀均为 `python3 scripts/repaint_queue.py --env test`。
+
+1. 项目要求出图时，建组命令使用 `prepare-links PROJECT_ID PLAN.json --repaint` 登记转绘授权。建组核验通过后直接执行 `group-inputs PROJECT_ID`。轮次尚未发起且有未验收组时，`poll` 的 `prepareArtwork` 会提示原项目窗口续跑。仅要求建组时省略 `--repaint`。
+   从 `items` 取各组的 `inputId`、成员资料及 `sourceUrls`，使用各成员自己的原图看图设计。已有 `acceptedImage` 的组直接复用；`skipped` 中的组按原因复核。执行 `group-prompt PROJECT_ID INPUT_ID DESIGN.txt` 取得完整提示词，默认合入全组成员资料；已目视确定参考成员时，可用 `--reference-asset` 传入它的实际资产 ID。将提示词交给图像工具，按主 Skill 要求出图并验收。用户暂停项目时，在该项目的 `pre-dispatch/artwork/scope.json` 记录 `projectId` 与 `hold: true`，并停止当前窗口正在派发的图像调用。
+2. 项目执行窗口完成目视验收后，运行 `accept-group PROJECT_ID INPUT_ID FILE.png`。人形角色另加 `--face-review REVIEW.json`，文件由执行窗口根据实际比对填写，格式见下文。命令先按摘要保存 PNG 和验收记录。本机已开工且本轮成员、原图与创作资料匹配时，它立即把这一组交给平台派定的代表项，返回的 `delivery.delivered` 含平台回执。
+3. 验收图先于派单就绪时，原项目窗口在派单到达后照常运行 `start PROJECT_ID RUN_ID`。开工确认后，命令自动匹配并回传已验收图，平台可以另选组内代表。恢复工作时运行 `resume-uploads`，先核对未决的上传，再扫描尚未回传的验收图。检查 `delivery.skipped` 和 `deferred`，按原因重新核对、重绘或等待退避；继续其他可交的组。单独需要批量重查时可运行 `deliver-groups`。结轮以 `verify-uploads` 回读为准。
+
+**人形角色的验收记录**
+
+归组和首次定脸时，执行窗口把人物表中已核实的资产归属写入本项目 `pre-dispatch/artwork/faces/cast.json`。在 `portraits` 登记各人物已验收的新正脸，路径相对该目录。下例中的 ID 和文件名均替换为本项目实际值。首次定脸用刚刚通过选角检查的新正脸，后续换装沿用同一份。
+
+```json
+{
+  "environment": "test",
+  "projectId": "<项目 ID>",
+  "assetPersonIds": {"<成员资产 ID>": "<人物 ID>"},
+  "portraits": {"<人物 ID>": "<正脸文件>.png"}
+}
+```
+
+每次打开最终 PNG 与登记正脸，完成角色归属及外观核对后，记录如下。两个摘要都从实际文件计算 SHA-256。正脸、成图或成员归属变化时重新目视验收。旧人物验收图缺少这份记录时仍可取回原 PNG，复核后再次运行 `accept-group`。
+
+```json
+{
+  "inputId": "<本组 inputId>",
+  "sha256": "<最终 PNG 的 SHA-256>",
+  "personId": "<本项目人物 ID>",
+  "portraitSha256": "<该人物已定正脸的 SHA-256>",
+  "decision": "approved",
+  "observation": "<写下实际对照可见的面部特征，遮挡时注明查证镜头和可辨部位>"
+}
+```
+
+派单前使用本项目的创作资料。当前派单与本次准备匹配后，取材、提示词和验收使用本轮提供的画风、题材、背景及市场要求。本轮省略的字段从项目详情补齐，明确给出的空值按缺少资料处理。资料变化时用 `group-inputs` 取得新取材编号，重新核对该组。
+
+派单后，`task-inputs` 核对清单。代表项的 `preparedImage` 指向已匹配的验收图，可直接回传。`preparationIssue` 说明原图、成员、创作资料或文件需要重新核对的原因。分组匹配且尚无验收图的项继续用 `group-inputs`、`group-prompt`、`accept-group` 处理，再按代表回传。`separatelyDispatched` 表示原定共图的成员被拆成多个交付项。仅在已确认可独立交图、后补关联的个别例外中，按原清单执行，结轮后用本轮 `afterRunId` 和 `prepare-links` 补关联。`conflicting` 中的一项包含需用不同图或归属不明的成员，单列待核，其他项继续。`outsideDispatch` 中的成员不额外回传。
+
+新项目从零验收时记录起始项目 ID、原有关联、入选和跳过数量。写关联后，在测试服项目页面核对一个新建共图组和一个经复核的独立造型；回传后再打开同组各成员核对实际主图。结轮命令将当前代表及成员逐项与首次绑定的清单核对，再比对代表项回执和成员生效图片。成员可以拥有不同的版本 ID。分别记录接口核验结果与实际打开页面的结果。
 
 ## 每次唤起
 
@@ -31,7 +96,7 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
    从当前环境该项目本轮及历轮的 `dispatch.json` 读取已登记的 `hostId` 和 `threadId`。原对话仍在执行时继续由它处理。原对话空闲且有可续跑项时，调度器唤回原对话，并附完整项目 ID 和轮次 ID。等待用户输入的项目保留等待状态。首次派发时先排他预留并核对已存在的项目对话；创建成功后将绑定记入派单。已预留且创建结果不明时，先对账。
 
    开工和回传会校验 Codex 提供的 `CODEX_THREAD_ID` 与派单归属。出现 `wrong-thread` 或 `thread-assigned-elsewhere` 时，把工作路由回已登记的项目对话。`already-running` 单独表示该轮有进程持锁；先核对实际持锁会话和已落盘的进度，再判定谁在执行。旧调度会话仍持锁时，由它保存已完成的工作并释放自己的会话，原项目对话随后续跑。
-3. 在交互终端运行 `python3 scripts/repaint_queue.py start PROJECT_ID RUN_ID`。收到 working 为 true 后保持此会话，另开命令执行后续步骤。开工脚本先持有项目轮次文件锁和共享并发名额，核对当前轮次并 PATCH 到状态 3。共享工作区的项目并发上限由 `scripts/repaint_queue.py` 的 `MAX_ACTIVE_PROJECTS` 控制，当前为 5。首次派单和唤回原项目均计入这 5 个名额，已派发且正在启动的项目也占名额。降额前仍在运行的项目占用名额直到释放。已在运行、由其他客户端开工、轮次已变或名额已满时按返回原因跳过。本机锁的作用范围是共享该锁目录的进程；跨机器互斥取决于平台开工接口的原子认领能力。
+3. 在交互终端运行 `python3 scripts/repaint_queue.py start PROJECT_ID RUN_ID`。收到 working 为 true 后保持此会话，另开命令执行后续步骤。开工脚本先持有项目轮次文件锁和共享并发名额，核对当前轮次并 PATCH 到状态 3。共享工作区的项目并发上限由部署配置 `worker.max_active_projects` 控制。首次派单和唤回原项目均计入共享名额，已派发且正在启动的项目也占名额。降额前仍在运行的项目占用名额直到释放。已在运行、由其他客户端开工、轮次已变或名额已满时按返回原因跳过。本机锁的作用范围是共享该锁目录的进程；跨机器互斥取决于平台开工接口的原子认领能力。
 4. 平台派单从项目详情的 `repaintTask.items` 取材。运行 `python3 scripts/repaint_queue.py task-inputs PROJECT_ID RUN_ID`，仅处理 `done === false` 的项，按本轮范围过滤，保存每个代表项的 `assetId`、联动成员及输入快照。单独下载同一项的 `inputUrl`，在轮次目录的 `originals/` 下以 `assetId` 命名，可附图片扩展名；下载请求不带平台 Key。续跑时核对轮次、已交付项和本地原片。只有独立手动全剧盘点使用 `assets --repaint-inputs`。
 5. 执行主 skill 的「出图前先看原图和文字」与「上传前快检与重绘」。每项先打开派单原图并阅读简介。图文冲突或定位困难时运行 `python3 -B scripts/repaint_queue.py review-video PROJECT_ID RUN_ID ASSET_ID`。先看 `refTime` 前后镜头，确有需要再用 `--whole-episode`。看过可用镜头仍完全认不准角色时，按文字原创新配角。已知同一人物换装则沿用已验收的新脸。续跑时，若此前仅因无法辨认而暂缓，复用已有查证记录，直接执行此规则并继续验收、回传。沿用本轮范围限制和已用重绘次数。
 6. 正脸总览命令示例为 `.venv/bin/python scripts/cast_portraits.py 正脸总览.jpg C01.png C02.png C03.png`，参数传入该项目全部人形角色组的真实路径。场景 PNG 在预览或回传前用 `.\.venv\Scripts\python.exe -X utf8 scripts\check_scene_ratio.py SCENE.png` 按实际尺寸验收。按[平台接口与交付](platform.md)核对当前主图和联动范围后，对同轮任务成员运行 `python3 scripts/repaint_queue.py deliver PROJECT_ID RUN_ID ASSET_ID FILE.png`，使用已目视验收的无标注成品文件，记录回执。正脸总览按输入文件顺序从左到右、从上到下排列，顺序记在资产清单中。将已核验与待处理状态及时保存，最后向持锁会话输入换行以释放名额。
@@ -39,6 +104,12 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
    最后一张上传成功时平台可能先行结轮。若本机仍有待核记录或尚缺结轮核验，`poll` 会将该轮列入 `resume` 并标记 `readbackOnly`。原窗口用同一条 `start` 命令持锁，执行上述续跑核对，再运行 `python3 scripts/repaint_queue.py verify-uploads PROJECT_ID RUN_ID`。这一阶段仅读取平台数据。正常结轮也执行 `verify-uploads`，查看 `upload-verification.json`。仅当 `complete` 为 true 才报告全轮交付完成。已有范围限制的项目单列排除项和未交付原因。
 7. 仅在完成、遇到影响交付的错误或需要用户决定时通知。普通空队列或运行中保持安静。一个项目完成后，下一次扫描仍检查其他待转绘项目。
+
+### 生成每组的提示词
+
+把第 4 步的 `task-inputs` JSON 保存为本轮的 `task-inputs.json`，其中 `projectBrief` 保存项目要求，`items` 保留本项人物或场景资料及分集题材。为当前组写一份 UTF-8 设计文本。人物写明看过原片后决定保留的上镜特点、所选新演员的脸型五官、身形、神态及新造型。场景和道具写明本场可见的空间或结构、用途及本地化设计。将项目画风和题材落实为适合这组资产的可见特征。
+
+测试服执行 `python3 scripts/repaint_queue.py --env test render-prompt PROJECT_ID RUN_ID ASSET_ID DESIGN.txt`，正式服省略 `--env test`。`ASSET_ID` 取本轮的代表资产。将输出的整段文字传给本次图像生成工具，并在本组记录中保留实际提示词，换装另附已验收的新正脸。重绘时把退回原因落实到设计文本，再合成提示词。旧轮次取材快照缺少 `projectBrief` 时，命令会重新读取本轮资料，在内存中补齐。
 
 ### 调度器可用的任务内容
 

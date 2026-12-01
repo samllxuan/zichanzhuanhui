@@ -1,0 +1,213 @@
+"""Refresh a zero-delivery dispatch using the run-bound asset-links contract."""
+from urllib.parse import quote
+
+if __package__:
+    from . import repaint_artwork as artwork
+    from .repaint_cleanup import read_record
+    from .repaint_delivery import member_ids, source_version, write_record
+    from .repaint_links import current_links, plan_groups
+    from .repaint_lock import acquire
+else:
+    import repaint_artwork as artwork
+    from repaint_cleanup import read_record
+    from repaint_delivery import member_ids, source_version, write_record
+    from repaint_links import current_links, plan_groups
+    from repaint_lock import acquire
+
+
+def dispatch_items(task):
+    items, seen = {}, set()
+    for item in task["items"]:
+        ids = tuple(member_ids(item["memberIds"]))
+        rep = item["assetId"]
+        if rep not in ids or seen.intersection(ids) or item.get("done") is not False:
+            raise ValueError("当前派单成员重复、缺少代表或已有交付")
+        items[ids] = rep
+        seen.update(ids)
+    if task.get("status") != 1 or task.get("done") != 0 or not items or task.get("total") != len(items):
+        raise ValueError("仅可刷新待接单且零交付的完整清单")
+    return items
+
+
+def batch_result(reply, batch, previous, total, *, preview):
+    represented = {tuple(member_ids(row["assetIds"])): row for row in reply["linked"]}
+    if (reply.get("dryRun") is not preview or reply.get("skipped") != [] or
+            reply.get("previousRunId") != previous or not reply.get("runId") or
+            (preview and reply["runId"] != previous) or reply.get("status") != 1 or
+            reply.get("done") != 0 or reply.get("total") != total or
+            len(represented) != len(reply["linked"]) or set(represented) != set(batch)):
+        raise ValueError("改组回执的轮次、成员、跳过项或预计交付数量不符")
+    for ids, row in represented.items():
+        if row["assetId"] not in ids or not row.get("linkGroupId") or row.get("propagatedAssetIds") != []:
+            raise ValueError("改组回执的代表项、组号或主图联动结果异常")
+    return {ids: row["assetId"] for ids, row in represented.items()}
+
+
+def regroup(queue, project, plan, repaint):
+    seed = plan.get("runId")
+    groups = [tuple(ids) for ids in plan_groups(plan, project, queue.environment)]
+    if not isinstance(seed, str) or not seed or plan.get("afterRunId"):
+        raise ValueError("已派单归组需要当前方案的原始 runId")
+    artwork.check_access(queue, project)
+    run_folder = queue.workdir(project, seed)
+    folder = artwork.artwork_folder(queue, project).parent
+    folder.mkdir(parents=True, exist_ok=True)
+    route = "/projects/" + quote(project, safe="")
+    journal = folder / "pending-links.json"
+    with (folder / "links.lock").open("a+") as lock:
+        acquire(lock)
+        artwork.check_access(queue, project)
+        key = artwork.digest_record([queue.environment, project, seed, sorted(groups)])
+        state = read_record(journal) if journal.is_file() else {}
+        if state and state["key"] != key:
+            if not state.get("complete") or state["seed"] == seed:
+                raise ValueError("已有另一份归组方案，请先核对本项目的改组回执")
+            state = {}
+        task = queue.detail(project)
+        if state.get("complete"):
+            if task.get("runId") != state["runId"]:
+                raise ValueError("该方案已完成，平台当前轮次已经变化")
+            if repaint and not state["repaint"]:
+                verified, _ = artwork.verified_plan(queue, project)
+                if verified.get("preparationId") != key:
+                    raise ValueError("当前转绘授权与已核验的方案不匹配")
+                write_record(folder / "artwork" / "request.json", {"preparationId": key, "autoDispatch": False,
+                             "planKey": artwork.plan_key(plan, project, queue.environment)})
+                state["repaint"] = True
+                write_record(journal, state)
+            return {**state["result"], "dispatch": {k: task[k] for k in ("runId", "status", "done", "total")}}
+        if not state and task.get("runId") != seed:
+            raise ValueError("原轮次已变化，需核对来源后再归组")
+        members = {a for ids in groups for a in ids}
+        scope_path = run_folder / "scope.json"
+        scope = read_record(scope_path) if scope_path.is_file() else {}
+        if scope.get("hold") or scope.get("runId", seed) != seed or scope.get("projectId", project) != project:
+            raise ValueError("原轮次已暂停或授权范围不匹配")
+        if scope.get("excludedAssetIds") and members.intersection(scope["excludedAssetIds"]):
+            raise ValueError("归组方案含有本轮被排除的成员")
+        if not state:
+            actual = dispatch_items(task)
+            if {a for ids in actual for a in ids} != members:
+                raise ValueError("归组方案必须与本轮全部待交付成员逐项一致")
+            if any(not any(set(ids) <= set(target) for target in groups) for ids in actual):
+                raise ValueError("当前派单需要拆开已有组，请先取得平台对待接单拆组的清单预览")
+            previous = folder / "intake-scope.json"
+            if previous.exists():
+                intake = read_record(previous)
+                latest = folder / "latest.json"
+                previous_run = read_record(latest).get("boundRunId") if latest.is_file() else None
+                if previous_run and previous_run != seed:
+                    report = queue.workdir(project, previous_run) / "upload-verification.json"
+                    closed = read_record(report) if report.is_file() else {}
+                    if (closed.get("complete") is not True or closed.get("projectId") != project
+                            or closed.get("runId") != previous_run):
+                        raise ValueError("上轮准备仍待核销，请先核对轮次归属")
+                elif not intake.get("afterRunId") and "assetIds" in intake and set(intake["assetIds"]) != members:
+                    raise ValueError("准备阶段的授权范围与当前派单不符")
+            original = {r["assetId"]: r for r in queue.assets(project, repaint_inputs=True)["items"]}
+            if not members.issubset(original):
+                raise ValueError("当前派单中有缺少可用原图或主图的成员")
+            snapshots = {a: {"primary": (original[a]["primaryImage"] or {}).get("variantId"),
+                             "source": source_version(original[a]["sourceImage"])} for a in members}
+            for ids, rep in actual.items():
+                if len(ids) > 1 or any(original[a].get("linkGroupId") for a in ids):
+                    if current_links(queue, route, rep).members != set(ids):
+                        raise ValueError("现有关联范围与本轮派单成员不一致，请核对轮次外成员")
+            for row, ids in zip(plan["groups"], groups):
+                kinds = {original[a]["type"] for a in ids}
+                if len(kinds) != 1 or (scope.get("allowedTypes") is not None and not kinds.issubset(scope["allowedTypes"])):
+                    raise ValueError("关联成员跨类型或超出本轮授权类型")
+                times = {(original[a].get("scene") or {}).get("timeOfDay") for a in ids} - {None, ""}
+                if len(times) > 1 and not str(row.get("sharedLightingEvidence") or "").strip():
+                    raise ValueError("时段不同的场景需要共用光照的原片依据")
+            for a, saved in plan.get("members", {}).items():
+                if a not in members or ("inputCurrentVariantId" in saved and snapshots[a]["primary"] != saved["inputCurrentVariantId"]):
+                    raise ValueError("分组复核后资产的主图版本发生变化")
+                if "sourceVariantId" in saved and snapshots[a]["source"] != saved["sourceVariantId"]:
+                    raise ValueError("分组复核后资产的原图版本发生变化")
+            path = run_folder / "pending-link-plan.json"
+            write_record(path, plan)
+            state = {"key": key, "seed": seed, "projectId": project, "environment": queue.environment,
+                     "runId": seed, "planPath": str(path), "repaint": repaint, "snapshots": snapshots}
+            write_record(journal, state)
+        while True:
+            pending = state.get("batch")
+            if not pending:
+                task = queue.detail(project)
+                if task.get("runId") != state["runId"]:
+                    raise ValueError("平台轮次已由其他操作替换")
+                actual = dispatch_items(task)
+                if {a for ids in actual for a in ids} != members:
+                    raise ValueError("清单成员已发生变化")
+                if set(actual) == set(groups):
+                    break
+                batch = [ids for ids in groups if len(ids) > 1 and ids not in actual][:50]
+                touched = {a for ids in batch for a in ids}
+                covered = [ids for ids in actual if touched.intersection(ids)]
+                if not batch or any(not any(set(ids) <= set(target) for target in batch) for ids in covered):
+                    raise ValueError("本批需要拆开既有组，请先核对平台拆组能力")
+                total = len(actual) - len(covered) + len(batch)
+                body = {"runId": state["runId"], "groups": [{"assetIds": list(ids)} for ids in batch]}
+                preview = queue.request(route + "/asset-links", "POST", json={**body, "dryRun": True})
+                representatives = batch_result(preview, batch, state["runId"], total, preview=True)
+                untouched = {rep: list(ids) for ids, rep in actual.items() if ids not in covered}
+                pending = {"body": body, "expected": {**untouched, **{r: list(ids) for ids, r in representatives.items()}},
+                           "total": total}
+                state["batch"] = pending
+                write_record(journal, state)  # Send the identical body if the response is lost.
+            artwork.check_access(queue, project)
+            body = pending["body"]
+            batch = [tuple(member_ids(row["assetIds"])) for row in body["groups"]]
+            reply = queue.request(route + "/asset-links", "POST", json={**body, "dryRun": False})
+            applied = batch_result(reply, batch, body["runId"], pending["total"], preview=False)
+            if any(pending["expected"].get(rep) != list(ids) for ids, rep in applied.items()):
+                raise ValueError("提交结果与预检代表项不一致")
+            task = queue.detail(project)
+            if (task.get("runId") != reply["runId"] or
+                    {rep: list(ids) for ids, rep in dispatch_items(task).items()} != pending["expected"]):
+                raise ValueError("实际轮次或清单与本批提交回执不一致")
+            state["runId"] = reply["runId"]
+            del state["batch"]
+            write_record(journal, state)
+
+        checked = {r["assetId"]: r for r in queue.assets(project, repaint_inputs=True)["items"]}
+        group_ids = {}
+        for ids in groups:
+            links = set()
+            for asset in ids:
+                row = checked[asset]
+                snap = state["snapshots"][asset]
+                if ((row.get("primaryImage") or {}).get("variantId") != snap["primary"] or
+                        source_version(row.get("sourceImage")) != snap["source"]):
+                    raise ValueError(f"{asset} 的原图或主图已变化")
+                links.add(row.get("linkGroupId"))
+            if len(links) != 1 or (len(ids) > 1 and None in links):
+                raise ValueError("成员当前关联组号不一致")
+            if len(ids) > 1 or next(iter(links)):
+                live = current_links(queue, route, actual[ids])
+                if live.members != set(ids) or live.group not in links:
+                    raise ValueError("代表项的实际关联成员与派单不符")
+            group_ids[ids[0]] = links.pop()
+        task = queue.detail(project)
+        if task.get("runId") != state["runId"] or dispatch_items(task) != actual:
+            raise ValueError("核验期间平台轮次或清单发生变化")
+        if scope and seed != state["runId"]:
+            dest = queue.workdir(project, state["runId"]) / "scope.json"
+            replacement = {**scope, "runId": state["runId"]}
+            if dest.is_file() and read_record(dest) != replacement:
+                raise ValueError("替换轮次已存在不同的执行范围")
+            write_record(dest, replacement)
+        receipt = {**plan, "preparationId": key, "boundRunId": state["runId"], "verified": True,
+                   "verifiedGroupIds": group_ids}
+        write_record(folder / "intake-scope.json", {"projectId": project, "environment": queue.environment,
+                     "preparationId": key, "assetIds": sorted(members),
+                     "sourceVersions": {a: s["source"] for a, s in state["snapshots"].items()}})
+        write_record(folder / "plan.json", plan)
+        write_record(folder / "latest.json", receipt)
+        if repaint or state["repaint"]:
+            write_record(folder / "artwork" / "request.json", {"preparationId": key, "autoDispatch": False,
+                         "planKey": artwork.plan_key(plan, project, queue.environment)})
+        result = {"projectId": project, "verified": True, "groups": len(groups), "assets": len(members),
+                  "dispatch": {k: task[k] for k in ("runId", "status", "done", "total")}}
+        write_record(journal, {**state, "repaint": bool(repaint or state["repaint"]), "complete": True, "result": result})
+        return result

@@ -286,9 +286,14 @@ class DeliveryTests(unittest.TestCase):
         self.queue.info.update(linkGroupId="group", linkGroupMembers=[{"assetId": "B"}])
         self.queue.outcomes = ["ok"]
         self.send()
-        rows = [self.queue.info, {"assetId": "B", "linkGroupId": "group"}]
+        rows = [self.queue.info, {"assetId": "B", "linkGroupId": "group",
+                                  "primaryImage": {"variantId": "member-variant", "url": "https://media.invalid/member"}}]
         with patch.object(self.queue, "assets", return_value={"items": rows}):
             self.assertTrue(self.cli("verify-uploads", "p", "r")["complete"])
+            with patch.object(delivery, "media_digest", return_value="wrong-picture"):
+                result = self.cli("verify-uploads", "p", "r")
+                self.assertFalse(result["complete"])
+                self.assertIn("同组成员 B", result["issues"][0]["reason"])
             rows.pop()
             self.assertFalse(self.cli("verify-uploads", "p", "r")["complete"])
         self.assertEqual(self.queue.posts, 1)
@@ -327,6 +332,29 @@ class DeliveryTests(unittest.TestCase):
         result = self.cli("verify-uploads", "p", "r")
         self.assertFalse(result["complete"])
         self.assertEqual(result["issues"][0]["assetId"], "A")
+
+    def test_dispatch_mixing_two_local_designs_blocks_upload(self):
+        self.queue.environment = "test"
+        self.queue.item["memberIds"] = ["A", "B"]
+        self.queue.info.update(linkGroupId="g", linkGroupMembers=[{"assetId": "B"}])
+        delivery.write_record(self.queue.workdir("p").parent / "pre-dispatch/plan.json", {
+            "projectId": "p", "environment": "test", "groups": [{"assetIds": ["A"]}, {"assetIds": ["B"]}]})
+        with self.assertRaisesRegex(ValueError, "需要不同成图"):
+            self.send()
+        self.assertEqual(self.queue.posts, 0)
+
+    def test_verified_post_run_link_preserves_receipt_but_detects_later_drift(self):
+        self.queue.outcomes = ["ok"]
+        self.send()
+        self.queue.info["linkGroupId"] = "new-group"
+        change = {"before": {"linkGroupId": None, "memberIds": ["A"], "primaryVariantId": "v1"},
+                  "after": {"linkGroupId": "new-group", "memberIds": ["A", "B"], "primaryVariantId": "v1"}}
+        delivery.write_record(self.folder / "post-run-links.json", {"A": change})
+        rows = [self.queue.info, {"assetId": "B", "linkGroupId": "new-group"}]
+        with patch.object(self.queue, "assets", return_value={"items": rows}):
+            self.assertTrue(self.cli("verify-uploads", "p", "r")["complete"])
+            rows.append({"assetId": "C", "linkGroupId": "new-group"})
+            self.assertFalse(self.cli("verify-uploads", "p", "r")["complete"])
 
     def test_older_raw_receipt_verified_against_opening_evidence(self):
         self.queue.item.update(done=True, variantId="v9", currentVariantId="v9")

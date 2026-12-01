@@ -1,0 +1,55 @@
+# 剧集资产自动转绘 · 接手指南
+
+这个仓库包含 Codex 转绘 Skill、平台队列客户端和资产审核站。调度对话发现派单，一个项目固定由一个执行对话负责归组、出图、验收和回传。平台按交付项计数，同组多个资产只上传一张图。
+
+## 新机器的第一次检查
+
+1. 从仓库根目录打开 Codex。先读 [项目约定](AGENTS.md)、[出图与验收标准](SKILL.md) 和 [调度与续跑](references/schedule.md)。以下命令在仓库根目录运行，示例使用 Windows PowerShell。
+2. 准备 Python 3.12 或 3.13。查询队列需要 `requests`。下面安装审核站和回归测试使用的依赖，以及正脸比对用的 OpenCV 和 NumPy。执行出图的 Codex 对话还需要可用的图像生成工具。用原视频查证时需能运行 `ffmpeg` 和 `ffprobe`。人脸检测模型的下载位置和本地路径见调度文档。
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -X utf8 -m pip install -r review_web/requirements.txt opencv-python numpy
+.\.venv\Scripts\python.exe -X utf8 -B -m unittest discover -s tests
+```
+
+3. 通过部署负责人取得对应环境的 Key，将配置放在本机仓库根目录。测试用 `.env.test`，正式用 `.env`。两个文件的字段相同，地址和 Key 分别填写。以下是测试配置示例。
+
+```dotenv
+REPAINT_API_BASE_URL=https://local.zhihuixing.cc:14553/api/open/v1
+REPAINT_API_KEY=<该环境的平台转绘Key>
+```
+
+4. 先只读查询测试队列。返回 JSON 就可以核对待领取项目和本机可续跑轮次。macOS 和 Linux 使用 `.venv/bin/python` 替换下列命令中的 Python 路径。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 scripts\repaint_queue.py --env test poll
+```
+
+部署参数在 [repaint-settings.ini](scripts/repaint-settings.ini)，包括运行目录、项目并发上限和自动派单开关。Codex 的轮询任务及启停状态保存在执行机上。接管现有部署时核对原调度器、目标对话、工作区及环境；首次部署可用 [调度任务内容](references/schedule.md#调度器可用的任务内容) 配置。当前测试部署的约定是每五分钟扫描，新项目自动建专窗，同项目复用原专窗。正式环境的启停由其独立调度任务控制。
+
+## 按平台状态接续
+
+| 平台状态 | 接手人或项目执行对话该做什么 |
+| --- | --- |
+| 0 · 尚无轮次 | 收到明确的项目转绘需求后，运行 `begin-preparation PROJECT_ID`。看原图、核对剧情、完成本地分组。用 `prepare-links PROJECT_ID PLAN.json --repaint` 写回并回读。启用自动派单的部署会核对预览并创建轮次。 |
+| 1 · 待接单、零交付 | 在支持接单前改组的部署，从本轮清单和原图片段归组，方案写入原始 `runId`。使用同一条 `prepare-links` 命令。每批最多 50 组，先预检再提交；窗口中断后使用原方案续跑。全部核验通过后，以返回的 `dispatch.runId` 开工。 |
+| 3 · 进行中 | 先核对本机的派单归属、执行范围和实际持锁进程。由已绑定的专窗保持 `start PROJECT_ID RUN_ID` 会话，执行 `resume-uploads PROJECT_ID RUN_ID` 核对未决上传，按组继续出图和验收。 |
+| 2 · 已交付 | 用 `verify-uploads PROJECT_ID RUN_ID` 检查回执和生效主图。另做跨集角色验收。已结轮项目需要更换主图时，先核对授权范围，再使用平台的结轮修图快照。 |
+
+表中子命令均接在 `scripts/repaint_queue.py --env test` 之后。平台上的项目 ID 标识整部剧；有效的轮次 ID 用于开工和交付。改组可能替换轮次，继续使用同一个项目专窗。接口字段、快照和错误处理见 [平台接口与交付](references/platform.md)。
+
+## 接管在途项目
+
+代码可以从 Git 获取。交接双方还需通过项目的私有交接渠道移交运行记录和素材。测试目录为 `runs-test/PROJECT_ID/`，正式目录为 `runs/PROJECT_ID/`。
+
+| 要确认的事 | 去哪里查 |
+| --- | --- |
+| 谁在执行、能处理哪些资产 | `auto/RUN_ID/dispatch.json` 的宿主与对话，适用的 `scope.json`，源机器的实际持锁进程。先让原进程保存进度并释放自己的锁，再由接手方恢复。 |
+| 分组做到哪一批、有效轮次是什么 | `pre-dispatch/plan.json`、`latest.json` 和使用待接单改组时的 `pending-links.json`，再与平台项目详情逐项对照。 |
+| 人物定脸和成图能否复用 | `pre-dispatch/artwork/` 中的人物表、正脸参考、取材记录及验收图。按项目、成员和版本匹配。 |
+| 哪些图已真正交付 | `auto/RUN_ID/` 下的 `upload-pending/`、`upload-acks/`、`upload-verified/` 和 `upload-verification.json`。未收到上传回执时先对账，再决定是否重传。 |
+
+**跨集验收还要看派单外的已有主图。** 从全剧角色列表按别名和原帧确认同一人物，比较平台当前主图与本次已验收的新正脸。把发现的冲突记到具体集数、资产和版本。轮次外如需换图，核准受影响的整组成员后再修正。最终分别记录本轮回执核验和跨集画面核验结果。
+
+审核站的部署、持久数据和独立回归方法见 [审核站 README](review_web/README.md)。
