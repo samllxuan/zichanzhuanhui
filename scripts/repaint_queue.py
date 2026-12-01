@@ -1,6 +1,7 @@
 """Read the live repaint queue and deliver locally generated images to a specific run."""
 import argparse
 from contextlib import ExitStack, contextmanager
+import io
 import json
 import os
 import re
@@ -112,8 +113,15 @@ class Queue:
             headers["X-Operator"] = quote(self.operator)
         if method == "POST":
             headers["Content-Type"] = content_type
+        timeout = (12, 120)
+        if method == "POST" and path.endswith("/candidates") and isinstance(kwargs.get("data"), bytes):
+            payload = kwargs["data"]
+            # urllib3 streams file bodies in blocks, using the connect timeout for socket writes.
+            headers["Content-Length"] = str(len(payload))
+            kwargs["data"] = io.BytesIO(payload)
+            timeout = (120, 120)
         response = requests.request(method, self.base + path, headers=headers,
-                                    allow_redirects=False, timeout=(12, 120), **kwargs)
+                                    allow_redirects=False, timeout=timeout, **kwargs)
         if not 200 <= response.status_code < 300:
             saved = False
             try:

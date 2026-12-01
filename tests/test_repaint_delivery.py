@@ -20,6 +20,30 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"local test payload"
 DIGEST = hashlib.sha256(PNG).hexdigest()
 
 
+class UploadTransportTests(unittest.TestCase):
+    def test_candidate_post_streams_from_byte_zero_on_each_attempt(self):
+        queue = repaint_queue.Queue({"REPAINT_API_BASE_URL": "https://example.invalid",
+                                     "REPAINT_API_KEY": "test"})
+        route = "/repaint/projects/p/runs/r/assets/A/candidates"
+        payload = PNG + bytes(range(256)) * 256
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"{}"
+        with patch.object(requests.adapters.HTTPAdapter, "send", return_value=response) as send:
+            for _ in range(2):
+                queue.request(route, "POST", data=payload)
+                request = send.call_args.args[0]
+                self.assertEqual(send.call_args.kwargs["timeout"], (120, 120))
+                self.assertEqual(request.headers["Content-Length"], str(len(payload)))
+                self.assertNotIn("Transfer-Encoding", request.headers)
+                self.assertEqual(request.body.read(16384), payload[:16384])
+                self.assertEqual(request.body.read(), payload[16384:])
+            queue.request("/projects/p")
+            self.assertEqual(send.call_args.kwargs["timeout"], (12, 120))
+            queue.request("/repaint/projects/p/runs", "POST", json={"token": "test"})
+            self.assertEqual(send.call_args.kwargs["timeout"], (12, 120))
+
+
 class LocalQueue(repaint_queue.Queue):
     """In-memory platform. Exercise Queue, its public CLI and its real disk journal."""
 
