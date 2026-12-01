@@ -1,27 +1,44 @@
 """Read the live repaint queue and deliver locally generated images to a specific run."""
 import argparse
 from contextlib import ExitStack, contextmanager
-import hashlib
 import json
 import os
+import re
 import sys
-import tempfile
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import requests
 
 if __package__:
+    from .repaint_delivery import PlatformError, reconcile, resume_uploads, verify_uploads
+    from .repaint_cleanup import clean_cache, awaiting_upload_check
     from .repaint_lock import acquire
     from .repaint_video import review
     from .repaint_inputs import select_source
 else:
+    from repaint_delivery import PlatformError, reconcile, resume_uploads, verify_uploads
+    from repaint_cleanup import clean_cache, awaiting_upload_check
     from repaint_lock import acquire
     from repaint_video import review
     from repaint_inputs import select_source
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_ACTIVE_PROJECTS = 5
+
+
+def notify_review(ticket, project, asset, variant):
+    """A notification failure never changes the outcome of an asset upload."""
+    try:
+        response = requests.post("https://re.divinlove.com/api/rework/receipt",
+                                 headers={"Authorization":"Bearer "+ticket},
+                                 json={"projectId":project,"assetId":asset,"variantId":variant},
+                                 timeout=(3,8),allow_redirects=False)
+        if response.status_code == 200 and response.json().get("verified") is True:
+            return "verified"
+    except (requests.RequestException,ValueError):
+        pass
+    return "pending-reconciliation"
 
 
 @contextmanager
@@ -70,6 +87,8 @@ def configuration(environment="prod"):
 
 
 class Queue:
+    review_ticket = None
+
     def __init__(self, config):
         self.base = config["REPAINT_API_BASE_URL"].rstrip("/")
         if urlsplit(self.base).scheme != "https":
@@ -86,16 +105,19 @@ class Queue:
         response = requests.request(method, self.base + path, headers=headers,
                                     allow_redirects=False, timeout=(12, 120), **kwargs)
         if not 200 <= response.status_code < 300:
+            saved = False
             try:
                 error = response.json()["error"]
-                code = str(error["code"])
+                code = str(error.get("code", ""))
                 if (error.get("details") or {}).get("candidateSaved"):
+                    saved = True
                     code += " candidateSaved=true"
-            except (ValueError, TypeError, KeyError):
+            except (ValueError, TypeError, KeyError, AttributeError):
                 code = ""
             if response.status_code == 429:
                 code += " Retry-After=" + response.headers.get("Retry-After", "unknown")
-            raise RuntimeError(f"HTTP {response.status_code} {code} {path}")
+            raise PlatformError(f"HTTP {response.status_code} {code} {path}", response.status_code,
+                                response.headers.get("Retry-After"), saved)
         return response.json()
 
     def pages(self, path, **filters):
@@ -145,14 +167,20 @@ class Queue:
             entry = {"projectId": project, "name": row.get("name")}
             if row["repaintStatus"] == 1:
                 pending.append(entry)
-            elif row["repaintStatus"] == 3:
+            elif row["repaintStatus"] in (2, 3):
                 # Only resume runs this installation actually started.
                 folder = self.workdir(project)
-                if folder.exists() and any(folder.glob("*/started")):
+                marked = [p.parent for p in folder.glob("*/started")]
+                if row["repaintStatus"] == 2:
+                    marked = [p for p in marked if awaiting_upload_check(p)]
+                if marked:
                     task = self.detail(project)
                     run = task.get("runId")
-                    if run and task.get("status") == 3 and (self.workdir(project, run) / "started").exists():
-                        resume.append({**entry, "runId": run})
+                    if run and self.workdir(project, run) in marked:
+                        if task.get("status") == 3:
+                            resume.append({**entry, "runId": run})
+                        elif task.get("status") == 2 and awaiting_upload_check(self.workdir(project, run)):
+                            resume.append({**entry, "runId": run, "readbackOnly": True})
         return {"scope": "platform", "pending": pending, "resume": resume}
 
     def workdir(self, project, run=None):
@@ -239,6 +267,10 @@ class Queue:
                 return
             task = self.detail(project)
             marker = folder / "started"
+            if (task.get("runId") == run and task.get("status") == 2 and marker.exists()
+                    and awaiting_upload_check(folder)):
+                yield {"working": True, "runId": run, "status": 2, "readbackOnly": True}
+                return
             if task.get("runId") != run or task.get("status") not in (1, 3):
                 yield {"working": False, "reason": "stale-run"}
                 return
@@ -258,57 +290,9 @@ class Queue:
         problem = self.assignment_problem(project, run)
         if problem:
             raise ValueError(json.dumps(problem, ensure_ascii=False))
-        task = self.detail(project)
-        if task.get("runId") != run:
-            raise ValueError("本轮任务已变更，请重新取单")
-        item = next((i for i in task["items"] if i["assetId"] == asset), None)
-        if item is None:
-            raise ValueError("资产已移出本轮")
-        if item["done"]:
-            if not item.get("variantId") or item["variantId"] != item.get("currentVariantId"):
-                raise ValueError("已交付项的回执和当前主图不一致，请核对平台记录")
-            return {"done": True, "variantId": item["variantId"], "alreadyDelivered": True}
-        if task["status"] != 3:
-            raise ValueError("本轮尚未开工或已结束")
-        route = "/repaint/projects/{}/runs/{}/assets/{}".format(
-            quote(project, safe=""), quote(run, safe=""), quote(asset, safe=""))
-        if not (item.get("inputUrl") or "").strip():
-            return {"assetId": asset, "done": False, "skipped": "missing-task-input"}
-        if file.stat().st_size > 10 * 1024 * 1024:
-            raise ValueError("回传文件超过 10 MiB")
-        with file.open("rb") as stream:
-            signature = stream.read(12)
-            if signature.startswith(b"\x89PNG\r\n\x1a\n"):
-                content_type = "image/png"
-            elif signature.startswith(b"\xff\xd8\xff"):
-                content_type = "image/jpeg"
-            elif signature.startswith((b"GIF87a", b"GIF89a")):
-                content_type = "image/gif"
-            elif signature.startswith(b"RIFF") and signature[8:12] == b"WEBP":
-                content_type = "image/webp"
-            else:
-                raise ValueError("回传文件须为 PNG、JPEG、WebP 或 GIF")
-            stream.seek(0)
-            digest = hashlib.sha256(stream.read()).hexdigest()
-            stream.seek(0)
-            receipt = self.request(route + "/candidates", "POST",
-                                   params={"setAsPrimary": "true"}, data=stream, content_type=content_type)
-        if not (receipt.get("done") is True and receipt.get("runId") == run
-                and receipt.get("assetId") == asset and receipt.get("variantId")):
-            raise ValueError("回传结果需重新读取任务详情核对")
-        # Keep the server acknowledgement even if the verification GET loses its connection.
-        journal = self.workdir(project, run) / "upload-acks"
-        journal.mkdir(parents=True, exist_ok=True)
-        record = journal / (hashlib.sha256(asset.encode()).hexdigest() + ".json")
-        with tempfile.NamedTemporaryFile("w", dir=journal, delete=False) as ack:
-            json.dump({"assetId": asset, "sha256": digest, "receipt": receipt}, ack)
-        os.replace(ack.name, record)
-        verified = self.detail(project)
-        current = next((i for i in verified.get("items", []) if i["assetId"] == asset), {})
-        if (verified.get("runId") != run or current.get("done") is not True
-                or current.get("variantId") != receipt["variantId"]
-                or current.get("currentVariantId") != receipt["variantId"]):
-            raise ValueError("平台主图尚未核验，请回读任务项后再决定是否重试")
+        receipt = reconcile(self, project, run, asset, Path(file))
+        if self.review_ticket and receipt.get("done") is True and receipt.get("variantId"):
+            receipt = dict(receipt,reviewNotice=notify_review(self.review_ticket,project,asset,receipt["variantId"]))
         return receipt
 
 
@@ -318,6 +302,8 @@ def main():
                         help="选择平台环境，默认 prod（正式服）")
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("poll")
+    cleanup = commands.add_parser("clean-cache", help="核验已完成轮次并预览可清理的下载素材")
+    cleanup.add_argument("--apply", action="store_true", help="实际删除核验通过的本地原图与视频缓存")
     commands.add_parser("task").add_argument("project")
     inputs = commands.add_parser("task-inputs", help="读取本轮未完成项及平台提供的原图")
     inputs.add_argument("project")
@@ -335,14 +321,32 @@ def main():
     start = commands.add_parser("start", help="持有本轮独占锁至输入换行或关闭会话")
     start.add_argument("project")
     start.add_argument("run")
+    for name in ("resume-uploads", "verify-uploads"):
+        command = commands.add_parser(name)
+        command.add_argument("project")
+        command.add_argument("run")
+        if name == "resume-uploads":
+            command.add_argument("--review-ticket")
     send = commands.add_parser("deliver")
     for field in ("project", "run", "asset"):
         send.add_argument(field)
     send.add_argument("file", type=Path)
+    send.add_argument("--review-ticket")
+    notice = commands.add_parser("notify-review",help="仅通知审核站核对已回传的正式服主图")
+    for field in ("project","asset","variant"):
+        notice.add_argument(field)
+    notice.add_argument("--review-ticket",required=True)
     args = parser.parse_args()
     queue = Queue(configuration(args.env))
+    ticket = getattr(args,"review_ticket",None)
+    if ticket is not None:
+        if args.env!="prod" or not re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}",ticket):
+            parser.error("需要正式服重绘清单中的有效通知凭证")
+        queue.review_ticket = ticket
     if args.cmd == "poll":
         result = queue.pending()
+    elif args.cmd == "clean-cache":
+        result = clean_cache(queue, args.apply)
     elif args.cmd == "start":
         if not sys.stdin.isatty():
             parser.error("start 需要持续打开的交互终端")
@@ -357,6 +361,12 @@ def main():
         result = queue.task_inputs(args.project, args.run)
     elif args.cmd == "review-video":
         result = review(queue, args.project, args.run, args.asset, args.whole_episode)
+    elif args.cmd == "resume-uploads":
+        result = resume_uploads(queue, args.project, args.run)
+    elif args.cmd == "verify-uploads":
+        result = verify_uploads(queue, args.project, args.run)
+    elif args.cmd == "notify-review":
+        result = {"reviewNotice":notify_review(ticket,args.project,args.asset,args.variant)}
     elif args.cmd == "assets":
         result = queue.assets(args.project, args.types.split(","), primary_only=args.primary_only,
                               repaint_inputs=args.repaint_inputs)

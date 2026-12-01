@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}用户管理 · 审核后台{% endblock %}
+{% block body %}
+<div class="heading"><div><h1>用户管理</h1><p>为审核员创建账号，并分配可审核的剧集。</p></div>
+<a class="btn primary" href="{{url_for('new_user')}}">创建用户</a></div>
+<section class="panel"><h2>审核用户</h2>
+{% for user in users %}<div class="line"><strong>{{user.name}}</strong><span>已分配 {{user.dramas}} 部剧</span><a class="btn push" href="{{url_for('user_projects',uid=user.id)}}">分配剧集</a></div>
+{% else %}<p>还没有审核用户。点击「创建用户」添加第一个账号。</p>{% endfor %}</section>
+{% endblock %}

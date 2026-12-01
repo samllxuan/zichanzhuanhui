@@ -11,7 +11,7 @@
 | PATCH /projects/{projectId} | 开工时提交 repaintStatus 为 3 和本轮 runId；核验响应中的 status 和 runId。 |
 | GET /projects/{projectId}/assets?types=character,scene,prop | 每页 limit=200，传回 nextCursor 直至为空。按 assetId 去重，读取 sourceImage、primaryImage。重复记录内容有变化时重新读取。 |
 | GET /projects/{projectId}/assets/{assetId} | 取角色详情、候选帧或原片视频等核对信息，上传前核对原片版本、当前主图和关联成员。 |
-| POST /repaint/projects/{projectId}/runs/{runId}/assets/{assetId}/candidates?setAsPrimary=true | 平台派单使用平台 Key，携带 X-Operator，按同一任务项上传 PNG。核对 done 为 true，variantId、currentVariantId 与回执一致。接口支持 PNG、JPEG、WebP、GIF，Content-Type 与实际内容匹配，单图上限 10 MiB。工作区定妆成品使用 PNG。 |
+| POST /repaint/projects/{projectId}/runs/{runId}/assets/{assetId}/candidates?setAsPrimary=true | 平台派单使用平台 Key，携带 X-Operator，按同一任务项上传 PNG。核对 done 为 true，variantId、currentVariantId 与回执一致。接口支持 PNG、JPEG、WebP、GIF，Content-Type 与实际内容匹配，单图上限 10 MiB。工作区定妆成品使用验收通过的无额外标注 PNG。映射文件的 imagePath、成品包和平台主图指向同一份图片内容。 |
 | POST /projects/{projectId}/assets/{assetId}/candidates?setAsPrimary=true | 仅供单独取得组织 Key 授权的普通资产操作。平台 Key 的派单使用上一行的轮次接口。 |
 
 先打开本项原图，与同一项的 description、character、scene、effectiveEra 一起核对目标和视觉特征。图文对照仍无法判断时取 episodeSourceVideo.url，复用本轮缓存的分集原片。refShot 是从 1 开始的原片镜号，refTime 是从片头起算的秒数，0 有效。先看参考时间前后的短片段，仍无法确认才扩大范围，记录实际采用时间。缺少来源时用分集接口按集匹配 sourceVideo.url，或补查资产详情。视频与图片下载均不转发平台 Key。链接过期后重新取详情刷新。最后一项成功后由平台自动切换到状态 2，回读项目清单和项目列表确认。
@@ -24,6 +24,20 @@
 4. 结束时重新读取全量台账，核对每个允许类型的入选资产均有输出或明确的未交付原因。逐项核对原片文件、设定图相对路径、有效回执及生效主图；单独列出跳过或排除的资产。平台状态 2 仅表示平台轮次结束，全部入选资产完成核对后才报告整项目完成。
 
 交付 JSON 顶层记录 projectId、platformRunId、独立执行编号、assets、skipped。每条入选资产记录 assetId、type、episodeNumber、name、groupId、groupStatus、sourceImageUrl、inputVariantId（如有）、imagePath；人物额外记录 personId、castRole、roleSource 和 roleEvidence。已上传项补充 variantId、primaryImageUrl，并在本地回执记录图片 SHA-256。暂定项保留 groupEvidence，跳过或未交付项记录原因。同组资产共享同一个 imagePath。
+
+### 图像生成模型记录
+
+在项目根目录使用 `.venv\Scripts\python.exe -X utf8 scripts\repaint_image_model.py record RUN_DIR IMAGE --tool TOOL`。RUN_DIR 是本轮目录，IMAGE 是刚保存的实际成图路径，TOOL 是本次使用的图像生成工具。脚本按图片 SHA-256 保存到本轮的 `image-models/`，保留每次重绘及最终采用版本的记录。
+
+- 本次图像生成响应披露了模型标识时，传 `--model MODEL --source generation-response --reference "调用标识及响应字段名"`，按返回原文记录。动态别名仅表示服务披露了该别名。若从本次成图的生成元数据读取，使用 `--source image-metadata`，并写明字段位置。
+- 若 PNG 的 C2PA 生成信息只写了 `gpt-image`，传 `--family gpt-image --source image-metadata --reference "C2PA actions.softwareAgent.version"`。服务和成图都未披露型号时，保留工具名及可用的调用标识，`modelId` 留空。若本次请求显式指定了图像模型，可另传 `--requested MODEL`。执行对话的模型和工具文档里的默认值不能作为本张图的生成依据。
+- 清单定稿后、制作交付 ZIP 前，运行 `.venv\Scripts\python.exe -X utf8 scripts\repaint_image_model.py attach RUN_DIR\asset-map.json`。它按实际入选文件的摘要将记录复制到每条资产。归档时使用这份清单。若出现 `unrecorded`，检查该图的生成记录；无法取得历史证据时保留该状态。已登记但服务未披露具体版本的图标为 `version-undisclosed`。
+
+### 派单回传超时与回执恢复
+
+`deliver` 在发送前记录成图路径、SHA-256、原图和主图版本、候选版本及关联成员。同一资产串行交付。响应丢失时先回读任务和资产详情。平台已完成且主图版本吻合时，已有回执能直接核对；原始应答丢失时，下载实际主图，校验其字节摘要，并将补建的核对记录标记为 `recoveredFromReadback`。
+
+仅在本轮仍处理中、没有已保存回执、主图和候选清单等仍与发送前一致时，自动补传同一份成图。每项每轮最多自动上传 10 次，含首次上传；续跑沿用已记录的次数。传输异常后，两次回读间的退避最长为 60 秒。平台明确限流时按 Retry-After 延后。出现 candidateSaved、版本或成员变化、成图内容不一致等情况时保留该项待核，其他项可继续。待核记录在本轮 `upload-pending` 下，通过后归档到 `upload-verified`；上传回执沿用 `upload-acks`。结轮核验逐项比对派单、回执、当前主图及原分组和成员。
 
 ## 平台 Key 建组、拆组与结轮后补关联
 

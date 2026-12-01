@@ -1,0 +1,1 @@
+{% extends "base.html" %}{% block body %}<section class="panel" {% if retry %}data-catalog-loading{% endif %}><h1>正在同步目录</h1><p>首次打开需从正式服读取清单。{% if retry %}同步完成后会自动显示。{% else %}请返回列表后重试。{% endif %}</p><a href="{{url_for('admin' if g.backoffice else 'home')}}">返回工作台</a></section>{% endblock %}

@@ -1,6 +1,15 @@
 /.env
+/.review-data/
 /.env.test
 /runs/
 /runs-test/
 /平台项目列表.md
 /models/yunet.onnx
+/.venv/
+__pycache__/
+*.py[cod]
+/.codex/*
+!/.codex/config.toml
+/handoff-*/
+/正式服图片抽查-*.png
+/自动转绘-测试服部署包.zip

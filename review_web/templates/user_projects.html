@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% from "macros.html" import csrf,pager with context %}
+{% block title %}分配剧集 · 审核后台{% endblock %}
+{% macro change(pid,action,label) %}<form class="push" method="post" action="{{url_for('admin')}}">{{csrf()}}
+{% if picking %}<input type="hidden" name="pick" value="1"><input type="hidden" name="q" value="{{term}}"><input type="hidden" name="page" value="{{page}}">{% endif %}
+<input type="hidden" name="action" value="{{action}}"><input type="hidden" name="uid" value="{{reviewer.id}}"><input type="hidden" name="project" value="{{pid}}"><button>{{label}}</button></form>{% endmacro %}
+{% block body %}<a class="crumb" href="{{url_for('users')}}">返回用户管理</a><h1>给 {{reviewer.name}} 分配剧集</h1>
+{% if picking %}
+<section class="panel"><h2>添加剧集</h2>
+<form class="actions" method="get" data-project-search>
+<input type="hidden" name="pick" value="1">
+<input aria-label="剧名" type="search" name="q" value="{{term}}" placeholder="输入部分剧名或关键词" autofocus>
+<button class="primary">搜索剧集</button></form>
+<div data-project-results><p aria-live="polite">可添加 {{total}} 部 · 按最近自动转绘时间倒序（北京时间）</p>
+{% for pid,title,time_label,stamp in hits %}<div class="line"><div><strong>{{title}}</strong><small>{{time_label}}</small></div>{{change(pid,'grant','分配')}}</div>{% else %}<p>没有匹配的可添加剧集。</p>{% endfor %}{{pager(total,page)}}</div></section>
+{% else %}<a class="btn primary" href="{{url_for('user_projects',uid=reviewer.id,pick=1)}}">添加剧集</a>{% endif %}
+<section class="panel"><h2>已分配剧集 · {{assigned|length}}</h2>{% for pid,title in assigned.items() %}<div class="line"><span>{{title}}</span>{{change(pid,'revoke','撤销分配')}}</div>{% else %}<p>该用户还没有分配剧集。</p>{% endfor %}</section>{% endblock %}

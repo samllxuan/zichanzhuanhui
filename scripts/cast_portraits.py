@@ -9,9 +9,9 @@ import numpy as np
 
 def make_board(files, output):
     model = Path(__file__).resolve().parents[1] / "models" / "yunet.onnx"
-    detector = cv2.FaceDetectorYN.create(str(model), "", (320, 320), 0.8)
+    detector = cv2.FaceDetectorYN.create("onnx", model.read_bytes(), b"", (320, 320), 0.8)
     columns = min(5, len(files))
-    board = np.full((ceil(len(files) / columns) * 190, columns * 156, 3), 248, np.uint8)
+    board = np.full((ceil(len(files) / columns) * 164, columns * 156, 3), 248, np.uint8)
     for i, path in enumerate(files):
         encoded = np.frombuffer(path.read_bytes(), dtype=np.uint8)
         image = cv2.imdecode(encoded, cv2.IMREAD_COLOR) if encoded.size else None
@@ -34,9 +34,8 @@ def make_board(files, output):
                                             float(np.degrees(np.arctan2(dy, dx))), 53 / distance)
         transform[:, 2] += np.array([78, 61]) - center
         crop = cv2.warpAffine(portrait, transform, (156, 164), borderMode=cv2.BORDER_REPLICATE)
-        x, y = (i % columns) * 156, (i // columns) * 190
+        x, y = (i % columns) * 156, (i // columns) * 164
         board[y:y+164, x:x+156] = crop
-        cv2.putText(board, path.stem, (x+4, y+183), cv2.FONT_HERSHEY_SIMPLEX, .52, (40, 40, 40), 1)
     ok, encoded_board = cv2.imencode(output.suffix, board)
     if not ok:
         raise OSError(f"无法保存正脸对照 {output}")

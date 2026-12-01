@@ -1,0 +1,7 @@
+{% extends "base.html" %}{% from "macros.html" import csrf with context %}
+{% block title %}创建用户 · 审核后台{% endblock %}
+{% block body %}<a class="crumb" href="{{url_for('users')}}">返回用户管理</a><h1>创建用户</h1>
+<section class="panel narrow"><form method="post" action="{{url_for('admin')}}" class="stack">{{csrf()}}
+<input type="hidden" name="action" value="create"><label>审核员账号<input required maxlength="64" name="name" autocomplete="off" autofocus></label>
+<label>初始密码<input required type="password" minlength="10" maxlength="256" name="password" autocomplete="new-password" placeholder="至少 10 位"></label>
+<button class="primary">创建并分配剧集</button></form></section>{% endblock %}

@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% from "macros.html" import photo,csrf with context %}
+{% block title %}待修改 · 审核管理后台{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='rework.css') }}">
+<script type="module" src="{{ url_for('static', filename='rework.js') }}"></script>
+{% endblock %}
+{% block body %}
+<div class="rework-layout" data-watch="{{ watch }}">
+  <aside class="drama-rail" aria-labelledby="rail-title">
+    <h2 id="rail-title">重绘跟进</h2>
+    {% if dramas %}
+    <input type="search" aria-label="搜索剧名" placeholder="搜索剧名" id="drama-search" autocomplete="off">
+    <ul class="drama-list">
+      {% for drama in dramas %}
+      <li data-title="{{ drama.title }}"><a href="{{ url_for('rework', project=drama.pid) }}"
+          {% if active and active.pid == drama.pid %}aria-current="page"{% endif %}>
+        <strong>{{ drama.title }}</strong>
+        <small>{% if drama.state == 'ready' %}{{ drama.count }} 张待修改 · {{ drama.rechecks }} 张待复核{% elif drama.state == 'loading' %}正在核对版本{% else %}目录读取失败{% endif %}</small>
+      </a></li>
+      {% endfor %}
+    </ul>
+    <p id="search-empty" hidden>没有匹配的剧集</p>
+    {% else %}<p>暂无待修改剧集</p>{% endif %}
+  </aside>
+  {% if active and active.state == 'ready' %}
+  <section class="rework-content" aria-labelledby="drama-title">
+    <div class="drama-heading"><h1 id="drama-title">{{ active.title }}</h1>
+      <p>{{ active.notes }} 条意见</p>
+      <nav class="work-tabs" aria-label="重绘状态">{% for value,label,count in [('changes','待修改',active.count),('recheck','待复核',active.rechecks)] %}
+        <a href="{{ url_for('rework',project=active.pid,tab=value) }}" {% if value==tab %}aria-current="page"{% endif %}>{{ label }} <b>{{ count }}</b></a>
+      {% endfor %}</nav>
+    </div>
+    <div class="rework-cards">
+    {% for item in visible %}
+      <article class="rework-card"{% if tab=='recheck' %} data-recheck{% endif %}>
+        <h2>{{ item.name }}</h2>
+        <p class="picture-meta">{{ types.get(item.row.kind, item.row.kind) }} · 图 {{ item.number }} · {{ item.episodes }}</p>
+        <div class="compare-pair">
+        {% for side, label in [('source','原图'), ('adopted','新版待复核' if tab=='recheck' else '替换图')] %}
+          <figure><figcaption>{{ label }}</figcaption>{{ photo(active.pid, item.row, side, true) }}</figure>
+        {% endfor %}
+        </div>
+        <h3>{{ '上次退回原因' if tab=='recheck' else '退回原因' }}</h3>
+        {% for note in item.feedback %}
+        <blockquote><p>{{ note.note }}</p><cite>{{ note.reviewer or '审核员' }}</cite></blockquote>
+        {% endfor %}
+        {% if tab=='recheck' %}
+        {% macro fields() %}{{ csrf() }}<input type="hidden" name="origin" value="list"><input type="hidden" name="back" value="rework">
+          <input type="hidden" name="version" value="{{ item.row.version }}"><input type="hidden" name="previous" value="{{ mine.get((item.row.id,item.row.version),0) }}">{% endmacro %}
+        <div class="recheck-actions"><form method="post" action="{{ url_for('compare',p=active.pid,a=item.row.id) }}">
+          {{ fields() }}<button class="primary" name="decision" value="pass">复核通过</button></form>
+          <details><summary>再次退回</summary><form method="post" action="{{ url_for('compare',p=active.pid,a=item.row.id) }}">
+            {{ fields() }}<label>本次退回原因<textarea name="note" required maxlength="2000"></textarea></label>
+            <button name="decision" value="changes">提交退回</button></form></details></div>
+        {% endif %}
+      </article>
+    {% else %}<p>当前没有{{ '待复核' if tab=='recheck' else '待修改' }}的图片。</p>
+    {% endfor %}
+    </div>
+    {% if last > 1 %}
+    <nav class="pager" aria-label="待修改图片分页">
+      {% if page > 1 %}<a href="{{ url_for('rework',project=active.pid,tab=tab,page=page-1) }}">上一页</a>{% endif %}
+      <span>{{ page }} / {{ last }}</span>
+      {% if page < last %}<a href="{{ url_for('rework',project=active.pid,tab=tab,page=page+1) }}">下一页</a>{% endif %}
+    </nav>{% endif %}
+  </section>
+  {% if pictures and tab=='changes' %}<aside class="manifest" aria-labelledby="manifest-title">
+    <div class="manifest-head"><h2 id="manifest-title">重绘清单预览</h2>
+      <p>{{ active.title }} · 全部 {{ active.count }} 张图</p>
+    </div>
+    <div class="manifest-body" tabindex="0" aria-label="整剧清单内容">
+      <p class="manifest-intro">{{ manifest.split('\n')[0] }}</p>
+      <ol>{% for item in pictures %}
+        <li><strong>{{ item.name }} · 图 {{ item.number }}</strong>
+          <small>{{ types.get(item.row.kind, item.row.kind) }} · {{ item.episodes }}</small>
+          {% for note in item.feedback %}<p class="preview-note">{{ note.reviewer or '审核员' }}：{{ note.note }}</p>{% endfor %}
+        </li>
+      {% endfor %}</ol>
+      <details><summary>查看完整文本及资产 ID</summary><pre>{{ manifest }}</pre></details>
+    </div>
+    <div class="manifest-actions">
+      <button class="primary" id="copy-manifest" type="button" data-url="{{ url_for('rework_manifest',p=active.pid) }}" data-digest="{{ digest }}" data-csrf="{{ session.csrf }}">复制本剧重绘清单</button>
+      <p id="copy-status" role="status" aria-live="polite"></p>
+      <a href="{{ url_for('rework',project=active.pid) }}" id="refresh-manifest" hidden>刷新清单</a>
+      <label id="manual-copy" hidden>可全选并手动复制<textarea readonly rows="5"></textarea></label>
+    </div>
+  </aside>{% endif %}
+  {% else %}
+  <section class="rework-empty" {% if active and active.state == 'loading' %}data-catalog-loading{% endif %}>
+    {% if active %}<h1>{{ active.title }}</h1>
+      {% if active.state == 'loading' %}<p>正在核对正式服图片版本，完成后将自动显示清单。</p>
+      {% else %}<p>正式服目录暂时无法读取。</p><a href="{{ url_for('rework', project=active.pid) }}">重新读取</a>{% endif %}
+    {% elif request.args.get('project') %}<h1>这部剧暂无待修改图片</h1>
+      <p>可以从左侧选择其他剧集。</p><a href="{{ url_for('rework') }}">返回待修改剧集</a>
+    {% else %}<h1>暂无待修改图片</h1><p>审核员退回当前替换图后，剧集和修改意见会显示在这里。</p>{% endif %}
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

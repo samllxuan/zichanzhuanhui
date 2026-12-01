@@ -1,0 +1,43 @@
+{% extends "base.html" %}{% from "macros.html" import csrf,photo,pager with context %}{% block body %}<a class="crumb" href="/">剧集工作台</a><div class="heading"><div><h1>{{title}}</h1><p data-asset-size>共 {{size}} 项已替换资产</p></div><a class="btn" href="{{url_for('opinions',p=p)}}">审核意见</a></div><div class="metrics">{% for s in states %}<a href="{{url_for('assets',p=p,state=s)}}"><span>{{s}}</span><b>{{counts[s]}}</b></a>{% endfor %}</div>
+<form class="filters"><select name="episode" aria-label="集数"><option value="">全部集数</option>{% for n in episodes %}<option value="{{n}}" {{'selected' if request.args.episode==n|string}}>第 {{n}} 集</option>{% endfor %}</select><select name="kind" aria-label="类型"><option value="">全部类型</option>{% for k,v in types.items() %}<option value="{{k}}" {{'selected' if request.args.kind==k}}>{{v}}</option>{% endfor %}</select><select name="state" aria-label="状态"><option value="">全部状态</option>{% for s in states %}<option {{'selected' if request.args.state==s}}>{{s}}</option>{% endfor %}</select><button>筛选</button><span>{{total}} 项</span></form>
+{% from "macros.html" import reason_list %}
+<div class="cards" data-revision="{{revision}}" data-page="{{page}}">
+{% for r in items %}
+{% set last = last_decision.get((r.id,r.version)) %}
+{% set mine = last and last.decision == 'pass' %}
+<article data-card="{{r.card_id}}" data-image="{{r.id}}:{{r.version}}" data-approved="{{1 if r.picture_status == '已通过' else 0}}" data-rejected="{{1 if r.picture_status == '需修改' else 0}}">
+  <div class="mini">{{photo(p,r,'source',true)}}{{photo(p,r,'adopted',true)}}</div>
+  <a class="cardlink" href="{{url_for('compare',p=p,a=r.id,**request.args)}}">
+    <span class="meta">{{types.get(r.kind,r.kind)}} · {% if r.episode_count > 1 %}共 {{r.episode_count}} 集{% else %}第 {{r.episode or '—'}} 集{% endif %}</span>
+    <h3>{{r.card_name}}</h3>
+    {% if r.picture_count > 1 %}<span class="meta">{{r.picture_count}} 张采用图 · <span data-reviewed="{{r.reviewed_count}}">已审 {{r.reviewed_count}} 张</span></span><br>{% endif %}
+    <span class="state">{% if r.picture_count > 1 %}图 {{r.picture_number}} · {% endif %}<span data-picture-status>{{r.picture_status}}</span></span>
+  </a>
+  <div class="return-reasons" {% if not r.return_reasons %}hidden{% endif %}>
+    <strong>退回原因</strong>{{reason_list(r.return_reasons)}}
+  </div>
+  <div data-other-returns>{% if r.other_returns %}
+    <details><summary>其他已退回的替换图（{{r.other_returns|length}} 张）</summary>
+    {% for number,reasons in r.other_returns %}<div class="return-reasons"><strong>图 {{number}} · 退回原因</strong>{{reason_list(reasons)}}</div>{% endfor %}
+    </details>{% endif %}</div>
+  <form method="post" action="{{url_for('compare',p=p,a=r.id,**request.args)}}" class="card-review" data-my-pass="{{1 if mine else 0}}"
+        data-subject="{{r.card_name}} · 第 {{r.episode or '—'}} 集{% if r.picture_count > 1 %} · 替换图 {{r.picture_number}}/{{r.picture_count}}{% endif %}">
+    {{csrf()}}<input type="hidden" name="origin" value="list"><input type="hidden" name="version" value="{{r.version}}">
+    <input type="hidden" name="previous" value="{{last.id if last else 0}}">
+    <button type="submit" name="decision" value="pass" class="primary" {% if mine %}disabled{% endif %}>{{('已通过' if r.picture_status == '已通过' else '我已通过') if mine else ('确认通过' if r.picture_status == '已通过' else '通过')}}</button>
+    <button type="button" data-reject aria-haspopup="dialog">不通过</button>
+  </form>
+</article>
+{% else %}<p>{{'当前筛选下没有已替换资产。' if size else '这部剧暂无已替换资产。'}}</p>{% endfor %}
+</div><div data-list-pager>{{pager(total,page)}}</div>
+<div class="review-feedback" role="status" aria-live="polite" aria-atomic="true"></div>
+<dialog id="reject-review" aria-labelledby="reason-title">
+  <form class="stack">
+    <div><h2 id="reason-title">不通过原因</h2><p data-subject-label></p></div>
+    <label>原因<textarea name="note" required maxlength="2000" autofocus placeholder="请说明这张替换图需要修改的地方"></textarea></label>
+    <p class="review-error" role="alert" hidden></p>
+    <div class="actions"><button type="button" data-cancel>取消</button><button type="submit" class="primary">提交原因</button></div>
+  </form>
+</dialog>
+<script defer src="{{url_for('static',filename='list-review.js')}}"></script>
+{% endblock %}

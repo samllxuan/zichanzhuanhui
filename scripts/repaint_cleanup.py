@@ -1,0 +1,168 @@
+"""Remove downloaded media only after the corresponding run is verified."""
+import hashlib
+import json
+import re
+from contextlib import nullcontext
+from urllib.parse import quote
+
+import requests
+
+if __package__:
+    from .repaint_lock import acquire
+else:
+    from repaint_lock import acquire
+
+
+IMAGE_SUFFIXES = {"", ".img", ".image", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp"}
+
+
+def read_record(path):
+    record = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(record, dict):
+        raise ValueError(f"无效记录 {path.name}")
+    return record
+
+
+def local_path(path, root):
+    # The application's ROOT is already canonical. Reject links and junctions
+    # even when they point to another run inside this same installation.
+    return path.is_relative_to(root) and path.resolve() == path
+
+
+def children(directory, root):
+    if local_path(directory, root) and directory.is_dir():
+        yield from (p for p in directory.iterdir() if local_path(p, root))
+
+
+def media_files(folder):
+    for name in ("originals", "inputs"):
+        for path in children(folder / name, folder):
+            if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file():
+                yield path
+    review = folder / "video-review"
+    for path in children(review / "episodes", folder):
+        if re.fullmatch(r"[0-9a-f]{64}\.video", path.name) and path.is_file():
+            yield path
+    for directory in children(review, folder):
+        if re.fullmatch(r"ep[0-9]+-range", directory.name):
+            path = directory / "source.mp4"
+            if local_path(path, folder) and path.is_file():
+                yield path
+    for directory in children(folder / "video-parts", folder):
+        if directory.name.isdecimal():
+            for path in children(directory, folder):
+                if path.name.isdecimal() and path.is_file():
+                    yield path
+
+
+def awaiting_upload_check(folder):
+    if next((folder / "upload-pending").glob("*.json"), None):
+        return True
+    if not (folder / "upload-verified").is_dir():
+        return False
+    report = folder / "upload-verification.json"
+    if report.is_file():
+        try:
+            data = read_record(report)
+        except (ValueError, OSError):
+            return True
+        return not (data.get("complete") and data.get("runId") == folder.name)
+    return True
+
+
+def local_hold(folder):
+    if awaiting_upload_check(folder):
+        return True
+    for name in ("scope.json", "dispatch.json"):
+        path = folder / name
+        if not local_path(path, folder):
+            return True
+        if path.exists():
+            record = read_record(path)
+            if (record.get("projectId", folder.parents[1].name) != folder.parents[1].name
+                    or record.get("runId", folder.name) != folder.name or record.get("hold")):
+                return True
+            if name == "dispatch.json" and record.get("status") not in ("complete", "completed"):
+                return True
+    return False
+
+
+def confirmed_assets(task, folder):
+    items = task.get("items")
+    if (task.get("status") != 2 or task.get("runId") != folder.name
+            or not isinstance(items, list) or not items
+            or task.get("total", len(items)) != len(items) or task.get("done", len(items)) != len(items)):
+        return set()
+    assets = set()
+    for item in items:
+        if not isinstance(item, dict):
+            return set()
+        asset = item.get("assetId")
+        variant = item.get("variantId")
+        if (not isinstance(asset, str) or not asset or asset in assets or item.get("done") is not True
+                or not variant or variant != item.get("currentVariantId")):
+            return set()
+        ack = folder / "upload-acks" / (hashlib.sha256(asset.encode()).hexdigest() + ".json")
+        if not local_path(ack, folder) or not ack.is_file():
+            return set()
+        record = read_record(ack)
+        receipt = record.get("receipt")
+        if (record.get("assetId") != asset or not isinstance(receipt, dict)
+                or receipt.get("assetId") != asset or receipt.get("runId") != folder.name
+                or receipt.get("done") is not True or receipt.get("variantId") != variant):
+            return set()
+        assets.add(asset)
+    return assets
+
+
+def clean_run(queue, folder, apply):
+    if local_hold(folder) or next(media_files(folder), None) is None:
+        return None
+    lock_path = folder / "worker.lock"
+    if not local_path(lock_path, folder):
+        return None
+    # Use the worker's own lock across both readback and deletion. Migrated
+    # runs can have a started marker without a lock file on this machine.
+    with (lock_path.open("a+b") if apply or lock_path.exists() else nullcontext()) as lock:
+        if lock is not None:
+            try:
+                acquire(lock, wait=False)
+            except BlockingIOError:
+                return {"skipped": "worker-active"}
+        if local_hold(folder):
+            return {"skipped": "held"}
+        project = folder.parents[1].name
+        detail = queue.request("/projects/" + quote(project, safe=""))
+        if detail.get("projectId") != project or detail.get("repaintStatus") != 2:
+            return {"skipped": "project-not-complete"}
+        assets = confirmed_assets(detail.get("repaintTask") or {}, folder)
+        if not assets:
+            return {"skipped": "run-or-receipts-unconfirmed"}
+        count = size = 0
+        for path in media_files(folder):
+            if path.parent.name in ("originals", "inputs") and path.stem not in assets:
+                continue
+            length = path.stat().st_size
+            if apply:
+                path.unlink()
+            count += 1
+            size += length
+        return {"files": count, "bytes": size}
+
+
+def clean_cache(queue, apply=False):
+    root = queue.runs_dir
+    results = []
+    for folder in sorted(root.glob("*/auto/*")):
+        if not local_path(folder, root) or not folder.is_dir():
+            continue
+        try:
+            result = clean_run(queue, folder, apply)
+        except (OSError, ValueError, RuntimeError, requests.RequestException) as exc:
+            result = {"error": str(exc)}
+            # The scheduler must observe the platform's backoff for this env.
+            if isinstance(exc, RuntimeError) and str(exc).startswith("HTTP 429"):
+                raise
+        if result is not None:
+            results.append({"projectId": folder.parents[1].name, "runId": folder.name, **result})
+    return {"mode": "apply" if apply else "preview", "runs": results}
