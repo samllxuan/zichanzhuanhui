@@ -43,7 +43,7 @@
 
 已获转绘授权时，回读返回 `verified: true` 即按组使用已核对的原图、项目和分集资料生成并验收。尚无轮次时，成图保存在项目的 `pre-dispatch/artwork/`，逐组记录平台组号、成员 ID、原图版本、提示词和成图摘要。独立项按自身资产 ID 记录。平台派单可与本地出图并行。回传时才需要有效的 `runId` 和清单代表项；按实际成员和原图版本匹配已验收图片，来源或造型有变化的组重新核对。
 
-在测试环境使用以下入口，正式环境省略 `--env test`。命令前缀均为 `python3 scripts/repaint_queue.py --env test`。
+下面三步是测试服流程，命令前缀为 `python3 scripts/repaint_queue.py --env test`。正式服按下文「新派单的限定执行入口」和「执行步骤」交付。
 
 1. 项目要求出图时，建组命令使用 `prepare-links PROJECT_ID PLAN.json --repaint` 登记转绘授权。建组核验通过后直接执行 `group-inputs PROJECT_ID`。轮次尚未发起且有未验收组时，`poll` 的 `prepareArtwork` 会提示原项目窗口续跑。仅要求建组时省略 `--repaint`。
    从 `items` 取各组的 `inputId`、成员资料及 `sourceUrls`，使用各成员自己的原图看图设计。已有 `acceptedImage` 的组直接复用；`skipped` 中的组按原因复核。执行 `group-prompt PROJECT_ID INPUT_ID DESIGN.txt` 取得完整提示词，默认合入全组成员资料；已目视确定参考成员时，可用 `--reference-asset` 传入它的实际资产 ID。将提示词交给图像工具，按主 Skill 要求出图并验收。用户暂停项目时，在该项目的 `pre-dispatch/artwork/scope.json` 记录 `projectId` 与 `hold: true`，并停止当前窗口正在派发的图像调用。
@@ -94,7 +94,7 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 调度器首次派发正式服状态 1、零交付的项目时，在预留后、发出派工前运行 `repaint_queue.py --env prod capture-dispatch PROJECT_ID SEED_RUN_ID`。它从正式服读项目详情，把原始派单写入这一轮的 `dispatch-inputs.json`。首次创建窗口后由调度器及时登记该轮 `dispatch.json` 的环境、项目、轮次和执行窗口 ID。同一项目已绑定窗口时先登记这次派单再唤回。派工消息同时发出两个完整 ID、原始授权出处和本节的入口。
 
-执行窗口的第一条命令是 `repaint_queue.py --env prod assigned-task PROJECT_ID SEED_RUN_ID`。它只读取本地派发快照并检查窗口归属。新窗口早于绑定落盘时，调度器补齐自身已创建窗口的绑定；原窗口再次读取。然后按原帧和剧情复核成员归属，将分组方案、设计文本、目视验收记录和 PNG 保存在本项目的轮次或准备目录。后续命令使用同一前缀 `repaint_queue.py --env prod --assigned-run SEED_RUN_ID`。
+执行窗口的第一条命令是 `repaint_queue.py --env prod assigned-task PROJECT_ID SEED_RUN_ID`。它只读取本地派发快照并检查窗口归属。调度器在该派单的 `dispatch.json` 记录 `authorizationThreadId`、`authorizationTurnId`、`authorizationUserItemId`，用到了前文提议时也记录 `authorizationProposalTurnId`。项目窗口按返回的 `authorizationSource` 到原对话核对用户消息和适用范围。旧记录缺字段时从原对话查证。新窗口早于绑定落盘时，调度器补齐自身已创建窗口的绑定，原窗口再次读取。然后按原帧和剧情复核成员归属，将分组方案、设计文本、目视验收记录和 PNG 保存在本项目的轮次或准备目录。后续命令使用同一前缀 `repaint_queue.py --env prod --assigned-run SEED_RUN_ID`。
 
 1. 执行 `prepare-links PROJECT_ID PLAN.json --repaint`。方案中的 `runId` 使用原始派单 ID。由实际预检、提交和逐成员回读取得生效轮次 `RUN_ID`。中断时用原方案和原始派单 ID 对账。
 2. 在交互终端执行 `start PROJECT_ID RUN_ID --no-deliver` 并持锁。用 `task-inputs`、`group-inputs`、`group-prompt` 和需要时的 `review-video` 取得材料。用 `accept-group PROJECT_ID INPUT_ID FILE.png --no-deliver` 核对平台输入并保存本地验收图和 SHA-256。人形角色附正脸验收记录。
@@ -120,7 +120,7 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 ### 执行步骤
 
-正式服定时派工使用上文的限定入口和分批回传参数。既有轮次的原窗口在重新取得锁时也使用 `start --no-deliver`。下文的常规命令示例适用于各自已有的派单与交付方式。
+正式服新派单和旧轮次都将开工、验收归档和上传分开。旧轮次沿用已绑定的项目窗口、已有轮次和分组快照。正式服 `start` 默认只开工持锁，`accept-group` 默认只归档，`resume-uploads` 只处理已经登记的未决上传。用 `task-inputs` 取得已匹配的 `assetId`、`memberIds`、`preparedSha256` 后，原窗口按上文的分批回传参数提交。测试服保留开工和验收时自动回传的行为。
 
 正式服状态 1 的新派单先完成上文的派单归组。执行方先用 `task` 取本轮清单和原图，复核可共图的成员，按当前 `runId` 执行 `prepare-links` 并回读分组。全部应当独立时也用真实单成员方案核验。取得与派单成员匹配的关联回执后，才用实际生效的轮次执行第 3 步。`awaiting-verified-links` 或 `dispatch-groups-mismatch` 由原项目对话接续归组和核对。
 

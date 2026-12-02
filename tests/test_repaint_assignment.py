@@ -77,6 +77,20 @@ class AssignedWorkerTests(unittest.TestCase):
     def capture(self):
         self.run_command("capture-dispatch", self.project, self.seed, scoped=False)
 
+    def test_dispatch_presents_only_traceable_user_message_references(self):
+        self.capture()
+        owner = dict(self.owner, authorizationThreadId=str(uuid4()), authorizationTurnId=str(uuid4()),
+                     authorizationMessageId="legacy-display-id")
+        for canonical in (None, "legacy-display-id", str(uuid4())):
+            with self.subTest(canonical=canonical):
+                write_record(self.assignment.folder / "dispatch.json", dict(owner, authorizationUserItemId=canonical))
+                task = self.run_command("assigned-task", self.project, self.seed, scoped=False)
+                if canonical and canonical != "legacy-display-id":
+                    self.assertEqual(task["authorizationSource"], {"threadId": owner["authorizationThreadId"],
+                                     "turnId": owner["authorizationTurnId"], "userMessageId": canonical})
+                else:
+                    self.assertIsNone(task["authorizationSource"])
+
     def test_scoped_commands_from_dispatch_to_verified_main_image(self):
         self.capture()
         with patch.object(repaint_queue, "configuration", side_effect=AssertionError("read credentials")):
@@ -98,7 +112,19 @@ class AssignedWorkerTests(unittest.TestCase):
         image.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
         accepted = self.run_command("accept-group", self.project, group["inputId"], image)
         self.assertNotIn("delivery", accepted)
-        self.run_command("resume-uploads", self.project, self.next_run, "--pending-only")
+        # A legacy worker without the assigned prefix or optional flags must
+        # reach the same local-only boundary, including when resuming a lease.
+        self.run_command("accept-group", self.project, group["inputId"], image, scoped=False)
+        with patch("sys.stdin") as stdin, patch("scripts.repaint_approval.wait_for_release",
+                                                return_value="terminal-closed") as wait:
+            stdin.isatty.return_value = True
+            self.assertTrue(self.run_command("start", self.project, self.next_run, scoped=False)["working"])
+            wait.assert_called_once()
+        self.run_command("resume-uploads", self.project, self.next_run, scoped=False)
+        item, = self.run_command("task-inputs", self.project, self.next_run)["items"]
+        self.assertEqual(item["preparedSha256"], accepted["sha256"])
+        self.assertEqual(item["memberIds"], ["A", "B"])
+        self.assertFalse(self.api.uploads)
         batch = ["deliver-groups", self.project, self.next_run, "--image"]
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             self.run_command(*batch[:-1])

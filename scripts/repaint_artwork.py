@@ -512,7 +512,8 @@ def dispatch_artwork(queue, project, detail, item):
             raise ValueError("本地验收成图缺失或摘要已变化")
     except (FileNotFoundError, ValueError) as exc:
         return {"preparationIssue": str(exc)}
-    return {"preparedImage": file}
+    # approved_image has verified that the PNG hashes to its archive filename.
+    return {"preparedImage": file, "preparedSha256": Path(file).stem}
 
 
 def check_artwork_upload(queue, project, task, item, file, digest):
@@ -603,6 +604,8 @@ def deliver_approved(queue, project, task, *, only_members=None, automatic=False
 
 
 def auto_deliver(queue, project, run=None, *, only_members=None, skip_pending=False):
+    if queue.environment == "prod":
+        return None  # Production batches are submitted explicitly after local acceptance.
     folder = artwork_folder(queue, project)
     request = folder / "request.json"
     if not request.is_file() or drawing_paused(queue, project):

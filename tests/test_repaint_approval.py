@@ -95,3 +95,19 @@ print(reason, flush=True)
                 self.queue, "detail", return_value={"status": 1, "runId": "new"}):
             self.assertEqual(self.queue.pending()["pending"][0]["projectId"], "p")
         self.queue.check_write_hold("p", "new")
+
+    def test_scheduler_resumes_same_started_run_only_after_both_hold_records_are_resolved(self):
+        (self.folder / "started").touch()
+        paths = [self.folder / "approval-block.json", self.folder / "dispatch.json"]
+        for path in paths:
+            write_record(path, self.block)
+        resolved = dict(self.block, status="resolved", adminReviewRequired=False)
+        projects = [{"projectId": "p", "repaintStatus": 3}]
+        with patch.object(self.queue, "pages", return_value=projects), patch.object(
+                self.queue, "detail", return_value={"status": 3, "runId": "r"}):
+            write_record(paths[0], resolved)
+            self.assertEqual(self.queue.pending()["resume"], [])
+            write_record(paths[1], resolved)
+            report = self.queue.pending()
+        self.assertNotIn("waitingForAdmin", report)
+        self.assertEqual([row["runId"] for row in report["resume"]], ["r"])

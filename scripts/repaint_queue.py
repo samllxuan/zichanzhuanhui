@@ -603,18 +603,18 @@ def main():
         notice.add_argument(field)
     notice.add_argument("--review-ticket",required=True)
     args = parser.parse_args()
+    if args.env == "prod":
+        if args.cmd in {"start", "accept-group"}:
+            args.no_deliver = True
+        elif args.cmd == "resume-uploads":
+            args.pending_only = True
     scoped_commands = {"prepare-links", "start", "task-inputs", "review-video", "group-inputs",
                        "group-prompt", "accept-group", "deliver-groups", "resume-uploads", "verify-uploads"}
     if args.assigned_run or args.cmd in {"capture-dispatch", "assigned-task"}:
         if args.env != "prod" or (args.assigned_run and args.cmd not in scoped_commands):
             parser.error("该命令不在正式服已派单执行范围内")
-        if args.assigned_run:
-            if args.cmd in {"accept-group", "start"}:
-                args.no_deliver = True
-            elif args.cmd == "resume-uploads":
-                args.pending_only = True
-            elif args.cmd == "deliver-groups" and not args.image:
-                parser.error("已派单窗口批量回传必须逐项列出 --image ASSET_ID=SHA256")
+        if args.assigned_run and args.cmd == "deliver-groups" and not args.image:
+            parser.error("已派单窗口批量回传必须逐项列出 --image ASSET_ID=SHA256")
         assignment = Assignment(ROOT / settings["prod"]["runs_directory"], args.project,
                                 args.assigned_run or args.run)
         if args.cmd == "assigned-task":

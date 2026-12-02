@@ -100,4 +100,4 @@ description: 从剧集资产平台归集角色、场景和道具，结合每项�
 
 打包前将最终入选图的生成记录按文件摘要写入 `asset-map.json` 的 `imageGeneration`，让共用同一张成图的资产都能查到其模型。
 
-用户已授权按组转绘时，派单开工会自动回传已验收图，开工后新通过的组在登记验收时自动回传。原项目窗口中断续跑时执行 `resume-uploads`，核对回执、当前主图和候选记录，并补传已验收但尚未发起上传的项。普通派单仍通过 `deliver` 逐项交付。结轮时运行 `verify-uploads` 核对实际生效版本和同组成员。具体命令见[定时扫描与续跑](references/schedule.md)。
+正式服由项目窗口自动分两步交付。开工后用 `accept-group` 保存本地验收图。按 `task-inputs` 的真实代表项和 `preparedSha256` 组批，通过 `deliver-groups PROJECT_ID RUN_ID --image ASSET_ID=SHA256` 申请执行回传并设置主图，每个代表项列一次。中断续跑时用 `resume-uploads` 对账已经发起的上传，再提交尚待交付的验收图。测试服在开工和按组验收时自动匹配并回传。结轮时用 `verify-uploads` 核对实际生效版本和同组成员。具体命令见[定时扫描与续跑](references/schedule.md)。

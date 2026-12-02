@@ -86,14 +86,26 @@ class Assignment:
             if (scope.get("hold") or scope.get("projectId", self.project) != self.project
                     or scope.get("runId", self.seed) != self.seed):
                 raise ValueError("原始派单已暂停或范围不符")
+        return dispatch
 
     def snapshot(self):
-        self.check_owner()
+        dispatch = self.check_owner()
         record = read_record(self.folder / "dispatch-inputs.json")
         if (record.get("environment"), record.get("projectId"), record.get("runId"),
                 record["task"].get("runId")) != ("prod", self.project, self.seed, self.seed):
             raise ValueError("取材快照与原始派单不符")
-        return record["task"]
+        task = record["task"]
+        # These are pointers to the human message for independent review.
+        # They do not authorize an operation or clear a previous denial.
+        try:
+            source = {"threadId": checked_id(dispatch["authorizationThreadId"]),
+                      "turnId": checked_id(dispatch["authorizationTurnId"]),
+                      "userMessageId": checked_id(dispatch["authorizationUserItemId"])}
+            if dispatch.get("authorizationProposalTurnId"):
+                source["proposalTurnId"] = checked_id(dispatch["authorizationProposalTurnId"])
+        except (KeyError, ValueError):
+            source = None
+        return {**task, "authorizationSource": source}
 
     def current_run(self):
         journal = self.folder.parents[1] / "pre-dispatch" / "pending-links.json"
