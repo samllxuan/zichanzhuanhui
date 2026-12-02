@@ -13,9 +13,11 @@ import requests
 
 if __package__:
     from . import repaint_artwork as artwork
+    from . import repaint_approval
+    from .repaint_assignment import Assignment, members as assigned_members
     from . import repaint_dispatch, repaint_pending
     from .repaint_settings import review_receipt_url, settings
-    from .repaint_delivery import PlatformError, check_scope, reconcile, resume_uploads, verify_uploads
+    from .repaint_delivery import PlatformError, check_scope, reconcile, resume_uploads, verify_uploads, write_record
     from .repaint_cleanup import clean_cache, awaiting_upload_check, read_record
     from .repaint_lock import acquire
     from .repaint_video import review
@@ -23,10 +25,12 @@ if __package__:
     from .repaint_links import prepare_links, prepared_dispatch, queued_plan
 else:
     import repaint_artwork as artwork
+    import repaint_approval
+    from repaint_assignment import Assignment, members as assigned_members
     import repaint_dispatch
     import repaint_pending
     from repaint_settings import review_receipt_url, settings
-    from repaint_delivery import PlatformError, check_scope, reconcile, resume_uploads, verify_uploads
+    from repaint_delivery import PlatformError, check_scope, reconcile, resume_uploads, verify_uploads, write_record
     from repaint_cleanup import clean_cache, awaiting_upload_check, read_record
     from repaint_lock import acquire
     from repaint_video import review
@@ -96,6 +100,7 @@ def configuration(environment="prod"):
 
 
 class Queue:
+    environment = "prod"
     review_ticket = None
 
     def __init__(self, config):
@@ -108,6 +113,13 @@ class Queue:
         self.operator = settings[self.environment]["operator"]
 
     def request(self, path, method="GET", *, content_type="image/png", **kwargs):
+        if method in ("POST", "PATCH"):
+            target = re.fullmatch(r"/repaint/projects/([^/]+)/runs/([^/]+)/assets/[^/]+/candidates", path)
+            project_path = re.fullmatch(r"/projects/([^/]+)(?:/asset-links)?", path)
+            if target:
+                self.check_write_hold(*target.groups())
+            elif project_path and (kwargs.get("json") or {}).get("runId"):
+                self.check_write_hold(project_path[1], kwargs["json"]["runId"])
         headers = {"Authorization": f"Bearer {self.org}"}
         if method in {"PATCH", "POST", "DELETE"}:
             headers["X-Operator"] = quote(self.operator)
@@ -181,18 +193,59 @@ class Queue:
     def pending(self):
         pending, resume, prepare, drawing = [], [], [], []
         waiting, inventory, ready = [], [], []
+        unavailable = []
+        waiting_admin = []
+
+        def lookup(entry):
+            try:
+                return self.detail(entry["projectId"])
+            except PlatformError as exc:
+                if exc.status != 408 and not 500 <= exc.status < 600:
+                    raise
+                reason = f"HTTP {exc.status}"
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+                reason = type(exc).__name__
+            unavailable.append({**entry, "reason": reason})
+            return None
+
         for row in self.pages("/projects"):
             project = row["projectId"]
             entry = {"projectId": project, "name": row.get("name")}
             task = None
+            if row["repaintStatus"] in (1, 3):
+                auto = self.workdir(project)
+                held = {}
+                for directory in auto.glob("*"):
+                    if directory.is_dir():
+                        try:
+                            hold = repaint_approval.admin_hold(directory, self.environment, project, directory.name)
+                        except (OSError, ValueError):
+                            hold = {"reason": "unreadable-dispatch-or-approval-record"}
+                        if hold:
+                            held[directory.name] = hold
+                if held:
+                    task = lookup(entry)
+                    if task is None:
+                        continue
+                    run = task.get("runId")
+                    if run in held:
+                        if held[run]["reason"] == "awaiting-admin-review":
+                            try:
+                                occupied = repaint_approval.lock_held(auto / run / "worker.lock")
+                            except OSError:
+                                occupied = None
+                            waiting_admin.append({**entry, "runId": run, **held[run], "workerLockHeld": occupied})
+                        else:
+                            unavailable.append({**entry, "runId": run, **held[run]})
+                        continue
             pending_links = artwork.unfinished_regroup(self, project)
             if pending_links and row["repaintStatus"] == 1:
                 prepare.append({**entry, "planPath": pending_links["planPath"], "runId": pending_links["seed"],
                                 "repaint": pending_links["repaint"]})
                 continue
             if row["repaintStatus"] in (1, 3) and artwork.preparing_dispatch(self, project):
-                task = self.detail(project)
-                if task.get("status") != row["repaintStatus"]:
+                task = task or lookup(entry)
+                if task is None or task.get("status") != row["repaintStatus"]:
                     continue  # Project changed between list and detail. Recheck next poll.
                 problem = artwork.dispatch_problem(self, project, task)
                 if problem:
@@ -221,7 +274,9 @@ class Queue:
                 if row["repaintStatus"] == 2:
                     marked = [p for p in marked if awaiting_upload_check(p)]
                 if marked:
-                    task = task or self.detail(project)
+                    task = task or lookup(entry)
+                    if task is None:
+                        continue
                     run = task.get("runId")
                     if run and self.workdir(project, run) in marked:
                         if task.get("status") == 3:
@@ -239,6 +294,10 @@ class Queue:
             result["prepareArtwork"] = drawing
         if waiting:
             result["waitingForLinks"] = waiting
+        if unavailable:
+            result["unavailableProjects"] = unavailable
+        if waiting_admin:
+            result["waitingForAdmin"] = waiting_admin
         return result
 
     def workdir(self, project, run=None):
@@ -289,6 +348,11 @@ class Queue:
     def detail(self, project):
         detail = self.request("/projects/" + quote(project, safe=""))
         return detail["repaintTask"] or {}
+
+    def check_write_hold(self, project, run):
+        hold = repaint_approval.admin_hold(self.workdir(project, run), self.environment, project, run)
+        if hold:
+            raise ValueError(f"本轮正在等待管理员处理审批：{hold['record']}")
 
     def dispatch_link_check(self, project, task):
         return prepared_dispatch(self, project, task, validate=artwork.require_dispatch)
@@ -347,9 +411,10 @@ class Queue:
         return render_prompt(inputs["projectBrief"], item, design)
 
     @contextmanager
-    def start(self, project, run):
+    def start(self, project, run, *, deliver_ready=True):
         folder = self.workdir(project, run)
-        problem = self.assignment_problem(project, run)
+        problem = (self.assignment_problem(project, run)
+                   or repaint_approval.admin_hold(folder, self.environment, project, run))
         if problem:
             yield {"working": False, **problem}
             return
@@ -382,8 +447,9 @@ class Queue:
             if task["status"] == 3 and not marker.exists():
                 yield {"working": False, "reason": "started-elsewhere"}
                 return
-            if artwork.preparing_dispatch(self, project):
-                problem = artwork.dispatch_problem(self, project, task)
+            first_prod_start = self.environment == "prod" and task["status"] == 1
+            if first_prod_start or artwork.preparing_dispatch(self, project):
+                problem = artwork.dispatch_problem(self, project, task, require_verified=first_prod_start)
                 if problem:
                     yield {"working": False, "runId": run, **problem}
                     return
@@ -399,8 +465,10 @@ class Queue:
                                       json={"repaintStatus": 3, "runId": run})
                 if result.get("status") != 3 or result.get("runId") != run:
                     raise RuntimeError("开工回执未匹配当前轮次，请回读项目详情")
+                write_record(folder / "start-receipt.json", {"environment": self.environment,
+                             "projectId": project, "runId": result["runId"], "status": result["status"]})
             lease = {"working": True, "runId": run, "status": 3}
-            delivery = artwork.auto_deliver(self, project, run)
+            delivery = artwork.auto_deliver(self, project, run) if deliver_ready else None
             if delivery is not None:
                 lease["delivery"] = delivery
                 if delivery.get("delivered"):
@@ -418,6 +486,7 @@ class Queue:
             yield lease
 
     def deliver(self, project, run, asset, file):
+        self.check_write_hold(project, run)
         problem = self.assignment_problem(project, run)
         if problem:
             raise ValueError(json.dumps(problem, ensure_ascii=False))
@@ -427,12 +496,49 @@ class Queue:
         return receipt
 
 
+class AssignedQueue(Queue):
+    """Use the normal platform client with a narrower scheduled-worker interface."""
+    def __init__(self, config, assignment, command, snapshot):
+        super().__init__(config)
+        if self.environment != "prod" or self.base != settings["prod"]["assigned_api_base"]:
+            raise ValueError("派单执行端与登记的正式服 API 地址不符")
+        self.assignment = assignment
+        self.command = command
+        self.original = assigned_members(snapshot)
+        self.delivery_images = {}
+
+    def request(self, path, method="GET", **kwargs):
+        self.assignment.check_request(self.command, self.original, path, method, kwargs, images=self.delivery_images)
+        reply = super().request(path, method, **kwargs)
+        if method == "GET" and path == "/projects/" + self.assignment.project:
+            if reply.get("projectId") != self.assignment.project:
+                raise ValueError("平台项目详情与派单项目不符")
+            if self.command != "prepare-links":
+                self.assignment.check_task(reply.get("repaintTask") or {}, self.original)
+        return reply
+
+    def check_artwork_upload(self, project, task, item, file, digest):
+        folder = artwork.artwork_folder(self, project)
+        ids = artwork.member_ids(item["memberIds"])
+        approval = read_record(folder / "approvals" / (artwork.digest_record(ids) + ".json"))
+        if (not re.fullmatch("[0-9a-f]{64}", approval.get("inputId", ""))
+                or approval.get("sha256") != digest or approval.get("memberIds") != ids
+                or Path(file).resolve() != (folder / "accepted" / approval["inputId"] / (digest + ".png")).resolve()):
+            raise ValueError("正式派单仅交付本组已验收并按摘要归档的 PNG")
+        super().check_artwork_upload(project, task, item, file, digest)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--env", choices=("prod", "test"), default="prod",
                         help="选择平台环境，默认 prod（正式服）")
+    parser.add_argument("--assigned-run", help="限定正式服执行窗口的原始派单及经核验的后续轮次")
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("poll")
+    for name in ("capture-dispatch", "assigned-task"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("project")
+        cmd.add_argument("run")
     commands.add_parser("begin-preparation", help="登记待转绘范围并盘点原图，先于平台派单").add_argument("project")
     links = commands.add_parser("prepare-links", help="派单前写回已确认的本地分组，并回读每个成员")
     links.add_argument("project")
@@ -450,9 +556,12 @@ def main():
     accept.add_argument("input_id")
     accept.add_argument("file", type=Path)
     accept.add_argument("--face-review", type=Path, help="本组人物与项目定脸的目视验收 JSON")
+    accept.add_argument("--no-deliver", action="store_true", help="核验输入并归档 PNG，仅返回本地验收记录")
     send_groups = commands.add_parser("deliver-groups", help="匹配当前派单并回传已验收的分组成图")
     send_groups.add_argument("project")
     send_groups.add_argument("run")
+    send_groups.add_argument("--image", action="append", metavar="ASSET_ID=SHA256",
+                             help="只交付指定代表项和验收摘要，可重复传入")
     cleanup = commands.add_parser("clean-cache", help="核验已完成轮次并预览可清理的下载素材")
     cleanup.add_argument("--apply", action="store_true", help="实际删除核验通过的本地原图与视频缓存")
     commands.add_parser("task").add_argument("project")
@@ -476,12 +585,14 @@ def main():
     start = commands.add_parser("start", help="持有本轮独占锁至输入换行或关闭会话")
     start.add_argument("project")
     start.add_argument("run")
+    start.add_argument("--no-deliver", action="store_true", help="只领取和持锁；本轮记录审批阻塞后自动释放")
     for name in ("resume-uploads", "verify-uploads"):
         command = commands.add_parser(name)
         command.add_argument("project")
         command.add_argument("run")
         if name == "resume-uploads":
             command.add_argument("--review-ticket")
+            command.add_argument("--pending-only", action="store_true", help="仅核对和续传已经登记的未决上传")
     send = commands.add_parser("deliver")
     for field in ("project", "run", "asset"):
         send.add_argument(field)
@@ -492,7 +603,58 @@ def main():
         notice.add_argument(field)
     notice.add_argument("--review-ticket",required=True)
     args = parser.parse_args()
-    queue = Queue(configuration(args.env))
+    scoped_commands = {"prepare-links", "start", "task-inputs", "review-video", "group-inputs",
+                       "group-prompt", "accept-group", "deliver-groups", "resume-uploads", "verify-uploads"}
+    if args.assigned_run or args.cmd in {"capture-dispatch", "assigned-task"}:
+        if args.env != "prod" or (args.assigned_run and args.cmd not in scoped_commands):
+            parser.error("该命令不在正式服已派单执行范围内")
+        if args.assigned_run:
+            if args.cmd in {"accept-group", "start"}:
+                args.no_deliver = True
+            elif args.cmd == "resume-uploads":
+                args.pending_only = True
+            elif args.cmd == "deliver-groups" and not args.image:
+                parser.error("已派单窗口批量回传必须逐项列出 --image ASSET_ID=SHA256")
+        assignment = Assignment(ROOT / settings["prod"]["runs_directory"], args.project,
+                                args.assigned_run or args.run)
+        if args.cmd == "assigned-task":
+            print(json.dumps(assignment.snapshot(), ensure_ascii=False))
+            return
+        if args.cmd == "capture-dispatch":
+            queue = Queue(configuration("prod"))
+            if queue.base != settings["prod"]["assigned_api_base"]:
+                parser.error("取材地址与登记的正式服 API 地址不符")
+            detail = queue.request("/projects/" + assignment.project)
+            print(json.dumps(assignment.capture(detail), ensure_ascii=False))
+            return
+        snapshot = assignment.snapshot()
+        queue = AssignedQueue(configuration("prod"), assignment, args.cmd, snapshot)
+        problem = queue.assignment_problem(args.project, assignment.seed)
+        if problem:
+            raise ValueError(f"项目执行窗口不匹配 {problem}")
+        if artwork.drawing_paused(queue, args.project):
+            raise ValueError("该项目的按组转绘已暂停")
+        expected_run = assignment.current_run()
+        if getattr(args, "run", expected_run) != expected_run:
+            raise ValueError("命令轮次与实际派单不符")
+        for field in ("file", "plan", "face_review", "design"):
+            path = getattr(args, field, None)
+            if path is not None and not any(path.resolve().is_relative_to(base.resolve()) for base in (
+                    assignment.folder, queue.workdir(args.project, expected_run),
+                    artwork.artwork_folder(queue, args.project).parent)):
+                raise ValueError("输入文件须保存在本项目的派单或准备目录中")
+        if args.cmd == "prepare-links":
+            plan = read_record(args.plan)
+            if plan.get("runId") != assignment.seed or not args.repaint:
+                raise ValueError("正式服派单归组需绑定原始轮次并登记转绘")
+            planned = {asset for group in plan["groups"] for asset in artwork.member_ids(group["assetIds"])}
+            if planned != queue.original.keys():
+                raise ValueError("归组方案必须覆盖原始派单的全部成员")
+            # regroup reconciles a lost POST response against the persisted batch.
+        else:
+            queue.detail(args.project)
+    else:
+        queue = Queue(configuration(args.env))
     ticket = getattr(args,"review_ticket",None)
     if ticket is not None:
         if args.env!="prod" or not re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}",ticket):
@@ -503,7 +665,8 @@ def main():
     elif args.cmd == "begin-preparation":
         result = artwork.begin_preparation(queue, args.project)
     elif args.cmd == "prepare-links":
-        plan = read_record(args.plan)
+        if not args.assigned_run:
+            plan = read_record(args.plan)
         if plan.get("runId"):
             result = repaint_pending.regroup(queue, args.project, plan, args.repaint)
             print(json.dumps(result, ensure_ascii=False))
@@ -529,18 +692,38 @@ def main():
                                      args.design.read_text(encoding="utf-8-sig"), args.reference_asset))
         return
     elif args.cmd == "accept-group":
-        result = artwork.accept_artwork(queue, args.project, args.input_id, args.file, args.face_review)
+        result = artwork.accept_artwork(queue, args.project, args.input_id, args.file, args.face_review,
+                                        deliver_ready=not args.no_deliver)
     elif args.cmd == "deliver-groups":
-        result = artwork.deliver_groups(queue, args.project, args.run)
+        images = None
+        if args.image:
+            images = {}
+            for entry in args.image:
+                asset, separator, digest = entry.partition("=")
+                if not separator or not asset or asset in images or not re.fullmatch("[0-9a-f]{64}", digest):
+                    parser.error("--image 需要唯一的代表资产 ID 和 64 位小写 SHA-256")
+                images[asset] = digest
+        if args.assigned_run:
+            queue.delivery_images = images
+        queue.check_write_hold(args.project, args.run)
+        result = artwork.deliver_groups(queue, args.project, args.run, images=images)
     elif args.cmd == "clean-cache":
         result = clean_cache(queue, args.apply)
     elif args.cmd == "start":
         if not sys.stdin.isatty():
             parser.error("start 需要持续打开的交互终端")
-        with queue.start(args.project, args.run) as lease:
+        reason = None
+        with queue.start(args.project, args.run, deliver_ready=not args.no_deliver) as lease:
             print(json.dumps(lease), flush=True)
             if lease["working"]:
-                sys.stdin.readline()
+                if args.no_deliver:
+                    reason = repaint_approval.wait_for_release(queue.workdir(args.project, args.run), args.env,
+                                                               args.project, args.run, sys.stdin.fileno())
+                else:
+                    sys.stdin.readline()
+        if reason == "awaiting-admin-review":
+            print(json.dumps({"released": True, "projectId": args.project, "runId": args.run, "reason": reason}),
+                  flush=True)
         return
     elif args.cmd == "task":
         result = queue.detail(args.project)
@@ -552,8 +735,9 @@ def main():
     elif args.cmd == "review-video":
         result = review(queue, args.project, args.run, args.asset, args.whole_episode)
     elif args.cmd == "resume-uploads":
+        queue.check_write_hold(args.project, args.run)
         result = resume_uploads(queue, args.project, args.run)
-        if "deferred" not in result:
+        if "deferred" not in result and not args.pending_only:
             delivery = artwork.auto_deliver(queue, args.project, args.run, skip_pending=True)
             if delivery is not None:
                 result["delivery"] = delivery

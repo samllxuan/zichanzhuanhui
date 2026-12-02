@@ -1,6 +1,7 @@
 import copy
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -68,6 +69,29 @@ class PendingRunTests(unittest.TestCase):
 
     def submit(self):
         return repaint_pending.regroup(self.q, "p", self.plan, True)
+
+    def test_first_prod_start_requires_current_groups_before_changing_status(self):
+        self.q.environment = self.plan["environment"] = "prod"
+        with patch("scripts.repaint_queue.project_slot", return_value=nullcontext(True)):
+            with self.q.start("p", "r") as lease:
+                self.assertFalse(lease["working"])
+                self.assertEqual(lease["reason"], "awaiting-verified-links")
+            self.assertEqual(self.q.task["status"], 1)
+            self.assertFalse((self.q.workdir("p", "r") / "started").exists())
+            self.assertEqual(len(self.q.task_inputs("p", "r")["items"]), 103)
+            new_run = repaint_pending.regroup(self.q, "p", self.plan, False)["dispatch"]["runId"]
+            with self.q.start("p", new_run) as lease:
+                self.assertTrue(lease["working"])
+                self.assertEqual(lease["runId"], new_run)
+
+    def test_all_reviewed_singletons_can_start_without_link_writes(self):
+        self.q.environment = self.plan["environment"] = "prod"
+        self.plan["groups"] = [{"assetIds": [a]} for a in self.q.items]
+        repaint_pending.regroup(self.q, "p", self.plan, False)
+        self.assertFalse(self.q.history)
+        with patch("scripts.repaint_queue.project_slot", return_value=nullcontext(True)):
+            with self.q.start("p", "r") as lease:
+                self.assertTrue(lease["working"])
 
     def test_recover_two_batches_and_bind_final_run(self):
         write_record(self.q.workdir("p", "r") / "scope.json", {"runId": "r", "allowedTypes": ["character"]})

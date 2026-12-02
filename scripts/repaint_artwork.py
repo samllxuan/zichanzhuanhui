@@ -182,8 +182,8 @@ def unfinished_regroup(queue, project):
     return None
 
 
-def dispatch_problem(queue, project, task):
-    if task.get("status") not in (1, 3) or not preparing_dispatch(queue, project):
+def dispatch_problem(queue, project, task, *, require_verified=False):
+    if task.get("status") not in (1, 3) or (not require_verified and not preparing_dispatch(queue, project)):
         return None
     if unfinished_regroup(queue, project):
         return {"reason": "awaiting-verified-links", "detail": "待接单轮次正在改组，完成平台清单回读后再开工"}
@@ -207,8 +207,12 @@ def dispatch_problem(queue, project, task):
             coverage = {"expectedAssets": len(required), "receivedAssets": len(seen),
                         "missingMembers": sorted(required - seen)}
         receipt, groups = verified_plan(queue, project)
+        if require_verified and receipt.get("afterRunId") == run:
+            raise ValueError("关联方案适用于本轮结束后，请先核对当前派单分组")
         previous = receipt.get("boundRunId")
         if previous and previous != run:
+            if require_verified:
+                raise ValueError("关联回执属于其他轮次，请先核对当前派单分组")
             report = queue.workdir(project, previous) / "upload-verification.json"
             closed = read_record(report) if report.is_file() else {}
             if (closed.get("complete") is True and closed.get("projectId") == project
@@ -446,7 +450,7 @@ def save_approval(queue, project, approval):
         write_record(path, approval)
 
 
-def accept_artwork(queue, project, key, file, face_review=None):
+def accept_artwork(queue, project, key, file, face_review=None, *, deliver_ready=True):
     check_access(queue, project)
     plan, _ = verified_plan(queue, project)
     snapshot = load_input(queue, project, key)
@@ -477,7 +481,7 @@ def accept_artwork(queue, project, key, file, face_review=None):
     finally:
         temp_path.unlink(missing_ok=True)
     save_approval(queue, project, approval)
-    delivery = auto_deliver(queue, project, only_members=ids)
+    delivery = auto_deliver(queue, project, only_members=ids) if deliver_ready else None
     return {**approval, "delivery": delivery} if delivery is not None else approval
 
 
@@ -541,15 +545,19 @@ def check_artwork_upload(queue, project, task, item, file, digest):
     match_dispatch_input(queue, project, detail, item, key)
 
 
-def deliver_groups(queue, project, run):
+def deliver_groups(queue, project, run, *, images=None):
     check_access(queue, project)
     task = queue.detail(project)
     if task.get("runId") != run or task.get("status") not in (2, 3):
         raise ValueError("请先按平台当前派单开工")
-    return deliver_approved(queue, project, task)
+    if images is not None:
+        representatives = {item["assetId"] for item in task["items"]}
+        if not images or images.keys() - representatives:
+            raise ValueError("回传清单包含本轮代表项以外的资产")
+    return deliver_approved(queue, project, task, images=images)
 
 
-def deliver_approved(queue, project, task, *, only_members=None, automatic=False, skip_pending=False):
+def deliver_approved(queue, project, task, *, only_members=None, automatic=False, skip_pending=False, images=None):
     run = task["runId"]
     require_dispatch(queue, project, task)
     folder = artwork_folder(queue, project)
@@ -557,10 +565,12 @@ def deliver_approved(queue, project, task, *, only_members=None, automatic=False
     done = 0
     for item in task["items"]:
         asset = item["assetId"]
+        if images is not None and asset not in images:
+            continue
         ids = member_ids(item["memberIds"])
         if only_members is not None and ids != only_members:
             continue
-        if item["done"]:
+        if item["done"] and images is None:
             done += 1
             continue
         if skip_pending and (queue.workdir(project, run) / "upload-pending" / record_name(asset)).exists():
@@ -575,6 +585,8 @@ def deliver_approved(queue, project, task, *, only_members=None, automatic=False
             key, digest = approval["inputId"], approval["sha256"]
             if not all(isinstance(token, str) and re.fullmatch("[0-9a-f]{64}", token) for token in (key, digest)):
                 raise ValueError("成图验收记录无效")
+            if images is not None and digest != images[asset]:
+                raise ValueError("指定 PNG 摘要与当前验收图不符")
             receipt = queue.deliver(project, run, asset, folder / "accepted" / key / (digest + ".png"))
         except (PlatformError, requests.RequestException) as exc:
             if not automatic:

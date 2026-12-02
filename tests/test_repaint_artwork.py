@@ -143,6 +143,15 @@ class ArtworkTests(unittest.TestCase):
             self.accept(item)
         return items
 
+    def test_named_delivery_leaves_other_accepted_groups_queued(self):
+        self.approve()
+        self.q.dispatch("BA", "C")
+        digest = hashlib.sha256(self.png.read_bytes()).hexdigest()
+        result = artwork.deliver_groups(self.q, "p", "r", images={"C": digest})
+        self.assertEqual([row["assetId"] for row in result["delivered"]], ["C"])
+        self.assertEqual(self.q.uploads, ["C"])
+        self.assertFalse(self.q.task["items"][0]["done"])
+
     def test_prepare_without_run_then_deliver_to_different_representative_once(self):
         with self.assertRaisesRegex(ValueError, "写回"):
             artwork.group_inputs(self.q, "p")
