@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -14,7 +15,7 @@ import requests
 if __package__:
     from . import repaint_artwork as artwork
     from . import repaint_approval
-    from .repaint_assignment import Assignment, members as assigned_members
+    from .repaint_assignment import Assignment, dispatch_context, dispatch_settings, members as assigned_members
     from . import repaint_dispatch, repaint_pending
     from .repaint_settings import review_receipt_url, settings
     from .repaint_delivery import PlatformError, check_scope, reconcile, resume_uploads, verify_uploads, write_record
@@ -26,7 +27,7 @@ if __package__:
 else:
     import repaint_artwork as artwork
     import repaint_approval
-    from repaint_assignment import Assignment, members as assigned_members
+    from repaint_assignment import Assignment, dispatch_context, dispatch_settings, members as assigned_members
     import repaint_dispatch
     import repaint_pending
     from repaint_settings import review_receipt_url, settings
@@ -234,7 +235,8 @@ class Queue:
                                 occupied = repaint_approval.lock_held(auto / run / "worker.lock")
                             except OSError:
                                 occupied = None
-                            waiting_admin.append({**entry, "runId": run, **held[run], "workerLockHeld": occupied})
+                            waiting_admin.append({**entry, "runId": run, **held[run], "workerLockHeld": occupied,
+                                                  "platformDone": task.get("done"), "platformTotal": task.get("total")})
                         else:
                             unavailable.append({**entry, "runId": run, **held[run]})
                         continue
@@ -280,7 +282,23 @@ class Queue:
                     run = task.get("runId")
                     if run and self.workdir(project, run) in marked:
                         if task.get("status") == 3:
-                            resume.append({**entry, "runId": run})
+                            resuming = {**entry, "runId": run}
+                            if self.environment == "prod":
+                                try:
+                                    ready_images = artwork.ready_uploads(self, project, task)
+                                except (KeyError, ValueError, OSError) as exc:
+                                    ready_images = []
+                                    resuming["localArchiveIssue"] = type(exc).__name__
+                                if ready_images:
+                                    resuming["readyUploads"] = ready_images
+                            dispatch = self.workdir(project, run) / "dispatch.json"
+                            if dispatch.is_file():
+                                saved = read_record(dispatch)
+                                if (saved.get("identityReviewPending") and
+                                        (saved.get("environment"), saved.get("projectId"), saved.get("runId")) ==
+                                        (self.environment, project, run)):
+                                    resuming.update(self.pending_identity_evidence(project, task, saved))
+                            resume.append(resuming)
                         elif task.get("status") == 2 and awaiting_upload_check(self.workdir(project, run)):
                             resume.append({**entry, "runId": run, "readbackOnly": True})
         result = {"scope": "platform", "pending": pending, "resume": resume}
@@ -348,6 +366,88 @@ class Queue:
     def detail(self, project):
         detail = self.request("/projects/" + quote(project, safe=""))
         return detail["repaintTask"] or {}
+
+    def candidate_frames(self, project, asset):
+        route = "/projects/{}/assets/{}".format(quote(project, safe=""), quote(asset, safe=""))
+        info = self.request(route)
+        result = self.request(route + "/candidate-frames")
+        source = (info.get("sourceImage") or {}).get("variantId")
+        if (info.get("assetId") != asset or result.get("assetId") != asset or not source
+                or result.get("sourceImageVariantId") != source or not isinstance(result.get("frames"), list)
+                or not all(isinstance(f, dict) for f in result["frames"])):
+            raise ValueError("候选帧与当前资产或原图版本不符")
+        # Signed media URLs may change on every poll without changing the evidence.
+        fields = ("frameId", "timeMs", "timeSeconds", "isDefault", "isRecommended", "multiPerson", "position", "note")
+        frames = [{k: f.get(k) for k in fields} for f in result["frames"]]
+        frames.sort(key=lambda f: (f["timeMs"] or 0, f["frameId"] or ""))
+        evidence = [source, info.get("name"), info.get("description"), frames]
+        return {**result, "evidenceSha256": artwork.digest_record(evidence)}
+
+    def pending_identity_evidence(self, project, task, saved):
+        requested = set(saved.get("identityReviewPending") or [])
+        if not requested:
+            return {}
+        previous = saved.get("identityReviewEvidence") or {}
+        changes, unavailable, due = [], [], []
+        clock = time.time()
+        for item in task["items"]:
+            for asset in item["memberIds"]:
+                if item["done"] or asset not in requested:
+                    continue
+                try:
+                    record = self.candidate_frames(project, asset)
+                except PlatformError as exc:
+                    if exc.status == 429:
+                        raise
+                    unavailable.append({"assetId": asset, "reason": f"HTTP {exc.status}"})
+                    continue
+                except (ValueError, requests.RequestException) as exc:
+                    unavailable.append({"assetId": asset, "reason": type(exc).__name__})
+                    continue
+                path = self.workdir(project, task["runId"]) / "identity-reviews" / artwork.record_name(asset)
+                try:
+                    check = read_record(path) if path.is_file() else {}
+                except (ValueError, OSError):
+                    check = {}
+                if (check.get("projectId"), check.get("runId"), check.get("assetId")) != (project, task["runId"], asset):
+                    check = {}
+                digest = record["evidenceSha256"]
+                if digest != (check.get("evidenceSha256") or previous.get(asset)):
+                    changes.append({"assetId": asset, "evidenceSha256": record["evidenceSha256"]})
+                elif (not isinstance(check.get("nextCheckAt"), (int, float))
+                      or not clock < check["nextCheckAt"] <= clock + 14400):
+                    due.append({"assetId": asset, "evidenceSha256": digest, "lastObservation": check.get("observation")})
+        result = {}
+        if changes:
+            result["identityReviewChanges"] = changes
+        if unavailable:
+            result["identityReviewUnavailable"] = unavailable
+        if due:
+            result["identityReviewDue"] = due
+        return result
+
+    def record_identity_review(self, project, run, asset, digest, observation):
+        folder = self.workdir(project, run)
+        record = read_record(folder / "dispatch.json")
+        if (not record.get("threadId") or record.get("threadId") != os.environ.get("CODEX_THREAD_ID")
+                or (record.get("environment"), record.get("projectId"), record.get("runId")) !=
+                (self.environment, project, run) or asset not in (record.get("identityReviewPending") or [])):
+            raise ValueError("仅原执行窗口可登记本轮待核成员的复查")
+        task = self.detail(project)
+        if (task.get("runId") != run or task.get("status") != 3 or not observation.strip() or not any(
+                asset in i["memberIds"] and i["done"] is False for i in task["items"])):
+            raise ValueError("需要未交付成员和本次查证观察")
+        if self.candidate_frames(project, asset)["evidenceSha256"] != digest:
+            raise ValueError("候选帧或描述已变化，请查证最新版本")
+        path = folder / "identity-reviews" / artwork.record_name(asset)
+        previous = read_record(path) if path.exists() else {}
+        count = previous.get("checks", 0) + 1 if previous.get("evidenceSha256") == digest else 1
+        now = time.time()
+        delay = (300, 900, 3600, 14400)[min(count - 1, 3)]
+        result = {"projectId": project, "runId": run, "assetId": asset, "evidenceSha256": digest,
+                  "observation": observation.strip(), "checks": count, "checkedAt": now, "nextCheckAt": now + delay}
+        write_record(path, result)
+        return result
 
     def check_write_hold(self, project, run):
         hold = repaint_approval.admin_hold(self.workdir(project, run), self.environment, project, run)
@@ -535,7 +635,10 @@ def main():
     parser.add_argument("--assigned-run", help="限定正式服执行窗口的原始派单及经核验的后续轮次")
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("poll")
-    for name in ("capture-dispatch", "assigned-task"):
+    commands.add_parser("dispatch-settings", help="只读查询本部署的队列授权出处、交接路径和并发配置")
+    reviewer = commands.add_parser("window-review", help="读取指定执行窗口最近实际生效的审批人")
+    reviewer.add_argument("thread_id")
+    for name in ("capture-dispatch", "assigned-task", "dispatch-context"):
         cmd = commands.add_parser(name)
         cmd.add_argument("project")
         cmd.add_argument("run")
@@ -545,7 +648,10 @@ def main():
     links.add_argument("plan", type=Path)
     links.add_argument("--repaint", action="store_true", help="登记关联后的按组转绘任务，供项目窗口续跑")
     commands.add_parser("dispatch-prepared", help="核对清单并续接当前环境中本项目的自动派单").add_argument("project")
-    commands.add_parser("group-inputs", help="回读已确认的关联组并取材，无需轮次").add_argument("project")
+    group_inputs = commands.add_parser("group-inputs", help="回读已确认的关联组并取材，无需轮次")
+    group_inputs.add_argument("project")
+    group_inputs.add_argument("--retry-reads", action="store_true",
+                              help="项目或成员读取遇到临时连接错误时，在当前请求处退避并最多重试三次")
     staged_prompt = commands.add_parser("group-prompt", help="按已归组的项目资料生成本地出图提示词")
     staged_prompt.add_argument("project")
     staged_prompt.add_argument("input_id")
@@ -582,6 +688,12 @@ def main():
     for field in ("project", "run", "asset"):
         video.add_argument(field)
     video.add_argument("--whole-episode", action="store_true", help="均匀抽取全片画面")
+    frames = commands.add_parser("candidate-frames", help="读取本轮资产的候选原帧、画面位置和备注")
+    for field in ("project", "run", "asset"):
+        frames.add_argument(field)
+    reviewed = commands.add_parser("record-identity-review", help="登记本轮原片复查观察并安排下次复查")
+    for field in ("project", "run", "asset", "digest", "observation"):
+        reviewed.add_argument(field)
     start = commands.add_parser("start", help="持有本轮独占锁至输入换行或关闭会话")
     start.add_argument("project")
     start.add_argument("run")
@@ -603,12 +715,30 @@ def main():
         notice.add_argument(field)
     notice.add_argument("--review-ticket",required=True)
     args = parser.parse_args()
+    if args.cmd == "dispatch-settings":
+        if args.assigned_run:
+            parser.error("dispatch-settings 无需派单前缀")
+        result = dispatch_settings(ROOT / settings[args.env]["runs_directory"], args.env)
+        print(json.dumps({**result, "maxActiveProjects": MAX_ACTIVE_PROJECTS}, ensure_ascii=False))
+        return
+    if args.cmd == "dispatch-context":
+        if args.assigned_run:
+            parser.error("dispatch-context 无需派单前缀")
+        runs = ROOT / settings[args.env]["runs_directory"]
+        effective = Assignment(runs, args.project, args.run).current_run()
+        print(json.dumps(dispatch_context(runs, args.env, args.project, args.run, effective), ensure_ascii=False))
+        return
+    if args.cmd == "window-review":
+        if args.assigned_run:
+            parser.error("window-review 无需派单前缀")
+        print(json.dumps(repaint_approval.window_review(args.thread_id), ensure_ascii=False))
+        return
     if args.env == "prod":
         if args.cmd in {"start", "accept-group"}:
             args.no_deliver = True
         elif args.cmd == "resume-uploads":
             args.pending_only = True
-    scoped_commands = {"prepare-links", "start", "task-inputs", "review-video", "group-inputs",
+    scoped_commands = {"prepare-links", "start", "task-inputs", "review-video", "candidate-frames", "record-identity-review", "group-inputs",
                        "group-prompt", "accept-group", "deliver-groups", "resume-uploads", "verify-uploads"}
     if args.assigned_run or args.cmd in {"capture-dispatch", "assigned-task"}:
         if args.env != "prod" or (args.assigned_run and args.cmd not in scoped_commands):
@@ -618,7 +748,11 @@ def main():
         assignment = Assignment(ROOT / settings["prod"]["runs_directory"], args.project,
                                 args.assigned_run or args.run)
         if args.cmd == "assigned-task":
-            print(json.dumps(assignment.snapshot(), ensure_ascii=False))
+            snapshot = assignment.snapshot()
+            snapshot["windowReview"] = repaint_approval.window_review(os.environ.get("CODEX_THREAD_ID"))
+            snapshot["projectInstructions"] = dispatch_context(assignment.runs, args.env, args.project,
+                                                               assignment.seed, assignment.current_run())["projectInstructions"]
+            print(json.dumps(snapshot, ensure_ascii=False))
             return
         if args.cmd == "capture-dispatch":
             queue = Queue(configuration("prod"))
@@ -686,7 +820,7 @@ def main():
     elif args.cmd == "dispatch-prepared":
         result = repaint_dispatch.dispatch_prepared(queue, args.project)
     elif args.cmd == "group-inputs":
-        result = artwork.group_inputs(queue, args.project)
+        result = artwork.group_inputs(queue, args.project, retry_reads=args.retry_reads)
     elif args.cmd == "group-prompt":
         print(artwork.artwork_prompt(queue, args.project, args.input_id,
                                      args.design.read_text(encoding="utf-8-sig"), args.reference_asset))
@@ -734,6 +868,13 @@ def main():
         return
     elif args.cmd == "review-video":
         result = review(queue, args.project, args.run, args.asset, args.whole_episode)
+    elif args.cmd == "record-identity-review":
+        result = queue.record_identity_review(args.project, args.run, args.asset, args.digest, args.observation)
+    elif args.cmd == "candidate-frames":
+        task = queue.detail(args.project)
+        if task.get("runId") != args.run or not any(args.asset in i["memberIds"] for i in task["items"]):
+            raise ValueError("候选帧资产不在指定轮次中")
+        result = queue.candidate_frames(args.project, args.asset)
     elif args.cmd == "resume-uploads":
         queue.check_write_hold(args.project, args.run)
         result = resume_uploads(queue, args.project, args.run)

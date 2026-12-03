@@ -1,0 +1,536 @@
+"""Run a reserved production assignment through Codex's reviewed app-server protocol."""
+import argparse
+import json
+import os
+from pathlib import Path
+import queue as queues
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+
+if __package__:
+    from . import repaint_pending, repaint_queue as platform
+    from .repaint_assignment import Assignment, checked_id
+    from .repaint_delivery import check_scope_items
+else:
+    import repaint_pending
+    import repaint_queue as platform
+    from repaint_assignment import Assignment, checked_id
+    from repaint_delivery import check_scope_items
+
+
+MODEL = "gpt-6.2-astra"
+REVIEWER = "auto_review"
+ROUTE = "codex-app-server"
+DESKTOP_RECEIPT_GRACE = 120
+
+
+class ActiveWriterConflict(RuntimeError):
+    pass
+
+
+class AppServer:
+    """A single stdio connection owns the turn. Never answer approval requests here."""
+
+    def __init__(self, process):
+        self.process = process
+        self.messages = queues.Queue()
+        self.seq = 0
+        self.completed = {}
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        try:
+            for line in self.process.stdout:
+                message = json.loads(line)
+                # Generated output and tool deltas can be large and are already archived by Codex.
+                if "id" in message or message.get("method") == "turn/completed":
+                    self.messages.put(message)
+        finally:
+            self.messages.put(None)
+
+    def next(self, timeout):
+        message = self.messages.get(timeout=timeout)
+        if message is None:
+            raise RuntimeError("Codex 连接已结束")
+        if "method" in message and "id" in message:
+            method = message["method"]
+            if method in {"execCommandApproval", "applyPatchApproval", "item/commandExecution/requestApproval",
+                          "item/permissions/requestApproval", "item/fileChange/requestApproval",
+                          "mcpServer/elicitation/request"}:
+                raise ReviewRequired(method, message.get("params") or {})
+            self.write({"id": message["id"], "error": {"code": -32601,
+                        "message": f"The unattended client does not implement {method}."}})
+            return {}  # No answer or consent is attributed to the user.
+        if message.get("method") == "turn/completed":
+            turn = message["params"]["turn"]
+            self.completed[(message["params"]["threadId"], turn["id"])] = turn["status"]
+        return message
+
+    def write(self, message):
+        self.process.stdin.write(json.dumps(message, ensure_ascii=True) + "\n")
+        self.process.stdin.flush()
+
+    def call(self, method, params):
+        self.seq += 1
+        self.write({"id": self.seq, "method": method, "params": params})
+        while True:
+            event = self.next(60)
+            if event.get("id") == self.seq:
+                if "error" in event:
+                    reason = event["error"].get("message")
+                    if method == "thread/resume" and reason == f"thread {params['threadId']} already has an active writer":
+                        raise ActiveWriterConflict(reason)
+                    raise RuntimeError(f"{method}: {reason}")
+                return event["result"]
+
+    def wait(self, thread_id, turn_id):
+        while (thread_id, turn_id) not in self.completed:
+            try:
+                self.next(60)
+            except queues.Empty:
+                continue  # A render or a model turn may be quiet for several minutes.
+        return self.completed.pop((thread_id, turn_id))
+
+
+class ReviewRequired(RuntimeError):
+    def __init__(self, method, params=None):
+        super().__init__(method)
+        self.ids = {k: v for k, v in (params or {}).items()
+                    if k in ("threadId", "turnId", "itemId") and isinstance(v, str)}
+
+
+def operation_completed(rpc, owner, previous):
+    ids = previous.get("reviewIds") or {}
+    if not owner or ids.get("threadId") != owner or not ids.get("turnId") or not ids.get("itemId"):
+        return False
+    data = rpc.call("thread/items/read", {"threadId": owner, "turnId": ids["turnId"], "itemIds": [ids["itemId"]]})["data"]
+    if len(data) != 1 or data[0]["turnId"] != ids["turnId"]:
+        return False
+    item = data[0]["item"]
+    if item.get("id") != ids["itemId"] or item.get("status") != "completed":
+        return False
+    return item["type"] == "fileChange" or (item["type"] == "commandExecution" and item.get("exitCode") == 0)
+
+
+@contextmanager
+def connect(cwd, *, env=None):
+    executable = os.environ.get("CODEX_APP_RUNTIME_CLI_PATH") or "codex"
+    child_env = dict(os.environ if env is None else env)
+    for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID"):
+        child_env.pop(key, None)
+    proc = subprocess.Popen([executable, "app-server", "--stdio", "--strict-config"], cwd=cwd, env=child_env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        rpc = AppServer(proc)
+        rpc.call("initialize", {"clientInfo": {"name": "repaint-dispatch", "version": "1"},
+                                "capabilities": {"experimentalApi": True}})
+        rpc.write({"method": "initialized"})
+        yield rpc
+    finally:
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=10)
+        proc.stdout.close()
+
+
+def project_at(rpc, root):
+    cursor = None
+    matches = []
+    while True:
+        page = rpc.call("project/list", {"cursor": cursor})
+        matches.extend(p["id"] for p in page["data"] if any(
+            Path(r["path"]).exists() and root.samefile(r["path"]) for r in p["roots"]))
+        cursor = page.get("nextCursor")
+        if not cursor:
+            break
+    if len(matches) != 1:
+        raise ValueError("无法唯一定位 Codex 中已登记的转绘工作区")
+    return matches[0]
+
+
+def original_message(rpc, record):
+    thread = checked_id(record["authorizationThreadId"])
+    turn = checked_id(record["authorizationTurnId"])
+    item = checked_id(record["authorizationUserItemId"])
+    rows = rpc.call("thread/items/read", {"threadId": thread, "turnId": turn, "itemIds": [item]})["data"]
+    if len(rows) != 1 or rows[0]["turnId"] != turn:
+        raise ValueError("无法读取派单引用的原始用户消息")
+    value = rows[0]["item"]
+    if value["id"] != item or value["type"] != "userMessage":
+        raise ValueError("派单引用与原始用户消息不符")
+    source = "\n".join(c["text"] for c in value["content"] if c["type"] == "text").strip()
+    if not source:
+        raise ValueError("引用的原始用户消息为空")
+    proposal = record.get("authorizationProposalTurnId")
+    if not proposal:
+        return source
+    cursor, text = None, []
+    while True:
+        page = rpc.call("thread/items/list", {"threadId": thread, "turnId": checked_id(proposal),
+                        "cursor": cursor, "limit": 50, "sortDirection": "asc"})
+        for row in page["data"]:
+            item = row["item"]
+            if row["turnId"] == proposal and item["type"] == "agentMessage" and item.get("phase") != "commentary":
+                text.append(item["text"])
+        cursor = page.get("nextCursor")
+        if not cursor:
+            break
+    if not text:
+        raise ValueError("未能回读原始授权所引用的提议")
+    return source + "\n\n上述用户回复所引用的提议原文：\n" + "\n".join(text)
+
+
+def open_worker(rpc, root, project_id, owner, *, bind_new=None):
+    options = {"cwd": str(root), "model": MODEL, "approvalsReviewer": REVIEWER,
+               "config": {"model_reasoning_effort": "high"}}
+    if owner:
+        settings = rpc.call("thread/resume", {**options, "threadId": owner, "excludeTurns": True})
+    else:
+        settings = rpc.call("thread/start", {**options, "projectId": project_id, "ephemeral": False})
+    thread = settings["thread"]
+    thread_id = checked_id(thread["id"])
+    if (not root.samefile(settings["cwd"]) or thread.get("projectId") != project_id
+            or (owner and thread_id != owner)):
+        raise ValueError("执行窗口归属与当前工作区不符")
+    if not owner and bind_new:
+        bind_new(thread_id)
+    if (settings.get("approvalsReviewer") != REVIEWER or settings.get("reasoningEffort") != "high"
+            or settings.get("model") != MODEL or settings.get("approvalPolicy") in (None, "never")):
+        raise ValueError("执行窗口实际返回的审批或模型与派工不符")
+    return thread_id
+
+
+def owners_for(assignment):
+    owners = set()
+    for path in assignment.folder.parent.glob("*/dispatch.json"):
+        r = platform.read_record(path)
+        if ((r.get("environment"), r.get("projectId"), r.get("runId")) !=
+                ("prod", assignment.project, path.parent.name) or r.get("clientThreadId") and not r.get("threadId")):
+            raise ValueError("已有派单记录需要核对归属")
+        if r.get("threadId"):
+            if r.get("workerTransport") != ROUTE:
+                raise ValueError("该剧已有桌面执行窗口，继续使用原窗口")
+            owners.add(checked_id(r["threadId"]))
+    if len(owners) > 1:
+        raise ValueError("同一项目存在多个执行窗口")
+    owner = next(iter(owners), None)
+    if owner:
+        test_runs = assignment.runs.parent / platform.settings["test"]["runs_directory"]
+        for directory in (assignment.runs, test_runs):
+            for path in directory.glob("*/auto/*/dispatch.json"):
+                if path.parent.parent == assignment.folder.parent:
+                    continue
+                try:
+                    other = platform.read_record(path)
+                except (OSError, ValueError):
+                    continue
+                if other.get("threadId") == owner:
+                    raise ValueError("执行窗口也绑定到了其他项目或环境，请核对原始绑定")
+    return owner
+
+
+def dispatch_message(assignment, record, task, rules, source, pending_plan=None):
+    project, seed = assignment.project, assignment.seed
+    run = task["runId"]
+    name = record.get("projectName") or project
+    cli = r".\.venv\Scripts\python.exe -X utf8 -B scripts\repaint_queue.py --env prod"
+    provenance = (f"对话 {record['authorizationThreadId']}，turn {record['authorizationTurnId']}，"
+                  f"用户消息 {record['authorizationUserItemId']}")
+    if record.get("authorizationProposalTurnId"):
+        provenance += f"，所引用的提议 {record['authorizationProposalTurnId']}"
+    parts = [
+        f"本窗口负责正式服《{name}》。项目 {project}，原始派单 {seed}，平台当前返回的轮次 {run}。",
+        f"本次业务授权出处为{provenance}。队列长期授权与同一消息中点名的单项目事项各按原文范围核对。"
+        "后续暂停、撤销、范围限制及系统审批决定以原始记录为准。",
+        "读取当前工作区 SKILL.md、references/schedule.md 和 references/platform.md。"
+        f"第一条队列命令为 {cli} assigned-task {project} {seed}。"
+        f"后续队列命令统一以 {cli} --assigned-run {seed} 开头，用平台回读的生效轮次核对成员、范围、原图及主图版本。",
+        f"本次派单记录位于 {assignment.folder}。核对原始及生效轮次已登记的范围与排除项。"
+        "先看原图、描述和需要的分集邻镜，完成本地归组、关联写回与逐成员回读，取得生效轮次后再开工。"
+        "在原窗口持锁，按已核验的组转绘。验收通过即归档，按本组真实代表和 PNG 摘要申请回传，"
+        "核对回执和生效主图后再计为完成。续跑时接着已有验收、待发送清单和未决回执处理。",
+        "对资料冲突自行复查候选帧、邻镜和同人定脸，记下时间点和判断依据。"
+        "上传结果不明先对账，遵守退避，独立的组继续。范围或审批有变化时保存实际依据。",
+    ]
+    if pending_plan:
+        parts.insert(3, f'继续本窗口未完成的改组。核对原始授权与 assigned-task 后执行 '
+                     f'{cli} --assigned-run {seed} prepare-links {project} "{pending_plan}" --repaint。'
+                     '用已存方案对账，平台当前返回的轮次仅供比对。收到 verified=true 后，'
+                     '按返回的 dispatch.runId 继续开工、制图、回传及回读。')
+    if rules:
+        parts.append("本项目适用的专项要求\n" + "\n".join(rule["instruction"] for rule in rules))
+    if task["status"] == 2:
+        parts.append("平台已结轮。本次仅核对未决回执、成员及生效主图，完成本地收尾。")
+    parts.extend([f"独立回读原文可运行 .\\.venv\\Scripts\\python.exe -X utf8 -B scripts\\repaint_worker.py "
+                  f"{project} {seed} --read-authorization", "派工引用的原文\n" + source])
+    return "\n\n".join(parts)
+
+
+def checked_resume_plan(queue, assignment, task, original, confirmed, bound_owner):
+    pending = platform.artwork.unfinished_regroup(queue, assignment.project)
+    if pending is None:
+        assignment.check_task(task, original)
+        return None
+
+    project, seed = assignment.project, assignment.seed
+    provenance = (pending.get("environment"), pending.get("projectId"), pending.get("seed"), pending.get("runId"))
+    if not bound_owner or provenance != ("prod", project, seed, confirmed) or pending.get("repaint") is not True:
+        raise ValueError("未决改组与原执行窗口或派单不符")
+    path = assignment.folder / "pending-link-plan.json"
+    if Path(pending["planPath"]).resolve() != path.resolve():
+        raise ValueError("未决改组的方案路径与原始派单不符")
+    plan = platform.read_record(path)
+    groups = [tuple(ids) for ids in repaint_pending.plan_groups(plan, project, "prod")]
+    if (plan.get("runId") != seed or plan.get("afterRunId") or
+            pending.get("key") != platform.artwork.digest_record(["prod", project, seed, sorted(groups)])
+            or set(pending.get("snapshots", {})) != original.keys()
+            or {a for ids in groups for a in ids} != original.keys()):
+        raise ValueError("未决改组方案与派单快照不一致")
+    if task["runId"] != confirmed:
+        # Only the original prepare-links command can reconcile the POST receipt.
+        repaint_pending.check_pending_successor(task, pending, groups)
+    else:
+        repaint_pending.dispatch_items(task)
+    assignment.check_members(task, original)
+    for run in {seed, confirmed, task["runId"]}:
+        check_scope_items(assignment.folder.parent / run, project, run, task["items"])
+    return path
+
+
+def desktop_resume(assignment, record, owner, last, effective, text):
+    """Offer the validated dispatch to the existing writer. The scheduler owns the desktop tool."""
+    if (not owner or (record.get("threadId"), record.get("workerTransport"), record.get("hostId"))
+            != (owner, ROUTE, "local") or len(last) != 1
+            or last[0].get("status") not in ("interrupted", "failed", "completed")):
+        raise ValueError("原窗口绑定或上一轮状态不足以接续")
+    review = platform.repaint_approval.window_review(owner)
+    if review.get("reviewer") != REVIEWER or review.get("approvalPolicy") in (None, "never"):
+        raise ValueError("原窗口的实际审批设置不满足本次桌面续跑要求")
+    after = checked_id(last[0]["id"])
+    key = platform.artwork.digest_record([assignment.project, assignment.seed, effective, owner, after,
+                                          record["reservationId"], text])
+    path = assignment.folder / "worker-turn.json"
+    prior = platform.read_record(path) if path.is_file() else {}
+    now = time.time()
+    if prior.get("resumeKey") == key and (prior.get("status") == "desktop-resumed"
+            or now < prior["offeredAt"] + DESKTOP_RECEIPT_GRACE):
+        return {"status": "check-desktop-resume", "threadId": owner, "afterTurnId": after, "resumeKey": key}
+    marker = f"转绘续跑编号 {key}"
+    command = rf".\.venv\Scripts\python.exe -X utf8 -B scripts\repaint_worker.py {assignment.project} {assignment.seed} --accept-desktop-resume {key}"
+    prompt = f"{marker}\n先执行 {command}。仅在返回 accepted=true 时继续下列原派工。\n\n{text}"
+    state = {"status": "resume-in-desktop", "projectId": assignment.project, "runId": assignment.seed,
+             "effectiveRunId": effective, "threadId": owner, "afterTurnId": after, "resumeKey": key,
+             "reservationId": record["reservationId"], "promptSha256": platform.artwork.digest_record(prompt),
+             "offeredAt": now, "approvalsReviewer": REVIEWER}
+    platform.write_record(path, state)
+    return {**state, "hostId": "local", "model": MODEL, "thinking": "high", "prompt": prompt}
+
+
+def desktop_turn_message(owner, scheduler, sessions=None):
+    """Read the native delegation delivered to the latest turn, including its actual sender."""
+    if sessions is None:
+        sessions = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+    paths = list(sessions.glob(f"*/*/*/rollout-*-{checked_id(owner)}.jsonl"))
+    if len(paths) != 1:
+        raise ValueError("无法唯一定位原窗口的执行记录")
+    turn, message = None, None
+    with paths[0].open("rb") as stream:
+        for line in stream:
+            if b'"event_msg"' not in line[:190]:
+                continue
+            start = b'"task_started"' in line[:240]
+            if not start and b'"FunctionCallOutput"' not in line[:600]:
+                continue
+            try:
+                event = json.loads(line)["payload"]
+            except (ValueError, KeyError):
+                continue  # A live writer may have only appended part of the last line.
+            if event["type"] == "task_started":
+                turn, message = event["turn_id"], None
+                continue
+            item = event.get("item") or {}
+            if ((event.get("type"), event.get("thread_id"), event.get("turn_id"), item.get("type"),
+                 item.get("namespace"), item.get("name")) !=
+                    ("item_completed", owner, turn, "FunctionCallOutput", "codex_app", "send_message_to_thread")):
+                continue
+            envelope = item.get("output")
+            if not isinstance(envelope, str):
+                continue
+            # The desktop currently includes literal prompt text inside the envelope.
+            prefix = f"<codex_delegation>\n  <source_thread_id>{scheduler}</source_thread_id>\n  <input>"
+            suffix = "</input>\n</codex_delegation>"
+            if envelope.startswith(prefix) and envelope.endswith(suffix):
+                message = envelope[len(prefix):-len(suffix)]
+    return turn, message
+
+
+def accept_desktop_resume(assignment, key, *, sessions=None):
+    record = assignment.check_owner()
+    path = assignment.folder / "worker-turn.json"
+    state = platform.read_record(path)
+    owner = record["threadId"]
+    if (record.get("workerTransport") != ROUTE or record.get("slotReserved") is not True
+            or record.get("hostId") != "local" or not record.get("reservationId")
+            or record.get("adminReviewRequired") or record.get("hold")
+            or record.get("status") in ("blocked", "awaiting-admin-review")
+            or (state.get("threadId"), state.get("projectId"), state.get("runId"), state.get("resumeKey"),
+                state.get("reservationId")) != (owner, assignment.project, assignment.seed, key, record["reservationId"])):
+        raise ValueError("桌面续跑请求与当前预留及原窗口不符")
+    if state["status"] not in ("resume-in-desktop", "desktop-resumed"):
+        raise ValueError("本次派单没有待接收的桌面续跑请求")
+    for run in {assignment.seed, assignment.current_run(), checked_id(state["effectiveRunId"])}:
+        directory = assignment.folder.parent / run
+        if platform.repaint_approval.admin_hold(directory, "prod", assignment.project, run) or any(
+                p.is_file() and platform.read_record(p).get("hold")
+                for p in (directory / "scope.json", directory / "dispatch.json")):
+            raise ValueError("本次派单已暂停")
+    review = platform.repaint_approval.window_review(owner)
+    if review.get("reviewer") != REVIEWER or review.get("approvalPolicy") in (None, "never"):
+        raise ValueError("当前桌面执行轮次的审批设置未核实")
+    turn, message = desktop_turn_message(owner, checked_id(record["schedulerThreadId"]), sessions)
+    if not turn or turn == state["afterTurnId"]:
+        raise ValueError("原窗口尚未读到新的续跑消息")
+    checked_id(turn)
+    if state["status"] == "desktop-resumed":
+        replay = turn == state["turnId"]
+        return {"accepted": replay, "reason": "already-accepted", "turnId": state["turnId"]}
+    if not message or platform.artwork.digest_record(message) != state["promptSha256"]:
+        raise ValueError("当前执行轮次与续跑消息不匹配")
+    platform.write_record(path, {**state, "status": "desktop-resumed", "turnId": turn})
+    return {"accepted": True, "threadId": owner, "turnId": turn}
+
+
+def run_worker(queue, assignment, root, rpc):
+    project, seed, folder = assignment.project, assignment.seed, assignment.folder
+    path = folder / "dispatch.json"
+    record = platform.read_record(path)
+    if (not os.environ.get("CODEX_THREAD_ID") or record.get("schedulerThreadId") != os.environ["CODEX_THREAD_ID"]
+            or record.get("slotReserved") is not True or not record.get("reservationId")
+            or record.get("adminReviewRequired") or record.get("status") in ("blocked", "awaiting-admin-review")):
+        raise ValueError("需要当前调度窗口对本轮的有效预留")
+    owner = owners_for(assignment)
+    confirmed = assignment.current_run()
+    detail = queue.request("/projects/" + project)
+    task = detail.get("repaintTask") or {}
+    if detail.get("projectId") != project or detail.get("repaintStatus") != task.get("status"):
+        raise ValueError("平台项目详情与派单不符")
+    work = folder.parent / checked_id(task.get("runId"))
+    directories = {folder, folder.parent / confirmed, work}
+    for directory in directories:
+        queue.check_write_hold(project, directory.name)
+        for file in (directory / "scope.json", directory / "dispatch.json"):
+            if file.exists() and platform.read_record(file).get("hold"):
+                raise ValueError("该轮已暂停")
+    if platform.artwork.drawing_paused(queue, project):
+        raise ValueError("该项目已暂停")
+    journal = folder / "worker-turn.json"
+    previous = platform.read_record(journal) if journal.exists() else {}
+    if previous.get("reviewRequest") and not operation_completed(rpc, owner, previous):
+        raise ValueError("原执行窗口有待处理的系统请求，保留其实际审批状态")
+    if owner and platform.repaint_approval.window_review(owner).get("reviewer") == "user":
+        raise ValueError("该窗口已有人工审核设置，保留该设置")
+    captured = platform.read_record(folder / "dispatch-inputs.json")
+    seed_task = captured.get("task") or {}
+    if ((captured.get("environment"), captured.get("projectId"), captured.get("runId")) != ("prod", project, seed)
+            or (seed_task.get("runId"), seed_task.get("status"), seed_task.get("done")) != (seed, 1, 0)):
+        raise ValueError("派单快照归属不符")
+    original = platform.assigned_members(seed_task)
+    bound_owner = owner is not None and record.get("threadId") == owner and record.get("hostId") in (None, "local")
+    pending_plan = checked_resume_plan(queue, assignment, task, original, confirmed, bound_owner)
+    readback_only = task["status"] == 2
+    if readback_only and (not owner or not platform.awaiting_upload_check(work)):
+        return {"status": "platform-complete", "threadId": owner}
+    if not owner and (task["status"] != 1 or task.get("done") != 0 or task["runId"] != seed):
+        raise ValueError("新执行窗口仅用于首次派发且零交付的正式轮次")
+    if not readback_only and not any(eligible_item(directory=work, project=project, run=task["runId"], item=i)
+               and eligible_item(directory=folder, project=project, run=seed, item=i) for i in task["items"]):
+        return {"status": "no-eligible-items", "threadId": owner}
+    source = original_message(rpc, record)
+    context = platform.dispatch_context(assignment.runs, "prod", project, seed, task["runId"])
+    text = dispatch_message(assignment, record, task, context["projectInstructions"], source, pending_plan)
+    if owner:
+        last = rpc.call("thread/turns/list", {"threadId": owner, "limit": 1, "sortDirection": "desc"})
+        if any(t["status"] == "inProgress" for t in last["data"]):
+            return {"status": "active", "threadId": owner}
+    workspace = project_at(rpc, root)
+    def bind_new(thread_id):
+        record.update(threadId=thread_id, hostId="local", workerTransport=ROUTE, status="provisioning")
+        platform.write_record(path, record)
+
+    try:
+        thread = open_worker(rpc, root, workspace, owner, bind_new=bind_new)
+    except ActiveWriterConflict:
+        return desktop_resume(assignment, record, owner, last["data"], task["runId"], text)
+    record.update(threadId=thread, hostId="local", workerTransport=ROUTE, status="dispatched")
+    platform.write_record(path, record)  # No model turn can begin before its owner is durably bound.
+    if not owner:
+        rpc.call("thread/name/set", {"threadId": thread, "name": "正式服｜" + (record.get("projectName") or project)})
+    params = {"threadId": thread, "model": MODEL, "effort": "high", "approvalsReviewer": REVIEWER,
+              "input": [{"type": "text", "text": text}]}
+    state = {"threadId": thread, "runId": seed, "approvalsReviewer": REVIEWER}
+    try:
+        turn = rpc.call("turn/start", params)["turn"]["id"]
+        state.update(turnId=turn, status="running")
+        platform.write_record(journal, state)
+        state["status"] = rpc.wait(thread, turn)
+    except ReviewRequired as exc:
+        state.update(status="waiting-on-runtime", reviewRequest=str(exc), reviewIds=exc.ids)
+        raise
+    finally:
+        platform.write_record(journal, state)
+    return state
+
+
+def eligible_item(directory, project, run, item):
+    if item["done"] is not False:
+        return False
+    try:
+        platform.check_scope(directory, project, run, item)
+    except ValueError:
+        return False
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("project")
+    parser.add_argument("seed")
+    parser.add_argument("--read-authorization", action="store_true", help="原窗口只读核对派单引用的原始授权与提议")
+    parser.add_argument("--accept-desktop-resume", metavar="KEY", help="原窗口登记本次桌面续跑消息")
+    args = parser.parse_args()
+    assignment = Assignment(platform.ROOT / platform.settings["prod"]["runs_directory"], args.project, args.seed)
+    if not (assignment.folder / "dispatch.json").is_file():
+        raise ValueError("缺少本轮调度预留")
+    if args.read_authorization:
+        record = assignment.check_owner()
+        with connect(platform.ROOT) as rpc:
+            return {"projectId": args.project, "seedRunId": args.seed, "sourceText": original_message(rpc, record)}
+    with (assignment.folder.parent / "worker-turn.lock").open("a+b") as lease:
+        try:
+            platform.acquire(lease, wait=False)
+        except BlockingIOError:
+            return {"accepted": False, "reason": "active"} if args.accept_desktop_resume else {"status": "active"}
+        if args.accept_desktop_resume:
+            return accept_desktop_resume(assignment, args.accept_desktop_resume)
+        with connect(platform.ROOT) as rpc:
+            queue = platform.Queue(platform.configuration("prod"))
+            if queue.base != platform.settings["prod"]["assigned_api_base"]:
+                raise ValueError("调度读取的地址与正式服派单入口不符")
+            return run_worker(queue, assignment, platform.ROOT, rpc)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(), ensure_ascii=False))
+    except (ValueError, OSError, KeyError, RuntimeError, queues.Empty) as exc:
+        sys.exit(str(exc) or type(exc).__name__)

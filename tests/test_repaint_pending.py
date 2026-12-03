@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts import repaint_artwork, repaint_pending
+from scripts.repaint_cleanup import read_record
 from scripts.repaint_delivery import write_record
 from test_repaint_artwork import Studio
 
@@ -117,6 +118,29 @@ class PendingRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "成员"):
             self.submit()
         self.assertFalse(self.q.history)
+
+    def test_foreign_run_with_identical_groups_is_not_bound_after_disconnect(self):
+        self.q.lose_reply = True
+        with self.assertRaises(TimeoutError):
+            self.submit()
+        self.q.task["runId"] = "foreign"
+        with self.assertRaisesRegex(ValueError, "提交回执不一致"):
+            self.submit()
+        journal = read_record(repaint_artwork.artwork_folder(self.q, "p").parent / "pending-links.json")
+        self.assertIn("batch", journal)
+        self.assertEqual(journal["runId"], "r")
+        self.assertEqual(self.q.generation, 1)
+
+    def test_source_drift_after_disconnect_stops_before_replaying_batch(self):
+        self.q.lose_reply = True
+        with self.assertRaises(TimeoutError):
+            self.submit()
+        for source in ({"variantId": "changed", "url": "https://media.invalid/frame"}, {}):
+            self.q.items["a000"]["sourceImage"] = source
+            with self.subTest(source=source), patch.object(self.q, "request", wraps=self.q.request) as request:
+                with self.assertRaisesRegex(ValueError, "原图或主图已变化"):
+                    self.submit()
+                self.assertFalse(any(c.args[1:2] == ("POST",) for c in request.call_args_list))
 
     def test_reported_skip_stops_before_submission(self):
         original = self.q.request

@@ -1,6 +1,9 @@
 """Read run-specific approval holds and end the owning local lease on a hold."""
+import json
 import os
 import threading
+from pathlib import Path
+from uuid import UUID
 
 if __package__:
     from .repaint_cleanup import read_record
@@ -8,6 +11,44 @@ if __package__:
 else:
     from repaint_cleanup import read_record
     from repaint_lock import acquire
+
+
+def window_review(thread_id, sessions=None):
+    """Read the last applied settings, independently of project defaults and dispatch text."""
+    unknown = {"threadId": thread_id, "reviewer": "unknown"}
+    if not thread_id:
+        return unknown
+    try:
+        if str(UUID(thread_id)) != thread_id:
+            return unknown
+        if sessions is None:
+            sessions = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+        files = sorted(sessions.glob(f"*/*/*/rollout-*-{thread_id}.jsonl"))
+        if len(files) != 1:
+            return unknown
+        latest = unknown
+        with files[0].open("rb") as stream:
+            for line in stream:
+                prefix = line[:200]
+                if b'"turn_context"' not in prefix and b'"thread_settings_applied"' not in prefix:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue  # A running window can be appending the last line.
+                payload = event.get("payload") or {}
+                if event.get("type") == "turn_context":
+                    settings = payload
+                elif (payload.get("type") == "thread_settings_applied" and payload.get("thread_id") == thread_id):
+                    settings = payload.get("thread_settings") or {}
+                else:
+                    continue
+                reviewer = settings.get("approvals_reviewer")
+                latest = {"threadId": thread_id, "reviewer": reviewer or "unknown",
+                          "approvalPolicy": settings.get("approval_policy"), "observedAt": event.get("timestamp")}
+        return latest
+    except (ValueError, OSError):
+        return unknown
 
 
 def admin_hold(folder, environment, project, run):

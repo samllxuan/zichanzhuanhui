@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import quote
@@ -11,16 +12,18 @@ from urllib.parse import quote
 import requests
 
 if __package__:
+    from .check_scene_ratio import check_scene_header
     from .repaint_cleanup import read_record
-    from .repaint_delivery import (MAX_BYTES, PlatformError, content_type, media_digest, member_ids, record_name,
-                                   source_version, upload_lock, write_record)
+    from .repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, record_name,
+                                   local_ratio_hold, source_version, upload_lock, verified_ratio_crop, write_record)
     from .repaint_inputs import project_brief, render_group_prompt, select_source
     from .repaint_links import check_phase, intake_sources, plan_groups
     from .repaint_lock import acquire
 else:
+    from check_scene_ratio import check_scene_header
     from repaint_cleanup import read_record
-    from repaint_delivery import (MAX_BYTES, PlatformError, content_type, media_digest, member_ids, record_name,
-                                  source_version, upload_lock, write_record)
+    from repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, record_name,
+                                  local_ratio_hold, source_version, upload_lock, verified_ratio_crop, write_record)
     from repaint_inputs import project_brief, render_group_prompt, select_source
     from repaint_links import check_phase, intake_sources, plan_groups
     from repaint_lock import acquire
@@ -318,12 +321,24 @@ def pending_artwork(queue, project):
     return None
 
 
-def group_snapshot(queue, project, ids, brief):
+def read_group_input(queue, path, retry_reads):
+    if retry_reads:
+        for delay in (3, 10, 30):
+            try:
+                return queue.request(path)
+            except requests.exceptions.SSLError:
+                raise
+            except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
+                time.sleep(delay)
+    return queue.request(path)
+
+
+def group_snapshot(queue, project, ids, brief, *, retry_reads=False):
     members, sources = [], {}
     group_ids = set()
     route = "/projects/" + quote(project, safe="") + "/assets/"
     for asset in ids:
-        info = queue.request(route + quote(asset, safe=""))
+        info = read_group_input(queue, route + quote(asset, safe=""), retry_reads)
         actual = set(member_ids(info["linkGroupMembers"])) | {asset}
         if info["assetId"] != asset or actual != set(ids) or (len(ids) > 1 and not info["linkGroupId"]):
             raise ValueError("平台关联成员与归组方案不一致")
@@ -352,10 +367,10 @@ def preparation_brief(queue, project, detail, plan):
     return project_brief(dict(detail, repaintTask=None))
 
 
-def group_inputs(queue, project):
+def group_inputs(queue, project, *, retry_reads=False):
     check_access(queue, project)
     plan, groups = verified_plan(queue, project)
-    detail = queue.request("/projects/" + quote(project, safe=""))
+    detail = read_group_input(queue, "/projects/" + quote(project, safe=""), retry_reads)
     if detail.get("projectId") != project:
         raise ValueError("平台返回了其他项目")
     brief = preparation_brief(queue, project, detail, plan)
@@ -368,7 +383,7 @@ def group_inputs(queue, project):
         groups = [ids for ids in groups if required.intersection(ids)]
     for ids in groups:
         try:
-            snapshot, urls = group_snapshot(queue, project, ids, brief)
+            snapshot, urls = group_snapshot(queue, project, ids, brief, retry_reads=retry_reads)
         except ValueError as exc:
             skipped.append({"memberIds": ids, "reason": str(exc)})
             continue
@@ -440,14 +455,25 @@ def save_approval(queue, project, approval):
             write_record(path, approval)
             return
     with upload_lock(work, asset):
+        has_journal = False
         for log in ("upload-acks", "upload-verified", "upload-pending"):
             record = work / log / record_name(asset)
             if record.is_file():
+                has_journal = True
                 state = read_record(record)
                 submitted = log != "upload-pending" or state.get("attempts") or state.get("readOnly")
                 if submitted and state.get("sha256") != approval["sha256"]:
+                    file = folder / "accepted" / approval["inputId"] / (approval["sha256"] + ".png")
+                    if (log == "upload-pending" and queue.environment == "prod"
+                            and (state.get("projectId"), state.get("runId"), state.get("assetId")) == (project, run, asset)
+                            and not any((work / j / record.name).exists() for j in ("upload-acks", "upload-verified"))
+                            and verified_ratio_crop(work, state, file)):
+                        has_journal = False  # Queue this new digest for a named, normally reviewed submission.
+                        continue
                     raise ValueError("已发起回传或已有回执，请保留原验收图并核对本轮回执")
         write_record(path, approval)
+        if not has_journal and queue.environment == "prod":
+            return {"runId": run, "assetId": asset, "memberIds": ids, "sha256": approval["sha256"]}
 
 
 def accept_artwork(queue, project, key, file, face_review=None, *, deliver_ready=True):
@@ -461,6 +487,8 @@ def accept_artwork(queue, project, key, file, face_review=None, *, deliver_ready
         data = source.read(MAX_BYTES + 1)
     if content_type(data) != "image/png":
         raise ValueError("验收成品须为 PNG")
+    if snapshot["members"][0]["type"] == "scene":
+        check_scene_header(data[:24], file)
     digest = hashlib.sha256(data).hexdigest()
     folder = artwork_folder(queue, project)
     approval = {"inputId": key, "memberIds": ids, "sha256": digest}
@@ -480,7 +508,13 @@ def accept_artwork(queue, project, key, file, face_review=None, *, deliver_ready
         temp_path.replace(out)
     finally:
         temp_path.unlink(missing_ok=True)
-    save_approval(queue, project, approval)
+    queued = save_approval(queue, project, approval)
+    if queued:
+        active = detail.get("repaintTask") or {}
+        if (active.get("runId") == queued["runId"] and active.get("status") == 3 and any(
+                i["assetId"] == queued["assetId"] and i.get("done") is False
+                and member_ids(i["memberIds"]) == ids for i in active["items"])):
+            return {**approval, "queuedUpload": queued}
     delivery = auto_deliver(queue, project, only_members=ids) if deliver_ready else None
     return {**approval, "delivery": delivery} if delivery is not None else approval
 
@@ -556,6 +590,51 @@ def deliver_groups(queue, project, run, *, images=None):
         if not images or images.keys() - representatives:
             raise ValueError("回传清单包含本轮代表项以外的资产")
     return deliver_approved(queue, project, task, images=images)
+
+
+def ready_uploads(queue, project, task):
+    """Recover unsent accepted images from their durable approvals and the bound dispatch."""
+    work = queue.workdir(project, task["runId"])
+    archive = work / "pre-dispatch-links.json"
+    if not archive.is_file() or drawing_paused(queue, project):
+        return []
+    bound = read_record(archive)
+    run = task["runId"]
+    if (bound.get("projectId"), bound.get("environment"), bound.get("boundRunId"), bound.get("verified")) != (
+            project, queue.environment, run, True):
+        return []
+    seed = bound.get("runId") or run
+    folder = artwork_folder(queue, project)
+    result = []
+    for item in task["items"]:
+        asset = item["assetId"]
+        if item["done"] is not False or not item.get("inputUrl"):
+            continue
+        ids = member_ids(item["memberIds"])
+        if (bound.get("dispatchedItems") or {}).get(asset) != ids:
+            continue
+        name = record_name(asset)
+        if any((work / journal / name).exists() for journal in ("upload-acks", "upload-verified")):
+            continue
+        try:
+            pending = work / "upload-pending" / name
+            state = read_record(pending) if pending.exists() else None
+            if state is not None and (not local_ratio_hold(state) or
+                    (state.get("projectId"), state.get("runId"), state.get("assetId")) != (project, run, asset)):
+                continue
+            check_scope(work, project, run, item)
+            if seed != run:
+                check_scope(queue.workdir(project, seed), project, seed, item)
+            approval = read_record(folder / "approvals" / (digest_record(ids) + ".json"))
+            key = approval["inputId"]
+            if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
+                continue
+            file = approved_image(folder, ids, key)
+            if file and (state is None or verified_ratio_crop(work, state, file)):
+                result.append({"assetId": asset, "memberIds": ids, "sha256": Path(file).stem})
+        except (KeyError, ValueError, OSError):
+            continue
+    return result
 
 
 def deliver_approved(queue, project, task, *, only_members=None, automatic=False, skip_pending=False, images=None):

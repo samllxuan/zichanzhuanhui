@@ -1,4 +1,5 @@
 import contextlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -7,12 +8,28 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from scripts import repaint_approval, repaint_queue
 from scripts.repaint_delivery import write_record, upload_lock
 
 
 class ApprovalHoldTests(unittest.TestCase):
+    def test_window_review_follows_applied_settings_and_ignores_quoted_content(self):
+        thread = str(uuid4())
+        folder = self.root / "2026" / "12" / "03"
+        folder.mkdir(parents=True)
+        path = folder / ("rollout-example-" + thread + ".jsonl")
+        def record(kind, payload):
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": "now", "type": kind, "payload": payload}) + "\n")
+        record("turn_context", {"approval_policy": "on-request", "approvals_reviewer": "user"})
+        self.assertEqual(repaint_approval.window_review(thread, self.root)["reviewer"], "user")
+        record("event_msg", {"type": "thread_settings_applied", "thread_id": thread,
+                             "thread_settings": {"approval_policy": "on-request", "approvals_reviewer": "auto_review"}})
+        record("response_item", {"text": "turn_context", "approvals_reviewer": "user"})
+        self.assertEqual(repaint_approval.window_review(thread, self.root)["reviewer"], "auto_review")
+        self.assertEqual(repaint_approval.window_review(str(uuid4()), self.root)["reviewer"], "unknown")
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -6,7 +6,10 @@ import struct
 
 def check_scene(path):
     with path.open("rb") as stream:
-        header = stream.read(24)
+        return check_scene_header(stream.read(24), path)
+
+
+def check_scene_header(header, path):
     if len(header) != 24 or header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
         raise ValueError(f"{path} 缺少有效的 PNG 尺寸信息")
     width, height = struct.unpack(">II", header[16:])

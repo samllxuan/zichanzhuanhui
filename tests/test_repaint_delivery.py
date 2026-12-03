@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import requests
+from PIL import Image
 
 from scripts import repaint_delivery as delivery
 from scripts import repaint_queue
@@ -138,6 +139,146 @@ class DeliveryTests(unittest.TestCase):
 
     def send(self):
         return self.queue.deliver("p", "r", "A", self.file)
+
+    def test_disconnect_and_windows_file_contention_do_not_duplicate_upload(self):
+        self.queue.outcomes = ["ack_then_disconnect"]
+        verified = self.folder / "upload-verified" / self.name
+        faults = {self.ack: [5, 32], self.pending: [33], verified: [5, 32]}
+        replace = Path.replace
+        def busy(source, target):
+            if self.queue.posts and faults.get(target):
+                error = PermissionError("busy")
+                error.winerror = faults[target].pop(0)
+                raise error
+            return replace(source, target)
+        with patch.object(Path, "replace", busy):
+            with self.assertRaises(requests.Timeout):
+                self.send()
+            self.assertEqual(read_record(self.ack)["receipt"]["variantId"], "v1")
+            self.assertTrue(self.send()["alreadyDelivered"])
+        self.assertTrue(all(not codes for codes in faults.values()))
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(read_record(verified)["sha256"], DIGEST)
+        self.assertEqual(self.queue.posts, 1)
+
+    def test_rename_failure_preserves_previous_record_and_reports_error(self):
+        delivery.write_record(self.pending, {"attempts": 1})
+        for code, calls in ((5, 6), (112, 1)):
+            error = OSError("cannot replace")
+            error.winerror = code
+            with self.subTest(code=code), patch.object(Path, "replace", side_effect=error) as replace:
+                with self.assertRaises(OSError) as failure:
+                    delivery.write_record(self.pending, {"attempts": 2})
+                self.assertIs(failure.exception, error)
+                self.assertEqual(replace.call_count, calls)
+                self.assertEqual(read_record(self.pending), {"attempts": 1})
+                self.assertEqual(list(self.pending.parent.iterdir()), [self.pending])
+
+    def test_invalid_scene_never_posts_or_binds_an_upload_journal(self):
+        self.queue.item["type"] = self.queue.info["type"] = "scene"
+        Image.new("RGB", (1672, 941)).save(self.file)
+        with self.assertRaisesRegex(ValueError, "16:9"):
+            self.send()
+        self.assertEqual(self.queue.posts, 0)
+        self.assertFalse(self.pending.exists())
+
+    def archived_crops(self):
+        directory = self.folder.parents[1] / "pre-dispatch" / "artwork" / "accepted" / ("b" * 64)
+        directory.mkdir(parents=True)
+        photo = Image.new("RGB", (34, 21), "green")
+        def save(image):
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            contents = buf.getvalue()
+            path = directory / (hashlib.sha256(contents).hexdigest() + ".png")
+            path.write_bytes(contents)
+            return path
+        original = save(photo)
+        corrected = save(photo.crop((1, 1, 33, 19)))
+        self.queue.item["type"] = self.queue.info["type"] = "scene"
+        self.queue.info["candidates"] = []
+        delivery.write_record(self.folder / "task-inputs.json", {"projectId": "p", "runId": "r", "items": [self.queue.item]})
+        state = {"projectId": "p", "runId": "r", "assetId": "A", "file": str(original), "sha256": original.stem,
+                 "capturedBeforeUpload": True, "attempts": 1, "readOnly": True, "holdReason": delivery.LOCAL_RATIO_HOLD,
+                 "baseline": delivery.baseline(self.queue.item, self.queue.info)}
+        delivery.write_record(self.pending, state)
+        self.queue.command = "deliver-groups"
+        self.queue.delivery_images = {"A": corrected.stem}
+        return original, corrected, state
+
+    def test_named_crop_rechecks_and_keeps_prior_attempts(self):
+        original, corrected, state = self.archived_crops()
+        request = self.queue.request
+        reads = []
+        def respond(route, method="GET", **kwargs):
+            if method == "GET":
+                reads.append(route)
+                return request(route)
+            self.assertEqual(kwargs["data"], corrected.read_bytes())
+            self.assertGreaterEqual(reads.count("/projects/p/assets/A"), 3)
+            self.queue.item.update(done=True, variantId="v1", currentVariantId="v1")
+            self.queue.info["primaryImage"] = {"variantId": "v1"}
+            return {"assetId": "A", "runId": "r", "done": True, "variantId": "v1"}
+        with patch.object(self.queue, "check_artwork_upload"), patch.object(self.queue, "request", side_effect=respond):
+            receipt = self.queue.deliver("p", "r", "A", corrected)
+        self.assertTrue(receipt["done"])
+        result = read_record(self.folder / "upload-verified" / self.name)
+        self.assertEqual((result["attempts"], result["superseded"], result["sha256"]), (2, state, corrected.stem))
+
+    def test_replacement_checks_unchanged_platform_and_honors_other_holds(self):
+        _, corrected, state = self.archived_crops()
+        with patch.object(self.queue, "check_artwork_upload"):
+            with patch.object(delivery.time, "sleep", side_effect=lambda _: self.queue.info["candidates"].append("late")):
+                with self.assertRaisesRegex(ValueError, "快照"):
+                    self.queue.deliver("p", "r", "A", corrected)
+        self.assertEqual(state, read_record(self.pending))
+        self.assertEqual(self.queue.posts, 0)
+        state["holdReason"] = "审批拒绝"
+        self.assertFalse(delivery.verified_ratio_crop(self.folder, state, corrected))
+        state.update(holdCode="scene-aspect-ratio", holdReason="本地导出待裁切")
+        self.assertTrue(delivery.verified_ratio_crop(self.folder, state, corrected))
+        state.update(holdCode="approval-denied", holdReason=delivery.LOCAL_RATIO_HOLD)
+        self.assertFalse(delivery.verified_ratio_crop(self.folder, state, corrected))
+        state.pop("holdCode")
+        state["holdReason"] = delivery.LOCAL_RATIO_HOLD
+        state["inFlightUntil"] = delivery.time.time() + 600
+        self.assertFalse(delivery.verified_ratio_crop(self.folder, state, corrected))
+
+    def test_poll_reopens_identity_review_when_frame_annotations_change(self):
+        frames = [{"frameId": "f", "timeSeconds": 1.583, "position": "画面右侧", "url": "signed-1"}]
+        original = self.queue.request
+
+        def get(path, method="GET", **kwargs):
+            if path == "/projects/p/assets/A/candidate-frames" and method == "GET":
+                return {"assetId": "A", "sourceImageVariantId": "source", "frames": frames}
+            return original(path, method, **kwargs)
+
+        self.queue.environment = "prod"
+        record = {"environment": "prod", "projectId": "p", "runId": "r", "status": "awaiting-item-review",
+                  "identityReviewPending": ["A"]}
+        path = self.folder / "dispatch.json"
+        delivery.write_record(path, record)
+        with patch.object(self.queue, "request", side_effect=get):
+            row, = self.queue.pending()["resume"]
+            change, = row["identityReviewChanges"]
+            self.assertEqual(change["assetId"], "A")
+            self.assertEqual(read_record(path), record)
+            record["identityReviewEvidence"] = {"A": change["evidenceSha256"]}
+            delivery.write_record(path, record)
+            frames[0]["url"] = "signed-2"
+            self.assertNotIn("identityReviewChanges", self.queue.pending()["resume"][0])
+            self.assertEqual(self.queue.pending()["resume"][0]["identityReviewDue"][0]["assetId"], "A")
+            record.update(status="dispatched", threadId="owner")
+            delivery.write_record(path, record)
+            with patch.dict("os.environ", {"CODEX_THREAD_ID": "owner"}), patch("time.time", return_value=1000):
+                check = self.queue.record_identity_review("p", "r", "A", change["evidenceSha256"], "复查邻镜，右侧脸部遮挡")
+                self.assertEqual(check["nextCheckAt"], 1300)
+                self.assertNotIn("identityReviewDue", self.queue.pending()["resume"][0])
+            with patch("time.time", return_value=1301):
+                self.assertIn("identityReviewDue", self.queue.pending()["resume"][0])
+            frames[0]["note"] = "与持喇叭男子同框"
+            updated, = self.queue.pending()["resume"][0]["identityReviewChanges"]
+            self.assertNotEqual(updated["evidenceSha256"], change["evidenceSha256"])
 
     def test_review_notification_failure_does_not_repeat_upload(self):
         self.queue.outcomes=["ok"]
@@ -287,8 +428,9 @@ class DeliveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"3 次"):
                 self.send()
         self.assertEqual(self.queue.posts,3)
-        self.assertTrue(self.cli("resume-uploads", "p", "r")["issues"])
-        self.assertEqual(self.queue.posts,10)
+        resumed = self.cli("resume-uploads", "p", "r")
+        self.assertTrue(resumed["issues"])
+        self.assertEqual(self.queue.posts,10,resumed)
         self.assertEqual(delivery.read_record(self.pending)["attempts"],10)
         self.assertTrue(self.cli("resume-uploads", "p", "r")["issues"])
         self.assertEqual(self.queue.posts,10)

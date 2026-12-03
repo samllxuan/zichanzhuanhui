@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from contextlib import contextmanager
@@ -12,9 +13,11 @@ from urllib.parse import parse_qs, quote, urljoin, urlsplit
 import requests
 
 if __package__:
+    from .check_scene_ratio import check_scene_header
     from .repaint_cleanup import read_record
     from .repaint_lock import acquire
 else:
+    from check_scene_ratio import check_scene_header
     from repaint_cleanup import read_record
     from repaint_lock import acquire
 
@@ -24,6 +27,7 @@ MAX_POSTS = 10
 MAX_RECHECK_DELAY = 60
 # After a worker dies the POST may still be in flight through its 120s read timeout.
 INTERRUPTED_POST_GRACE = 150
+LOCAL_RATIO_HOLD = "本次导出尺寸未通过精确16:9，已发起的上传仅回读，保留原摘要；禁止续传原图。"
 
 
 class PlatformError(RuntimeError):
@@ -42,22 +46,35 @@ class PlatformError(RuntimeError):
             return 60
 
 
+def replace_record(source, target):
+    # Windows can briefly deny a rename while another handle is open.
+    # Retry only the local rename, using the same fully written file.
+    for delay in (0.025, 0.05, 0.1, 0.2, 0.4, None):
+        try:
+            source.replace(target)
+            return
+        except OSError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+
+
 def write_record(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as stream:
-        tmp = Path(stream.name)
-        try:
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8")
+    tmp = Path(stream.name)
+    try:
+        with stream:
             json.dump(data, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
-        except BaseException:
-            stream.close()
+        replace_record(tmp, path)
+    except BaseException as exc:
+        try:
             tmp.unlink(missing_ok=True)
-            raise
-    try:
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            exc.add_note(f"清理临时回执 {tmp} 时失败：{cleanup_error}")
+        raise
 
 
 def record_name(asset):
@@ -151,12 +168,17 @@ def baseline(item, info):
 
 
 def check_scope(folder, project, run, item):
+    check_scope_items(folder, project, run, (item,))
+
+
+def check_scope_items(folder, project, run, items):
     path = folder / "scope.json"
     if path.is_file():
         scope = read_record(path)
+        excluded = set(scope.get("excludedAssetIds", []))
         if (scope.get("projectId", project) != project or scope.get("runId", run) != run or scope.get("hold")
-                or ("allowedTypes" in scope and item["type"] not in scope["allowedTypes"])
-                or set(item["memberIds"]).intersection(scope.get("excludedAssetIds", []))):
+                or any(("allowedTypes" in scope and item["type"] not in scope["allowedTypes"])
+                       or excluded.intersection(item["memberIds"]) for item in items)):
             raise ValueError("当前范围不允许回传该项")
 
 
@@ -225,6 +247,78 @@ def upload_lock(folder, asset):
         yield
 
 
+def local_ratio_hold(state):
+    if "holdCode" in state:
+        return state["holdCode"] == "scene-aspect-ratio"
+    return state.get("holdReason") == LOCAL_RATIO_HOLD  # Older journals only stored the message.
+
+
+def verified_ratio_crop(folder, state, file):
+    """The only replacement for an attempted upload is a lossless crop of this same archived image."""
+    if (not local_ratio_hold(state) or state.get("readOnly") is not True
+            or state.get("capturedBeforeUpload") is not True or not 0 < state.get("attempts", 0) < MAX_POSTS
+            or state.get("inFlightUntil", 0) > time.time() or state.get("notBefore", 0) > time.time()
+            or (state.get("baseline") or {}).get("candidates") != []):
+        return False
+    accepted = (folder.parents[1] / "pre-dispatch" / "artwork" / "accepted").resolve()
+    old, new = (folder / state["file"]).resolve(), Path(file).resolve()
+    if (old.parent.parent != accepted or new.parent != old.parent or old == new
+            or not re.fullmatch("[0-9a-f]{64}", old.parent.name)
+            or old.name != state["sha256"] + ".png" or not re.fullmatch("[0-9a-f]{64}\\.png", new.name)):
+        return False
+    from PIL import Image
+    for path in (old, new):
+        if not path.is_file() or path.stat().st_size > MAX_BYTES or hashlib.sha256(path.read_bytes()).hexdigest() != path.stem:
+            return False
+    with Image.open(old) as before, Image.open(new) as after:
+        unit = min(before.width // 16, before.height // 9)
+        if (before.format != "PNG" or after.format != "PNG" or before.width * 9 == before.height * 16
+                or after.size != (16 * unit, 9 * unit) or max(before.size) > 8192):
+            return False
+        left, top = (before.width - after.width) // 2, (before.height - after.height) // 2
+        crop = before.crop((left, top, left + after.width, top + after.height))
+        return crop.convert("RGBA").tobytes() == after.convert("RGBA").tobytes()
+
+
+def bind_corrected_crop(queue, project, run, asset, file, state, pending):
+    folder = pending.parent.parent
+    for reading in range(2):
+        queue.check_write_hold(project, run)
+        check_backoff(folder)
+        task = queue.detail(project)
+        item = next((i for i in task.get("items", []) if i["assetId"] == asset), {})
+        if (task.get("runId") != run or task.get("status") != 3 or item.get("type") != "scene"
+                or item.get("done") is not False):
+            raise ValueError("原上传已生效或场景轮次已变化，请回读原回执")
+        check_scope(folder, project, run, item)
+        queue.check_artwork_upload(project, task, item, file, file.stem)
+        info = queue.request("/projects/{}/assets/{}".format(quote(project, safe=""), quote(asset, safe="")))
+        current = baseline(item, info)
+        if current != state["baseline"] or not check_opening(folder, project, run, item, current):
+            raise ValueError("开工快照、成员、候选或主图与原发送前状态不符")
+        if len(current["memberIds"]) > 1:
+            bound = read_record(folder / "pre-dispatch-links.json")
+            if ((bound.get("projectId"), bound.get("boundRunId"), bound.get("verified")) != (project, run, True)
+                    or bound["dispatchedItems"].get(asset) != current["memberIds"]):
+                raise ValueError("联动成员与已核验的派单分组不符")
+            for member in current["memberIds"]:
+                if member == asset:
+                    continue
+                primary = bound["opening"][member]["primaryVariantId"]
+                detail = queue.request("/projects/{}/assets/{}".format(quote(project, safe=""), quote(member, safe="")))
+                live = baseline({**item, "assetId": member, "currentVariantId": primary}, detail)
+                if live["linkGroupId"] != current["linkGroupId"] or live["candidates"]:
+                    raise ValueError("联动成员的分组或候选图已变化")
+        if reading == 0:
+            time.sleep(min(2 ** state["attempts"], MAX_RECHECK_DELAY))
+    prior = dict(state)
+    updated = {k: state[k] for k in ("projectId", "runId", "assetId", "baseline", "attempts", "capturedBeforeUpload")}
+    updated.update(sha256=file.stem, file=output_path(file, folder), superseded=prior)
+    write_record(pending, updated)
+    state.clear()
+    state.update(updated)
+
+
 def reconcile(queue, project, run, asset, file):
     folder = queue.workdir(project, run)
     name = record_name(asset)
@@ -238,6 +332,16 @@ def reconcile(queue, project, run, asset, file):
             raise ValueError("本地回传记录归属不匹配")
         if state.get("notBefore", 0) > time.time():
             raise ValueError(f"本项按退避时间暂缓至 {state['notBefore']} (Unix)")
+        if (state.get("sha256") != file.stem and not ack_path.exists() and not verified.exists()
+                and getattr(queue, "command", None) == "deliver-groups"
+                and getattr(queue, "delivery_images", {}).get(asset) == file.stem
+                and verified_ratio_crop(folder, state, file)):
+            try:
+                bind_corrected_crop(queue, project, run, asset, file, state, pending)
+            except PlatformError as exc:
+                if exc.status == 429:
+                    save_backoff(folder, exc.backoff())
+                raise
         if (state.get("attempts") == 0 and "baseline" not in state and not ack_path.exists()
                 and not verified.exists() and state.get("file") != output_path(file, folder)):
             # A transport error while reading inputs may leave a zero-POST journal.
@@ -303,6 +407,13 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
                 or ack.get("assetId") != asset or not check_receipt(ack.get("receipt"), asset, run))):
             raise ValueError("本地成图、上传记录或回执不匹配")
         if not item["done"]:
+            if item["type"] == "scene" and not state.get("readOnly"):
+                try:
+                    check_scene_header(data[:24], file)
+                except ValueError:
+                    if state.get("attempts") and data[:16] == b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
+                        state.update(readOnly=True, holdCode="scene-aspect-ratio", holdReason="场景导出比例需要修正")
+                    raise
             queue.check_artwork_upload(project, task, item, file, digest)
         info = queue.request(asset_route)
         current = baseline(item, info)
@@ -339,7 +450,7 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
                 state["verifiedVariantId"] = variant
                 write_record(pending, state)
                 verified.parent.mkdir(parents=True, exist_ok=True)
-                pending.replace(verified)
+                replace_record(pending, verified)
             return ack["receipt"] if fresh_response else {**ack["receipt"], "alreadyDelivered": True}
 
         check_scope(folder, project, run, item)

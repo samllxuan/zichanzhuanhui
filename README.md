@@ -26,7 +26,20 @@ REPAINT_API_KEY=<该环境的平台转绘Key>
 .\.venv\Scripts\python.exe -X utf8 scripts\repaint_queue.py --env test poll
 ```
 
-部署参数在 [repaint-settings.ini](scripts/repaint-settings.ini)，包括运行目录、项目并发上限和自动派单开关。Codex 的轮询任务及启停状态保存在执行机上。接管现有部署时核对原调度器、目标对话、工作区及环境；首次部署可用 [调度任务内容](references/schedule.md#调度器可用的任务内容) 配置。当前测试部署的约定是每五分钟扫描，新项目自动建专窗，同项目复用原专窗。正式环境的启停由其独立调度任务控制。
+部署参数见 [repaint-settings.ini](scripts/repaint-settings.ini)。测试环境可在取得对应 Key 后按上面的命令验证。审核站使用 SQLite，前台、后台、首次设置码、图片直连和部署步骤见[审核站 README](review_web/README.md)。
+
+## 在另一台机器启用正式服调度
+
+1. 在已登录的 Codex 桌面端打开这个仓库。Windows 执行入口使用本机 Codex 的 `app-server` 和图像生成工具。安装完依赖后，下面三条命令可在配置平台 Key 前运行，检查 CLI、派工入口和本地调度设置。
+
+```powershell
+codex --version
+.\.venv\Scripts\python.exe -X utf8 -B scripts\repaint_worker.py --help
+.\.venv\Scripts\python.exe -X utf8 -B scripts\repaint_queue.py --env prod dispatch-settings
+```
+
+2. 通过私有渠道配置正式服 `.env`，接口地址取自部署参数的 `prod.assigned_api_base`。正式调度使用 `runs/.dispatch/scheduler.json`，其中 `environment` 为 `prod`。`standingAuthorization` 内的 `authorizationThreadId`、`authorizationTurnId`、`authorizationUserItemId` 分别定位本部署可读取的真实用户授权；原话引用前文提议时再填 `authorizationProposalTurnId`。接手同一部署时一并核对适用的项目限制。首次克隆看到 `standingAuthorization: null` 表示本机尚未登记授权出处。
+3. 每个环境由一个调度对话负责全队列。当前 Windows 正式服部署每五分钟检查一次。迁移执行机时先完成下方的在途交接、停用来源机器的同环境心跳，再将[正式服心跳提示](references/schedule.md#调度器可用的任务内容)绑定到目标机器的调度对话。模型与推理强度见 [AGENTS.md](AGENTS.md)。按项目 ID 和轮次核对原对话绑定；桌面端持有原对话时按调度说明接续。新增机器用于开发或审核站时，只启动对应组件即可。
 
 ## 按平台状态接续
 

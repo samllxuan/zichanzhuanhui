@@ -24,6 +24,44 @@ def checked_id(value):
     return value
 
 
+def dispatch_settings(runs, environment):
+    deployment = runs / ".dispatch" / "scheduler.json"
+    config = read_record(deployment) if deployment.exists() else {}
+    if config and config.get("environment") != environment:
+        raise ValueError("调度配置归属与当前环境不符")
+    source = config.get("standingAuthorization")
+    if source:
+        for key in ("authorizationThreadId", "authorizationTurnId", "authorizationUserItemId"):
+            checked_id(source[key])
+        if source.get("authorizationProposalTurnId"):
+            checked_id(source["authorizationProposalTurnId"])
+    return {"environment": environment, "standingAuthorization": source, "handoff": config.get("handoff")}
+
+
+def dispatch_context(runs, environment, project, run, effective=None):
+    """Read deployment provenance and only this project's applicable instructions."""
+    checked_id(project)
+    checked_id(run)
+    rounds = [run]
+    if effective and effective != run:
+        rounds.append(checked_id(effective))
+    source = dispatch_settings(runs, environment)["standingAuthorization"]
+    path = runs / project / "dispatch-instructions.json"
+    rules = []
+    if path.exists():
+        local = read_record(path)
+        if (local.get("environment"), local.get("projectId")) != (environment, project):
+            raise ValueError("项目专项要求的环境或项目 ID 不符")
+        rules.extend(local.get("allRuns", []))
+        for rid in rounds:
+            rules.extend(local.get("runs", {}).get(rid, []))
+        if any(not isinstance(r, dict) or not isinstance(r.get("instruction"), str)
+               or not r["instruction"].strip() for r in rules):
+            raise ValueError("项目专项要求格式不完整")
+    return {"environment": environment, "projectId": project, "runId": run,
+            "standingAuthorization": source, "projectInstructions": rules}
+
+
 def members(task):
     rows = {}
     for item in task["items"]:
@@ -119,12 +157,20 @@ class Assignment:
     def check_task(self, task, original):
         if task.get("runId") != self.current_run() or task.get("status") not in (1, 2, 3):
             raise ValueError("正式服当前轮次与派单或改组回执不一致")
+        self.check_members(task, original)
+
+    @staticmethod
+    def check_members(task, original):
         live = members(task)
         if live.keys() != original.keys() or any(live[a].get("type") != original[a].get("type") for a in live):
             raise ValueError("正式服当前成员或类型与派单快照不一致")
 
     def check_request(self, command, original, path, method, kwargs, *, images=None):
         root = "/projects/" + quote(self.project, safe="")
+        if method == "GET" and command in {"candidate-frames", "record-identity-review"} and path.startswith(root + "/assets/"):
+            asset, _, suffix = path[len(root + "/assets/"):].partition("/")
+            if asset in original and suffix == "candidate-frames":
+                return
         if method == "GET" and (path in (root, root + "/assets", root + "/episodes")
                                 or path.startswith(root + "/assets/") and path[len(root + "/assets/"):] in original):
             return

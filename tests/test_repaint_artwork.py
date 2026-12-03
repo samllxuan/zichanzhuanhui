@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import requests
+from PIL import Image
 
 from scripts import repaint_artwork as artwork
 from scripts import repaint_queue
@@ -142,6 +143,37 @@ class ArtworkTests(unittest.TestCase):
         for item in items:
             self.accept(item)
         return items
+
+    def test_group_inputs_retries_only_the_interrupted_get_when_enabled(self):
+        expected = self.prepare()
+        original = self.q.request
+        paths = []
+
+        def interrupt(path):
+            paths.append(path)
+            if path == "/projects/p/assets/B" and paths.count(path) == 1:
+                raise requests.ReadTimeout()
+            return original(path)
+
+        with patch.object(self.q, "request", side_effect=interrupt), patch.object(artwork.time, "sleep") as sleep:
+            with self.assertRaises(requests.ReadTimeout):
+                self.command("group-inputs", "p")
+            sleep.assert_not_called()
+            paths.clear()
+            actual = json.loads(self.command("group-inputs", "p", "--retry-reads"))
+            self.assertEqual(actual["items"], expected)
+            self.assertEqual(paths.count("/projects/p/assets/A"), 1)
+            self.assertEqual(paths.count("/projects/p/assets/B"), 2)
+            sleep.assert_called_once_with(3)
+
+    def test_group_read_retries_are_bounded_and_do_not_retry_certificate_errors(self):
+        for error, attempts in ((requests.ReadTimeout(), 4), (requests.exceptions.SSLError(), 1)):
+            with self.subTest(error=type(error).__name__), patch.object(self.q, "request", side_effect=error) as get, \
+                    patch.object(artwork.time, "sleep") as sleep:
+                with self.assertRaises(type(error)):
+                    artwork.read_group_input(self.q, "/projects/p", True)
+                self.assertEqual(get.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
 
     def test_named_delivery_leaves_other_accepted_groups_queued(self):
         self.approve()
@@ -494,9 +526,22 @@ class ArtworkTests(unittest.TestCase):
         for asset in "AB":
             self.q.items[asset].update(type="scene", scene={})
         self.q.items["C"]["character"]["form"] = "非人形态"
+        Image.new("RGB", (16, 9)).save(self.png)
         for group in self.prepare():
             approval = artwork.accept_artwork(self.q, "p", group["inputId"], self.png)
             self.assertNotIn("faceReview", approval)
+
+    def test_reject_scene_ratio_before_archiving_approval(self):
+        for asset in "AB":
+            self.q.items[asset].update(type="scene", scene={})
+        group = self.prepare()[0]
+        Image.new("RGB", (1672, 941)).save(self.png)
+        with self.assertRaisesRegex(ValueError, "16:9"):
+            artwork.accept_artwork(self.q, "p", group["inputId"], self.png)
+        self.assertFalse((self.folder / "accepted" / group["inputId"]).exists())
+        Image.new("RGB", (1664, 936)).save(self.png)
+        approved = artwork.accept_artwork(self.q, "p", group["inputId"], self.png)
+        self.assertEqual(approved["sha256"], hashlib.sha256(self.png.read_bytes()).hexdigest())
 
     def test_active_run_final_accept_auto_closes_without_flush_command(self):
         artwork.begin_preparation(self.q, "p")

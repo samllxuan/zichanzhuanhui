@@ -6,12 +6,13 @@ import tempfile
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import requests
+from PIL import Image
 
-from scripts import repaint_queue
+from scripts import repaint_queue, repaint_worker
 from scripts.repaint_cleanup import read_record
 from scripts.repaint_assignment import Assignment
 from scripts.repaint_delivery import PlatformError, write_record
@@ -60,6 +61,9 @@ class AssignedWorkerTests(unittest.TestCase):
                     "status": 1, "done": 0, "total": 1, "skipped": [], "linked": [
                         {"assetId": "A", "assetIds": list("AB"), "linkGroupId": "g", "propagatedAssetIds": []}]}
         reply = self.api.request(path.replace("/runs/" + self.next_run + "/", "/runs/r/"), method, **options)
+        if path == "/projects":
+            for row in reply["items"]:
+                row["projectId"] = self.project
         if path.endswith("/candidates"):
             self.api.task["done"] = 1
             reply["runId"] = self.next_run
@@ -76,6 +80,28 @@ class AssignedWorkerTests(unittest.TestCase):
 
     def capture(self):
         self.run_command("capture-dispatch", self.project, self.seed, scoped=False)
+
+    def test_candidate_frame_evidence_matches_assigned_asset_and_source(self):
+        self.capture()
+        response = {"assetId": "A", "sourceImageVariantId": "A",
+                    "frames": [{"timeSeconds": 1.583, "position": "画面右侧"}]}
+        original_request = self.api.request
+
+        def get(path, method="GET", **options):
+            if path == "/projects/p/assets/A/candidate-frames" and method == "GET":
+                return response
+            return original_request(path, method, **options)
+
+        with patch.object(self.api, "request", side_effect=get):
+            result = self.run_command("candidate-frames", self.project, self.seed, "A")
+            self.assertEqual(result["frames"], response["frames"])
+            self.assertEqual(len(result["evidenceSha256"]), 64)
+            with self.assertRaisesRegex(ValueError, "不在指定轮次"):
+                self.run_command("candidate-frames", self.project, self.seed, "C")
+            response["sourceImageVariantId"] = "old"
+            with self.assertRaisesRegex(ValueError, "版本不符"):
+                self.run_command("candidate-frames", self.project, self.seed, "A")
+        self.assertEqual(self.writes, [])
 
     def test_dispatch_presents_only_traceable_user_message_references(self):
         self.capture()
@@ -109,9 +135,24 @@ class AssignedWorkerTests(unittest.TestCase):
         self.assertEqual(read_record(work / "start-receipt.json")["runId"], self.next_run)
         group, = self.run_command("group-inputs", self.project)["items"]
         image = self.assignment.folder / "image.png"
-        image.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+        Image.new("RGB", (16, 9)).save(image)
         accepted = self.run_command("accept-group", self.project, group["inputId"], image)
         self.assertNotIn("delivery", accepted)
+        queued = accepted["queuedUpload"]
+        self.assertEqual((queued["runId"], queued["assetId"], queued["memberIds"], queued["sha256"]),
+                         (self.next_run, "A", ["A", "B"], accepted["sha256"]))
+        # A fresh scheduler process starts with only the platform and the original work directory.
+        resumed, = self.run_command("poll", scoped=False)["resume"]
+        self.assertEqual(resumed["readyUploads"], [{"assetId": "A", "memberIds": ["A", "B"],
+                                                   "sha256": accepted["sha256"]}])
+        self.assertFalse(self.api.uploads)
+        write_record(work / "scope.json", {"excludedAssetIds": ["B"]})
+        self.assertNotIn("readyUploads", self.run_command("poll", scoped=False)["resume"][0])
+        (work / "scope.json").unlink()
+        pending = work / "upload-pending" / repaint_queue.artwork.record_name("A")
+        write_record(pending, {"assetId": "A", "attempts": 1, "readOnly": True})
+        self.assertNotIn("readyUploads", self.run_command("poll", scoped=False)["resume"][0])
+        pending.unlink()
         # A legacy worker without the assigned prefix or optional flags must
         # reach the same local-only boundary, including when resuming a lease.
         self.run_command("accept-group", self.project, group["inputId"], image, scoped=False)
@@ -133,6 +174,7 @@ class AssignedWorkerTests(unittest.TestCase):
         self.assertTrue(self.run_command(*batch, "A=" + "0" * 64)["skipped"])
         self.assertEqual(self.api.uploads, [])
         self.assertTrue(self.run_command(*batch, "A=" + accepted["sha256"])["delivered"][0]["done"])
+        self.assertFalse(any(row.get("readyUploads") for row in self.run_command("poll", scoped=False)["resume"]))
         self.run_command(*batch, "A=" + accepted["sha256"])
         self.assertTrue(self.run_command("verify-uploads", self.project, self.next_run)["complete"])
         self.assertEqual(self.api.uploads, ["A"])
@@ -157,6 +199,108 @@ class AssignedWorkerTests(unittest.TestCase):
             self.run_command("group-inputs", self.project)
         self.credentials.assert_not_called()
         self.assertFalse(self.writes)
+
+    def check_disconnected_worker(self, *, committed):
+        self.capture()
+        folder = self.assignment.folder
+        worker, scheduler = str(uuid4()), str(uuid4())
+        binding = dict(self.owner, threadId=worker, schedulerThreadId=scheduler, slotReserved=True,
+                       reservationId="slot", workerTransport=repaint_worker.ROUTE, hostId="local",
+                       authorizationThreadId=str(uuid4()), authorizationTurnId=str(uuid4()),
+                       authorizationUserItemId=str(uuid4()))
+        write_record(folder / "dispatch.json", binding)
+        plan = folder / "initial plan.json"
+        write_record(plan, {"environment": "prod", "projectId": self.project, "runId": self.seed,
+                            "groups": [{"assetIds": ["A", "B"]}]})
+        attempts, applied = [], {}
+        def disconnect(path, method="GET", **options):
+            if method == "POST" and path.endswith("/asset-links") and not options["json"]["dryRun"]:
+                key = json.dumps(options["json"], sort_keys=True)
+                attempts.append(key)
+                if len(attempts) == 1 and not committed:
+                    raise requests.ConnectionError("disconnected before commit")
+                if key not in applied:
+                    applied[key] = self.transport(path, method, **options)
+                if len(attempts) == 1:
+                    raise requests.ConnectionError("disconnected after commit")
+                return copy.deepcopy(applied[key])
+            return self.transport(path, method, **options)
+        self.enterContext(patch.object(repaint_queue.Queue, "request", side_effect=disconnect))
+        with patch.dict(os.environ, CODEX_THREAD_ID=worker), self.assertRaises(requests.ConnectionError):
+            self.run_command("prepare-links", self.project, plan, "--repaint")
+        row, = self.run_command("poll", scoped=False)["prepareLinks"]
+        self.assertEqual((row["projectId"], row["runId"]), (self.project, self.seed))
+        self.assertEqual(self.assignment.current_run(), self.seed)
+        if committed:
+            with patch.dict(os.environ, CODEX_THREAD_ID=worker), self.assertRaises(ValueError):
+                self.run_command("start", self.project, self.next_run)
+        queue = repaint_queue.Queue(self.credentials.return_value)
+        rpc = MagicMock()
+        def turn(method, params):
+            self.assertEqual(params["threadId"], worker)
+            if method == "thread/turns/list":
+                return {"data": []}
+            if method == "thread/resume":
+                return {"thread": {"id": worker, "projectId": "workspace"}, "cwd": str(self.root),
+                        "model": repaint_worker.MODEL, "reasoningEffort": "high", "approvalPolicy": "on-request",
+                        "approvalsReviewer": "auto_review"}
+            self.assertEqual(method, "turn/start")
+            self.assertIn(f'--assigned-run {self.seed} prepare-links {self.project} "{row["planPath"]}" --repaint',
+                          params["input"][0]["text"])
+            with patch.dict(os.environ, CODEX_THREAD_ID=worker):
+                result = self.run_command("prepare-links", self.project, row["planPath"], "--repaint")
+            self.assertTrue(result["verified"])
+            self.assertEqual(result["dispatch"]["runId"], self.next_run)
+            return {"turn": {"id": "reconnected"}}
+        rpc.call.side_effect = turn
+        rpc.wait.return_value = "completed"
+        self.enterContext(patch.object(repaint_worker, "original_message", return_value="测试授权"))
+        self.enterContext(patch.object(repaint_worker, "project_at", return_value="workspace"))
+        self.enterContext(patch.object(repaint_worker.platform.repaint_approval, "window_review",
+                                      return_value={"reviewer": "auto_review"}))
+        with patch.dict(os.environ, CODEX_THREAD_ID=scheduler):
+            if committed:
+                item = self.api.task["items"][0]
+                with patch.dict(item, assetId="B"), self.assertRaisesRegex(ValueError, "批次"):
+                    repaint_worker.run_worker(queue, self.assignment, self.root, rpc)
+                with patch.dict(self.api.task, status=3), self.assertRaisesRegex(ValueError, "零交付"):
+                    repaint_worker.run_worker(queue, self.assignment, self.root, rpc)
+                scope = queue.workdir(self.project, self.next_run) / "scope.json"
+                write_record(scope, {"excludedAssetIds": ["B"]})
+                with self.assertRaisesRegex(ValueError, "范围"):
+                    repaint_worker.run_worker(queue, self.assignment, self.root, rpc)
+                scope.unlink()
+                rpc.call.assert_not_called()
+            outcome = repaint_worker.run_worker(queue, self.assignment, self.root, rpc)
+        self.assertEqual((outcome["status"], outcome["threadId"]), ("completed", worker))
+        self.assertEqual([call.args[0] for call in rpc.call.call_args_list],
+                         ["thread/turns/list", "thread/resume", "turn/start"])
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(len(applied), 1)
+        self.assertNotIn("prepareLinks", self.run_command("poll", scoped=False))
+        with patch.dict(os.environ, CODEX_THREAD_ID=worker):
+            self.run_command("prepare-links", self.project, row["planPath"], "--repaint")
+            with patch("sys.stdin") as stdin, patch("scripts.repaint_approval.wait_for_release",
+                                                    return_value="terminal-closed"):
+                stdin.isatty.return_value = True
+                self.assertTrue(self.run_command("start", self.project, self.next_run)["working"])
+            group, = self.run_command("group-inputs", self.project)["items"]
+            image = folder / "scene.png"
+            Image.new("RGB", (16, 9)).save(image)
+            accepted = self.run_command("accept-group", self.project, group["inputId"], image)
+            command = ("deliver-groups", self.project, self.next_run, "--image", "A=" + accepted["sha256"])
+            self.run_command(*command)
+            self.run_command(*command)
+            self.assertTrue(self.run_command("verify-uploads", self.project, self.next_run)["complete"])
+        self.assertEqual(self.api.uploads, ["A"])
+        self.assertEqual(len(attempts), 2)
+
+    def test_original_worker_resumes_after_lost_regroup_receipt(self):
+        self.check_disconnected_worker(committed=True)
+
+    def test_original_worker_resumes_after_uncommitted_regroup(self):
+        self.check_disconnected_worker(committed=False)
 
     def test_replacement_and_changed_members_do_not_start(self):
         self.capture()

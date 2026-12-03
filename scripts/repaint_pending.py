@@ -4,13 +4,13 @@ from urllib.parse import quote
 if __package__:
     from . import repaint_artwork as artwork
     from .repaint_cleanup import read_record
-    from .repaint_delivery import member_ids, source_version, write_record
+    from .repaint_delivery import check_scope_items, member_ids, source_version, write_record
     from .repaint_links import current_links, plan_groups
     from .repaint_lock import acquire
 else:
     import repaint_artwork as artwork
     from repaint_cleanup import read_record
-    from repaint_delivery import member_ids, source_version, write_record
+    from repaint_delivery import check_scope_items, member_ids, source_version, write_record
     from repaint_links import current_links, plan_groups
     from repaint_lock import acquire
 
@@ -41,6 +41,28 @@ def batch_result(reply, batch, previous, total, *, preview):
         if row["assetId"] not in ids or not row.get("linkGroupId") or row.get("propagatedAssetIds") != []:
             raise ValueError("改组回执的代表项、组号或主图联动结果异常")
     return {ids: row["assetId"] for ids, row in represented.items()}
+
+
+def check_pending_successor(task, state, groups):
+    """A changed run may be observed for reconciliation, never adopted from a GET."""
+    pending = state.get("batch") or {}
+    body = pending.get("body") or {}
+    requested = [tuple(member_ids(row["assetIds"])) for row in body.get("groups", [])]
+    actual = dispatch_items(task)
+    expected = {rep: list(ids) for ids, rep in actual.items()}
+    if (body.get("runId") != state["runId"] or not 1 <= len(requested) <= 50
+            or len(set(requested)) != len(requested) or not set(requested).issubset(groups)
+            or not set(requested).issubset(actual) or expected != pending.get("expected")
+            or task["total"] != pending.get("total")):
+        raise ValueError("平台轮次已变化，当前代表项或成员与未决改组批次不符")
+
+
+def check_versions(snapshots, rows):
+    for asset, snap in snapshots.items():
+        row = rows.get(asset)
+        if (row is None or (row.get("primaryImage") or {}).get("variantId") != snap["primary"] or
+                source_version(row.get("sourceImage")) != snap["source"]):
+            raise ValueError(f"{asset} 的原图或主图已变化或不可用")
 
 
 def regroup(queue, project, plan, repaint):
@@ -130,6 +152,28 @@ def regroup(queue, project, plan, repaint):
             state = {"key": key, "seed": seed, "projectId": project, "environment": queue.environment,
                      "runId": seed, "planPath": str(path), "repaint": repaint, "snapshots": snapshots}
             write_record(journal, state)
+        if state.get("batch") or task.get("runId") != state["runId"]:
+            if (state.get("environment"), state.get("projectId"), state.get("seed"),
+                    set(state["snapshots"])) != (queue.environment, project, seed, members):
+                raise ValueError("未决改组批次与原始派单不一致")
+            if task.get("runId") != state["runId"]:
+                check_pending_successor(task, state, groups)
+            else:
+                before = {rep: list(ids) for ids, rep in dispatch_items(task).items()}
+                if ({a for ids in before.values() for a in ids} != members
+                        or before != state["batch"].get("before", before)
+                        or state["batch"]["body"].get("runId") != state["runId"]):
+                    raise ValueError("平台待领取清单与发送改组前不一致")
+            live = {r["assetId"]: r for r in queue.assets(project, repaint_inputs=True)["items"]}
+            check_versions(state["snapshots"], live)
+            for run in {seed, state["runId"], task["runId"]}:
+                queue.check_write_hold(project, run)
+                directory = queue.workdir(project, run)
+                binding = directory / "dispatch.json"
+                if binding.is_file() and read_record(binding).get("hold"):
+                    raise ValueError("该轮已暂停")
+                check_scope_items(directory, project, run,
+                                  ({"memberIds": [a], "type": live[a]["type"]} for a in members))
         while True:
             pending = state.get("batch")
             if not pending:
@@ -151,8 +195,8 @@ def regroup(queue, project, plan, repaint):
                 preview = queue.request(route + "/asset-links", "POST", json={**body, "dryRun": True})
                 representatives = batch_result(preview, batch, state["runId"], total, preview=True)
                 untouched = {rep: list(ids) for ids, rep in actual.items() if ids not in covered}
-                pending = {"body": body, "expected": {**untouched, **{r: list(ids) for ids, r in representatives.items()}},
-                           "total": total}
+                pending = {"body": body, "before": {rep: list(ids) for ids, rep in actual.items()},
+                           "expected": {**untouched, **{r: list(ids) for ids, r in representatives.items()}}, "total": total}
                 state["batch"] = pending
                 write_record(journal, state)  # Send the identical body if the response is lost.
             artwork.check_access(queue, project)
@@ -171,15 +215,12 @@ def regroup(queue, project, plan, repaint):
             write_record(journal, state)
 
         checked = {r["assetId"]: r for r in queue.assets(project, repaint_inputs=True)["items"]}
+        check_versions(state["snapshots"], checked)
         group_ids = {}
         for ids in groups:
             links = set()
             for asset in ids:
                 row = checked[asset]
-                snap = state["snapshots"][asset]
-                if ((row.get("primaryImage") or {}).get("variantId") != snap["primary"] or
-                        source_version(row.get("sourceImage")) != snap["source"]):
-                    raise ValueError(f"{asset} 的原图或主图已变化")
                 links.add(row.get("linkGroupId"))
             if len(links) != 1 or (len(ids) > 1 and None in links):
                 raise ValueError("成员当前关联组号不一致")
