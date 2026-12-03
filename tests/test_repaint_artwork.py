@@ -86,7 +86,7 @@ class Studio(Queue):
 
     def dispatch(self, *groups):
         self.task = {"runId": "r", "status": 3, "items": [
-            {"assetId": g[0], "memberIds": list(g), "type": "character", "done": False,
+            {"assetId": g[0], "memberIds": list(g), "type": self.items.get(g[0], {}).get("type", "character"), "done": False,
              "inputUrl": "https://media.invalid/" + g[0], "currentVariantId": "v0", "variantId": None}
             for g in groups]}
 
@@ -107,6 +107,15 @@ class ArtworkTests(unittest.TestCase):
         write_record(faces / "cast.json", self.cast)
         for person in self.cast["portraits"]:
             (faces / (person + ".png")).write_bytes(self.png.read_bytes() + person.encode())
+
+    def costume(self, group, asset=None):
+        member = asset or group["memberIds"][0]
+        frame = self.q.workdir("p").parent / (member + ".png")
+        Image.new("RGB", (20, 20)).save(frame)
+        return {"projectId": "p", "scopeId": group["inputId"], "assetId": member, "frameFile": frame.name,
+                "source": "frame", "evidence": "对应成员正面校门镜头，上半身清楚", "originalOutfit": "单层套头毛衣",
+                "constraints": "在校期间穿着便于活动", "outfit": "衬衣上叠穿短夹克",
+                "axis": "叠穿", "before": "单层", "after": "内外两层", "visibleDifference": "夹克敞开露出衬衣前襟"}
 
     def face_review(self, group):
         person = self.cast["assetPersonIds"][group["memberIds"][0]]
@@ -191,11 +200,12 @@ class ArtworkTests(unittest.TestCase):
         self.assertIsNone(self.q.task)
         group = items[0]
         self.assertEqual(group["memberIds"], ["A", "B"])
-        prompt = artwork.artwork_prompt(self.q, "p", group["inputId"], "新脸和剪裁", "B")
+        prompt = artwork.artwork_prompt(self.q, "p", group["inputId"], "新脸和剪裁", "B",
+                                       costume_review=self.costume(group, "B"))
         for text in ("校园至职场", "成长", "新脸和剪裁", "本项名称：B"):
             self.assertIn(text, prompt)
         self.assertNotIn("本项名称：A", prompt)
-        combined = artwork.artwork_prompt(self.q, "p", group["inputId"], "新脸和剪裁")
+        combined = artwork.artwork_prompt(self.q, "p", group["inputId"], "新脸和剪裁", costume_review=self.costume(group))
         for asset in group["memberIds"]:
             self.assertIn("本项名称：" + asset, combined)
         self.assertEqual(artwork.group_inputs(self.q, "p")["items"][0]["inputId"], group["inputId"])
@@ -221,7 +231,7 @@ class ArtworkTests(unittest.TestCase):
         self.assertNotEqual(old["inputId"], refreshed["inputId"])
         with self.assertRaisesRegex(ValueError, "创作资料变化"):
             artwork.artwork_prompt(self.q, "p", old["inputId"], "本组设计")
-        prompt = artwork.artwork_prompt(self.q, "p", refreshed["inputId"], "本组设计")
+        prompt = artwork.artwork_prompt(self.q, "p", refreshed["inputId"], "本组设计", costume_review=self.costume(refreshed))
         self.assertIn("本轮背景", prompt)
         self.assertIn("本轮市场", prompt)
         self.assertNotIn("全剧题材：", prompt)
@@ -335,7 +345,9 @@ class ArtworkTests(unittest.TestCase):
         groups = json.loads(command("group-inputs", "p"))["items"]
         design = self.png.parent / "design.txt"
         design.write_text("颧下渐收，肩线舒展", encoding="utf-8")
-        self.assertIn("颧下渐收", command("group-prompt", "p", groups[0]["inputId"], design))
+        review = self.png.parent / "costume.json"
+        write_record(review, self.costume(groups[0]))
+        self.assertIn("颧下渐收", command("group-prompt", "p", groups[0]["inputId"], design, "--costume-review", review))
         for group in groups:
             command("accept-group", "p", group["inputId"], self.png, "--face-review", self.face_review(group))
         self.assertEqual(self.q.run_tokens, [self.q.preview["token"]])
@@ -530,6 +542,38 @@ class ArtworkTests(unittest.TestCase):
         for group in self.prepare():
             approval = artwork.accept_artwork(self.q, "p", group["inputId"], self.png)
             self.assertNotIn("faceReview", approval)
+
+    def test_costume_review_binds_group_and_reference_on_both_prompt_paths(self):
+        artwork.begin_preparation(self.q, "p")
+        self.prepare()
+        self.q.dispatch("BA", "C")
+        self.q.task["status"] = 1
+        group = artwork.group_inputs(self.q, "p")["items"][0]
+        key = group["inputId"]
+        for review in (None, self.costume(group, "C"), self.costume(group, "A"), dict(self.costume(group, "B"), after="单层")):
+            with self.subTest(review=review), self.assertRaises(ValueError):
+                artwork.artwork_prompt(self.q, "p", key, "新造型", "B", costume_review=review)
+        with self.assertRaisesRegex(ValueError, "服饰"):
+            self.q.group_prompt("p", "r", "B", "重绘")
+        self.assertFalse((self.folder / "prompts").exists())
+        review = self.costume(group, "B")
+        self.assertIn(review["visibleDifference"], self.q.group_prompt("p", "r", "B", "重绘", costume_review=review))
+        saved, = (self.folder / "prompts" / key).glob("*.json")
+        frame = self.q.workdir("p").parent / review["frameFile"]
+        self.assertEqual(json.loads(saved.read_text())["costumeReview"], dict(review, frameSha256=hashlib.sha256(frame.read_bytes()).hexdigest()))
+
+    def test_props_are_grouped_prompted_accepted_and_delivered_without_costume_review(self):
+        for item in self.q.items.values():
+            item.update(type="prop")
+        groups = self.prepare()
+        self.assertEqual([g["memberIds"] for g in groups], [["A", "B"], ["C"]])
+        for group in groups:
+            prompt = artwork.artwork_prompt(self.q, "p", group["inputId"], "完整呈现关键部件")
+            self.assertIn("单件道具完整入画", prompt)
+            artwork.accept_artwork(self.q, "p", group["inputId"], self.png)
+        self.q.dispatch("BA", "C")
+        self.assertEqual(len(artwork.deliver_groups(self.q, "p", "r")["delivered"]), 2)
+        self.assertEqual(self.q.uploads, ["B", "C"])
 
     def test_reject_scene_ratio_before_archiving_approval(self):
         for asset in "AB":

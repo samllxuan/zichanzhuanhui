@@ -1,0 +1,159 @@
+import hashlib
+import io
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+import requests
+
+import test_repaint_artwork as fixture
+from scripts import repaint_artwork as art
+from scripts.repaint_face_library import qiniu_etag
+
+
+class CastingTests(unittest.TestCase):
+    def setUp(self):
+        self.studio = fixture.ArtworkTests()
+        self.studio.setUp()
+        self.addCleanup(self.studio.doCleanups)
+        self.studio.cast["castingRoles"] = {"one": "lead", "two": "recurring"}
+        self.faces = self.studio.folder / "faces"
+        self.save_cast()
+        self.q = self.studio.q
+        self.path = self.q.runs_dir / "七牛素材库配置.env"
+        self.path.write_text("QINIU_ACCESS_KEY=ak\nQINIU_SECRET_KEY=sk\nQINIU_BUCKET=fixture\n"
+                             "QINIU_PREFIX=people/\nQINIU_DOWNLOAD_DOMAIN=https://media.invalid\n", encoding="utf-8")
+        stream = io.BytesIO()
+        Image.new("RGB", (32, 24), "orange").save(stream, "JPEG")
+        self.original = stream.getvalue()
+        self.key = "people/local/脸.jpg"
+        self.rows = [{"key": self.key, "hash": qiniu_etag(self.original), "mimeType": "image/jpeg",
+                      "fsize": len(self.original)}]
+        self.status = 200
+        self.net = self.enterContext(patch("scripts.repaint_face_library.requests.get", side_effect=self.get))
+        self.first, self.second = self.studio.prepare()
+
+    def save_cast(self):
+        art.write_record(self.faces / "cast.json", self.studio.cast)
+
+    def get(self, url, **kwargs):
+        response = requests.Response()
+        response.status_code = self.status
+        if url.startswith("https://rsf.qiniuapi.com/"):
+            self.assertIn("Authorization", kwargs["headers"])
+            response._content = json.dumps({"items": self.rows}).encode()
+        else:
+            self.assertTrue(url.startswith("https://media.invalid/people/"))
+            self.assertNotIn("headers", kwargs)
+            response._content = self.original
+        response._content_consumed = True
+        return response
+
+    def browse(self, group):
+        return json.loads(self.studio.command("face-options", "p", group["inputId"], "--category", "local"))
+
+    def choose(self, group, page, *selection):
+        return json.loads(self.studio.command("face-choice", "p", group["inputId"], "--catalog-id",
+                                             page["catalogId"], "--reason", "已打开候选，对照本项目角色设定", *selection))
+
+    def prompt(self, group, design):
+        return art.artwork_prompt(self.q, "p", group["inputId"], design, costume_review=self.studio.costume(group))
+
+    def test_library_aliases_costumes_and_receipts(self):
+        self.studio.cast["assetPersonIds"]["C"] = "one"
+        self.save_cast()
+        with self.assertRaisesRegex(ValueError, "先运行"):
+            self.prompt(self.first, "首套")
+        page = self.browse(self.first)
+        self.assertTrue(Path(page["sheet"]).is_file())
+        chosen = self.choose(self.first, page, "--key", self.key)
+        self.assertEqual(chosen["sourceSha256"], hashlib.sha256(self.original).hexdigest())
+        ref = art.casting.reference(self.faces, chosen)
+        self.assertIn(str(ref), self.prompt(self.first, "首套"))
+        with self.assertRaisesRegex(ValueError, "首套"):
+            self.prompt(self.second, "换装")
+        with self.assertRaisesRegex(ValueError, "sourceSha256"):
+            self.studio.accept(self.first)
+        for item in (self.first, self.second):
+            review_path = self.studio.face_review(item)
+            art.write_record(review_path, {**art.read_record(review_path), "sourceSha256": chosen["sourceSha256"]})
+            art.accept_artwork(self.q, "p", item["inputId"], self.studio.png, review_path)
+            self.assertIn(str(self.faces / "one.png"), self.prompt(self.second, "换装"))
+        art.request_repaint(self.q, "p", self.studio.plan)
+        self.q.dispatch("BA", "C")
+        self.q.task["status"] = 1
+        self.assertTrue(self.studio.start_command()["readbackOnly"])
+        self.assertTrue(json.loads(self.studio.command("verify-uploads", "p", "r"))["complete"])
+        self.assertEqual(self.q.uploads, ["B", "C"])
+        (self.faces / "one.png").write_bytes(b"wrong portrait")
+        self.assertIsNone(art.approved_image(self.studio.folder, self.first["memberIds"], self.first["inputId"]))
+
+    def test_collision_and_no_match_after_review(self):
+        self.choose(self.first, self.browse(self.first), "--key", self.key)
+        self.studio.cast["portraits"].pop("two")
+        self.save_cast()
+        page = self.browse(self.second)
+        with self.assertRaisesRegex(ValueError, "其他人物"):
+            self.choose(self.second, page, "--key", self.key)
+        fallback = self.choose(self.second, page, "--no-match", "--category", "local")
+        self.assertEqual(fallback["source"], "generated")
+        self.assertIsNone(art.casting.prompt_reference(self.faces, self.second))
+        self.studio.cast["portraits"]["two"] = "two.png"
+        self.save_cast()
+        self.studio.accept(self.second)
+        with self.assertRaisesRegex(ValueError, "已验收"):
+            self.choose(self.second, page, "--key", self.key)
+
+    def test_failed_listing_or_failed_page_is_not_no_match(self):
+        self.status = 503
+        args = self.q, "p", self.first["inputId"]
+        with self.assertRaisesRegex(ValueError, "503"):
+            art.casting.options(*args)
+        self.status = 200
+        index = art.casting.options(*args)
+        self.status = 404
+        with self.assertRaisesRegex(ValueError, "404"):
+            self.browse(self.first)
+        with self.assertRaisesRegex(ValueError, "完整查看"):
+            self.choose(self.first, index, "--no-match", "--category", "local")
+        self.assertFalse((self.faces / "casting.json").exists())
+
+    def test_verified_group_and_test_environment_required(self):
+        (self.studio.folder.parent / "latest.json").unlink()
+        with self.assertRaisesRegex(ValueError, "写回平台"):
+            self.browse(self.first)
+        self.q.environment = "prod"
+        with self.assertRaisesRegex(ValueError, "测试环境"):
+            art.casting.options(self.q, "p", self.first["inputId"])
+        self.net.assert_not_called()
+
+    def test_inventory_counts_aliases_and_discovers_lead_outside_current_group(self):
+        self.studio.cast["castingRoles"]["one"] = "minor"
+        self.save_cast()
+        self.q.items["A"].update(name="主角别名", episodeNumber=1)
+        self.q.items["B"].update(episodeNumber=7, character={"leadRole": "lead"})
+        self.q.items["C"].update(episodeNumber=1)
+        inventory = json.loads(self.studio.command("cast-inventory", "p"))
+        self.assertEqual(inventory["people"]["one"]["episodeCount"], 2)
+        self.assertTrue(inventory["people"]["one"]["platformLead"])
+        self.assertEqual(inventory["unmapped"], [])
+        with self.assertRaisesRegex(ValueError, "face-options"):
+            art.casting.casting_state(self.faces, self.first)
+
+    def test_catalog_retries_transient_read_without_committing_an_empty_search(self):
+        timeout_then_ok = [requests.Timeout(), self.get("https://rsf.qiniuapi.com/list",
+                                                        headers={"Authorization": "fake"})]
+        self.net.side_effect = timeout_then_ok
+        with patch("scripts.repaint_face_library.time.sleep"):
+            result = art.casting.options(self.q, "p", self.first["inputId"])
+        self.assertEqual(result["categories"], {"local": 1})
+        self.assertEqual(self.net.call_count, 2)
+
+    def test_minor_does_not_open_library(self):
+        self.studio.cast["castingRoles"]["two"] = "minor"
+        self.studio.cast["portraits"].pop("two")
+        self.save_cast()
+        self.assertIn("新配角", self.prompt(self.second, "新配角"))
+        self.net.assert_not_called()

@@ -487,7 +487,7 @@ class Queue:
             result["linkCheck"] = links
         return result
 
-    def group_prompt(self, project, run, asset, design):
+    def group_prompt(self, project, run, asset, design, *, costume_review=None):
         if artwork.drawing_paused(self, project):
             raise ValueError("该项目的按组转绘已暂停")
         if artwork.preparing_dispatch(self, project):
@@ -508,7 +508,22 @@ class Queue:
         if item is None:
             raise ValueError("未找到该代表资产的待转绘输入")
         check_scope(path.parent, project, run, item)
-        return render_prompt(inputs["projectBrief"], item, design)
+        human_test = self.environment == "test" and artwork.casting.human({"members": [item]})
+        if human_test and artwork.preparing_dispatch(self, project):
+            folder = artwork.artwork_folder(self, project)
+            groups = read_record(folder / "worklist.json")["items"]
+            ids = artwork.member_ids(item["memberIds"])
+            group = next((g for g in groups if g["memberIds"] == ids), None)
+            if group is None:
+                raise ValueError("请先用 group-inputs 回读本轮造型组，再编写人物提示词")
+            return artwork.artwork_prompt(self, project, group["inputId"], design, asset, costume_review=costume_review)
+        prompt = render_prompt(inputs["projectBrief"], item, design)
+        if human_test:
+            direction, review = artwork.check_costume(costume_review, self.workdir(project).parent, run, [item], inputs["projectBrief"])
+            prompt += "\n" + direction
+            record = {"runId": run, "assetId": asset, "costumeReview": review, "prompt": prompt}
+            write_record(path.parent / "prompts" / (artwork.digest_record(record) + ".json"), record)
+        return prompt
 
     @contextmanager
     def start(self, project, run, *, deliver_ready=True):
@@ -652,6 +667,22 @@ def main():
     group_inputs.add_argument("project")
     group_inputs.add_argument("--retry-reads", action="store_true",
                               help="项目或成员读取遇到临时连接错误时，在当前请求处退避并最多重试三次")
+    commands.add_parser("cast-inventory", help="按已核实的人物归属盘点全剧出场集数").add_argument("project")
+    for name in ("face-options", "face-choice"):
+        cmd = commands.add_parser(name, help="测试服按人物查素材库或登记首脸来源")
+        cmd.add_argument("project")
+        cmd.add_argument("input_id")
+        if name == "face-options":
+            cmd.add_argument("--category")
+            cmd.add_argument("--page", type=int, default=1)
+            cmd.add_argument("--refresh", action="store_true")
+        else:
+            selection = cmd.add_mutually_exclusive_group(required=True)
+            selection.add_argument("--key")
+            selection.add_argument("--no-match", action="store_true")
+            cmd.add_argument("--category", action="append", default=[])
+            cmd.add_argument("--catalog-id", required=True)
+            cmd.add_argument("--reason", required=True)
     staged_prompt = commands.add_parser("group-prompt", help="按已归组的项目资料生成本地出图提示词")
     staged_prompt.add_argument("project")
     staged_prompt.add_argument("input_id")
@@ -678,6 +709,8 @@ def main():
     for field in ("project", "run", "asset"):
         prompt.add_argument(field)
     prompt.add_argument("design", type=Path, help="本组具体设计的 UTF-8 文本")
+    for builder in (staged_prompt, prompt):
+        builder.add_argument("--costume-review", type=Path, help="测试服人形角色生成前的服饰对照 JSON")
     assets = commands.add_parser("assets", help="按类型分页读取全集资产")
     assets.add_argument("project")
     assets.add_argument("--types", default="character,scene,prop", help="用逗号分隔资产类型")
@@ -715,6 +748,8 @@ def main():
         notice.add_argument(field)
     notice.add_argument("--review-ticket",required=True)
     args = parser.parse_args()
+    if args.cmd in ("cast-inventory", "face-options", "face-choice") and args.env != "test":
+        parser.error("素材库选角仅支持 --env test")
     if args.cmd == "dispatch-settings":
         if args.assigned_run:
             parser.error("dispatch-settings 无需派单前缀")
@@ -821,9 +856,18 @@ def main():
         result = repaint_dispatch.dispatch_prepared(queue, args.project)
     elif args.cmd == "group-inputs":
         result = artwork.group_inputs(queue, args.project, retry_reads=args.retry_reads)
+    elif args.cmd == "cast-inventory":
+        result = artwork.casting.appearances(queue, args.project)
+    elif args.cmd == "face-options":
+        result = artwork.casting.options(queue, args.project, args.input_id, category=args.category,
+                                         page=args.page, refresh=args.refresh)
+    elif args.cmd == "face-choice":
+        result = artwork.casting.choose(queue, args.project, args.input_id, key=args.key,
+                                        categories=args.category, reason=args.reason, catalog_id=args.catalog_id)
     elif args.cmd == "group-prompt":
         print(artwork.artwork_prompt(queue, args.project, args.input_id,
-                                     args.design.read_text(encoding="utf-8-sig"), args.reference_asset))
+                                     args.design.read_text(encoding="utf-8-sig"), args.reference_asset,
+                                     costume_review=read_record(args.costume_review) if args.costume_review else None))
         return
     elif args.cmd == "accept-group":
         result = artwork.accept_artwork(queue, args.project, args.input_id, args.file, args.face_review,
@@ -864,7 +908,8 @@ def main():
     elif args.cmd == "task-inputs":
         result = queue.task_inputs(args.project, args.run)
     elif args.cmd == "render-prompt":
-        print(queue.group_prompt(args.project, args.run, args.asset, args.design.read_text(encoding="utf-8-sig")))
+        print(queue.group_prompt(args.project, args.run, args.asset, args.design.read_text(encoding="utf-8-sig"),
+                                 costume_review=read_record(args.costume_review) if args.costume_review else None))
         return
     elif args.cmd == "review-video":
         result = review(queue, args.project, args.run, args.asset, args.whole_episode)

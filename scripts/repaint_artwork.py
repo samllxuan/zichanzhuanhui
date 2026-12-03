@@ -12,6 +12,8 @@ from urllib.parse import quote
 import requests
 
 if __package__:
+    from . import repaint_casting as casting
+    from .repaint_costume import check_costume
     from .check_scene_ratio import check_scene_header
     from .repaint_cleanup import read_record
     from .repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, record_name,
@@ -20,6 +22,8 @@ if __package__:
     from .repaint_links import check_phase, intake_sources, plan_groups
     from .repaint_lock import acquire
 else:
+    import repaint_casting as casting
+    from repaint_costume import check_costume
     from check_scene_ratio import check_scene_header
     from repaint_cleanup import read_record
     from repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, record_name,
@@ -55,9 +59,7 @@ def digest_record(value):
 
 
 def check_face_review(folder, snapshot, approval):
-    human = any(m["type"] == "character" and (m.get("character") or {}).get("form")
-                not in ("非人形态", "非人形", "动物", "动物形态", "动物形", "animal") for m in snapshot["members"])
-    if not human:
+    if not casting.human(snapshot):
         return
     review = approval.get("faceReview")
     if (not isinstance(review, dict) or review.get("decision") != "approved"
@@ -80,6 +82,8 @@ def check_face_review(folder, snapshot, approval):
     if (Path(ref).is_absolute() or not portrait.is_relative_to(faces.resolve()) or not portrait.is_file()
             or hashlib.sha256(portrait.read_bytes()).hexdigest() != review.get("portraitSha256")):
         raise ValueError("验收使用的正脸与该人物当前定脸不一致")
+    if snapshot["environment"] == "test":
+        casting.check_review(faces, snapshot, review)
 
 
 def approved_image(folder, ids, key):
@@ -391,6 +395,12 @@ def group_inputs(queue, project, *, retry_reads=False):
         write_record(folder / "inputs" / (input_id + ".json"), snapshot)
         items.append(dict(snapshot, inputId=input_id, memberIds=ids, sourceUrls=urls,
                           acceptedImage=approved_image(folder, ids, input_id)))
+        if queue.environment == "test" and casting.human(snapshot):
+            try:
+                person, choice, portrait = casting.casting_state(folder / "faces", snapshot)
+                items[-1]["casting"] = {"personId": person, "choice": choice, "hasPortrait": bool(portrait)}
+            except (ValueError, FileNotFoundError, KeyError) as exc:
+                items[-1]["casting"] = {"needsReview": True, "reason": str(exc)}
     write_record(folder / "worklist.json", {"planKey": key, "items": [
         {"inputId": item["inputId"], "memberIds": item["memberIds"]} for item in items], "skipped": skipped})
     return {"projectId": project, "total": len(items), "items": items, "skipped": skipped}
@@ -420,7 +430,7 @@ def validate_input(queue, project, snapshot, detail, *, brief=None):
     return sources
 
 
-def artwork_prompt(queue, project, key, design, reference_asset=None):
+def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume_review=None):
     check_access(queue, project)
     plan, _ = verified_plan(queue, project)
     snapshot = load_input(queue, project, key)
@@ -431,16 +441,33 @@ def artwork_prompt(queue, project, key, design, reference_asset=None):
     if not selected:
         raise ValueError("选用的参考资产不在该组")
     prompt = render_group_prompt(snapshot["projectBrief"], selected, design)
-    path = artwork_folder(queue, project) / "prompts" / key / (digest_record(prompt) + ".json")
-    write_record(path, {"inputId": key, "referenceAssetId": selected[0]["assetId"] if len(selected) == 1 else None,
-                        "referenceAssetIds": member_ids(selected), "prompt": prompt})
+    extra = {}
+    if queue.environment == "test" and casting.human(snapshot):
+        direction, review = check_costume(costume_review, queue.workdir(project).parent, key, selected, snapshot["projectBrief"])
+        prompt += "\n" + direction
+        extra["costumeReview"] = review
+        face = casting.prompt_reference(artwork_folder(queue, project) / "faces", snapshot)
+        if face:
+            extra["faceReference"] = str(face)
+            prompt += f"\n人物面部参考图（作为图像输入附上）：{face}\n沿用参考图的面孔，按本组剧情设计妆发服饰。"
+    record = {"inputId": key, "referenceAssetId": selected[0]["assetId"] if len(selected) == 1 else None,
+              "referenceAssetIds": member_ids(selected), **extra, "prompt": prompt}
+    digest = digest_record(record if extra.get("costumeReview") else prompt)
+    path = artwork_folder(queue, project) / "prompts" / key / (digest + ".json")
+    write_record(path, record)
     return prompt
 
 
-def save_approval(queue, project, approval):
+def save_approval(queue, project, approval, snapshot):
     folder = artwork_folder(queue, project)
     ids = approval["memberIds"]
     path = folder / "approvals" / (digest_record(ids) + ".json")
+
+    def record_approval():
+        if queue.environment == "test" and casting.human(snapshot):
+            casting.check_review(folder / "faces", snapshot, approval["faceReview"], pin=True)
+        write_record(path, approval)
+
     # Order the local acceptance against start binding the dispatch. Release the
     # plan lock before taking the upload lock, which also guards reconciliation.
     with (folder.parent / "links.lock").open("a+") as lock:
@@ -452,7 +479,7 @@ def save_approval(queue, project, approval):
         assigned = read_record(archive).get("dispatchedItems", {}) if run and archive.is_file() else {}
         asset = next((rep for rep, group in assigned.items() if group == ids), None)
         if asset is None:
-            write_record(path, approval)
+            record_approval()
             return
     with upload_lock(work, asset):
         has_journal = False
@@ -471,7 +498,7 @@ def save_approval(queue, project, approval):
                         has_journal = False  # Queue this new digest for a named, normally reviewed submission.
                         continue
                     raise ValueError("已发起回传或已有回执，请保留原验收图并核对本轮回执")
-        write_record(path, approval)
+        record_approval()
         if not has_journal and queue.environment == "prod":
             return {"runId": run, "assetId": asset, "memberIds": ids, "sha256": approval["sha256"]}
 
@@ -508,7 +535,7 @@ def accept_artwork(queue, project, key, file, face_review=None, *, deliver_ready
         temp_path.replace(out)
     finally:
         temp_path.unlink(missing_ok=True)
-    queued = save_approval(queue, project, approval)
+    queued = save_approval(queue, project, approval, snapshot)
     if queued:
         active = detail.get("repaintTask") or {}
         if (active.get("runId") == queued["runId"] and active.get("status") == 3 and any(
