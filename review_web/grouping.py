@@ -1,8 +1,13 @@
 """Project-wide review cards. Platform asset IDs still address individual pictures and opinions."""
 from collections import Counter, defaultdict
+import re
 import unicodedata
 from urllib.parse import parse_qs, urlsplit
 
+from .platform import media_object
+
+
+UPLOAD_DIGEST = re.compile(r"(?:^|/)projects/[^/]+/assets/[^/]+/variants/([0-9a-f]{64})\.(?:png|jpe?g|webp)$", re.I)
 
 def name_key(name):
     return " ".join(unicodedata.normalize("NFKC", name).casefold().split())
@@ -14,6 +19,11 @@ def picture_key(row, metadata):
         return ("missing",)
     if metadata and metadata[1]:
         return ("sha256", metadata[1])
+    # Identical uploads can be stored under each episode's asset ID for any kind.
+    object_key = image.get("objectKey") or media_object(image["url"])
+    match = UPLOAD_DIGEST.search(object_key)
+    if match:
+        return ("sha256", match[1].lower())
     url = urlsplit(image["url"])
     if url.path == "/api/local-media":
         key = parse_qs(url.query).get("key")
@@ -118,26 +128,69 @@ class ReviewCards:
                 if hint:
                     self.names[key] = f"{self.names[key]}（{hint}）"
 
+        # Identity resolves character aliases. The adopted picture determines
+        # which appearances can share a review, including within a linked group.
+        positions = {aid: i for i, aid in enumerate(rows)}
+        for key in self.order:
+            if key[1] != "character":
+                continue
+            outfits = defaultdict(list)
+            for member in sorted(self.groups[key], key=lambda r: positions[r["id"]]):
+                outfits[self.pictures[member["id"]]].append(member)
+            if len(outfits) < 2:
+                continue
+            label = self.names.pop(key)
+            del self.groups[key]
+            for number, (picture, members) in enumerate(outfits.items(), 1):
+                add((*key, picture), members, f"{label} · 造型 {number}")
+        self.order = list(dict.fromkeys(self.keys[aid] for aid in rows))
+
     @staticmethod
     def picture_status(states):
         return min(states,key=("需修改","已通过","待复核","待审核").index)
 
+    def picture_members(self, aid):
+        return [r for r in self.groups[self.keys[aid]] if self.pictures[r["id"]] == self.pictures[aid]]
+
+    @staticmethod
+    def episode_label(members):
+        episodes = sorted({int(r["episode"]) for r in members if str(r["episode"]).isdecimal()})
+        if len(episodes) < 2:
+            return ""
+        # Keep long runs readable without losing the individual episode numbers.
+        ranges = []
+        for episode in episodes:
+            if ranges and episode == ranges[-1][1] + 1:
+                ranges[-1][1] = episode
+            else:
+                ranges.append([episode, episode])
+        return "第 " + "、".join(str(a) if a == b else f"{a}–{b}" for a,b in ranges) + " 集共用"
+
     def return_reasons(self, rows, decisions):
         reasons = defaultdict(list)
+        seen = set()
         # The log contains each reviewer's latest decision per asset version.
         for review in reversed(decisions):
             aid = review["asset"]
             if review["decision"] == "changes" and aid in rows and review["version"] == rows[aid]["version"]:
-                reasons[self.keys[aid],self.pictures[aid]].append(
-                    dict(reviewer=review["reviewer"],note=review["note"]))
+                key = (self.keys[aid],self.pictures[aid])
+                if (key,review["id"]) not in seen:
+                    reasons[key].append(dict(reviewer=review["reviewer"],note=review["note"]))
+                    seen.add((key,review["id"]))
         return reasons
 
-    def listing(self, statuses, filters, reasons=None):
+    def listing(self, statuses, filters, reasons=None, *, skip_pictures=()):
         reasons = reasons or {}
         counts = Counter()
         visible = []
         for key in self.order:
             members = self.groups[key]
+            eligible = [r for r in members if
+                        (not filters.get("episode") or str(r["episode"]) == filters["episode"])
+                        and (not filters.get("kind") or r["kind"] == filters["kind"])
+                        and (key,self.pictures[r["id"]]) not in skip_pictures]
+            if not eligible:
+                continue
             # A shared adopted picture only needs one decision. An unseen outfit
             # stays pending even when another outfit on the same card passed.
             by_picture = defaultdict(list)
@@ -146,30 +199,29 @@ class ReviewCards:
             picture_status = {pic:self.picture_status(states)
                               for pic,states in by_picture.items()}
             priority = ("需修改","待复核","待审核","已通过")
-            state = min(picture_status.values(),key=priority.index)
+            eligible_pictures = {self.pictures[r["id"]] for r in eligible}
+            state = min((picture_status[pic] for pic in eligible_pictures),key=priority.index)
             counts[state] += 1
             if filters.get("state") and filters["state"] != state:
                 continue
-            eligible = [row for row in members
-                        if (not filters.get("episode") or str(row["episode"]) == filters["episode"])
-                        and (not filters.get("kind") or row["kind"] == filters["kind"])]
-            if eligible:
-                # In the unfiltered list, leave a returned picture in the changes
-                # queue and show the next unseen picture on the same asset card.
-                display_order = priority if filters.get("state") else ("待复核","待审核","需修改","已通过")
-                row = min(eligible,key=lambda r:(display_order.index(picture_status[self.pictures[r["id"]]]),
-                                                 statuses[r["id"]] != picture_status[self.pictures[r["id"]]],
-                                                 not bool(r["adopted"]),not bool(r["source"])))
-                pictures = [pic for pic in by_picture if pic != ("missing",)]
-                current = self.pictures[row["id"]]
-                eligible_pictures = {self.pictures[r["id"]] for r in eligible}
-                other_returns = [(number,reasons[key,pic]) for number,pic in enumerate(pictures,1)
-                                 if pic != current and pic in eligible_pictures and (key,pic) in reasons]
-                episodes = {r["episode"] for r in members if r["episode"] is not None}
-                visible.append(dict(row,card_id=members[0]["id"],card_name=self.names[key],display_status=state,
-                                    episode_count=len(episodes),picture_count=len(pictures),
-                                    picture_number=pictures.index(current)+1 if current in pictures else 0,
-                                    picture_status=picture_status[current],return_reasons=reasons.get((key,current),[]),
-                                    other_returns=other_returns,
-                                    reviewed_count=sum(picture_status[p] in ("已通过","需修改") for p in pictures)))
+            if filters.get("state"):
+                eligible = [r for r in eligible if picture_status[self.pictures[r["id"]]] == state]
+            # In the unfiltered list, leave a returned picture in the changes
+            # queue and show the next unseen picture on the same asset card.
+            display_order = priority if filters.get("state") else ("待复核","待审核","需修改","已通过")
+            row = min(eligible,key=lambda r:(display_order.index(picture_status[self.pictures[r["id"]]]),
+                                             statuses[r["id"]] != picture_status[self.pictures[r["id"]]],
+                                             not bool(r["adopted"]),not bool(r["source"])))
+            pictures = [pic for pic in by_picture if pic != ("missing",)]
+            current = self.pictures[row["id"]]
+            other_returns = [(number,reasons[key,pic]) for number,pic in enumerate(pictures,1)
+                             if pic != current and pic in eligible_pictures and (key,pic) in reasons]
+            episodes = {r["episode"] for r in members if r["episode"] is not None}
+            visible.append(dict(row,card_id=members[0]["id"],card_name=self.names[key],display_status=state,
+                                episode_count=len(episodes),picture_count=len(pictures),
+                                shared_episodes=self.episode_label(self.picture_members(row["id"])),
+                                picture_number=pictures.index(current)+1 if current in pictures else 0,
+                                picture_status=picture_status[current],return_reasons=reasons.get((key,current),[]),
+                                other_returns=other_returns,
+                                reviewed_count=sum(picture_status[p] in ("已通过","需修改") for p in pictures)))
         return visible,counts

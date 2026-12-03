@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS attempts(ip TEXT PRIMARY KEY, start INTEGER, failures
 CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, project TEXT, asset TEXT, version TEXT, uid INTEGER REFERENCES users,
  decision TEXT, note TEXT, stamp TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')), snapshot TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS review_lookup ON reviews(project,asset,version,uid,id);
+CREATE VIEW IF NOT EXISTS review_appearances AS
+ SELECT id,project,uid,asset,version,NULL AS shared_variant FROM reviews
+ UNION ALL
+ SELECT r.id,r.project,r.uid,m.key,json_extract(m.value,'$[0]'),json_extract(m.value,'$[1]')
+ FROM reviews r JOIN json_each(r.snapshot,'$.sharedPictures') m;
 """
 TYPES = {"character": "角色", "scene": "场景", "prop": "道具"}
 STATES = ("待审核", "待复核", "需修改", "已通过")
@@ -267,8 +272,8 @@ def create_app(folder=None, platform=None, *, direct_images=None):
 
     def decisions(p):
         return list(g.db.execute("""WITH latest AS (
-                SELECT MAX(id) AS id FROM reviews WHERE project=? GROUP BY asset,version,uid)
-            SELECT r.id,r.asset,r.version,r.uid,r.decision,r.note,u.name AS reviewer
+                SELECT asset,version,MAX(id) AS id FROM review_appearances WHERE project=? GROUP BY asset,version,uid)
+            SELECT r.id,latest.asset,latest.version,r.uid,r.decision,r.note,u.name AS reviewer
             FROM latest JOIN reviews AS r USING(id) LEFT JOIN users AS u ON u.id=r.uid
             ORDER BY r.id""", (p,)))
 
@@ -419,6 +424,7 @@ def create_app(folder=None, platform=None, *, direct_images=None):
         return render_template("assets.html", title=projects().get(p, p), p=p, items=hits[(page-1)*24:page*24],
             total=len(hits), episodes=sorted({a["episode"] for a in rows.values() if a["episode"] is not None}),
             page=page, counts=counts, size=sum(counts.values()),last_decision=last_decision,
+            scope_filters={k:request.args[k] for k in ("episode","kind") if request.args.get(k)},
             revision=log[-1]["id"] if log else 0)
 
     @app.route("/p/<p>/a/<a>", methods=["GET", "POST"])
@@ -439,7 +445,8 @@ def create_app(folder=None, platform=None, *, direct_images=None):
                 pic, previous = row[side], rows[a][side]
                 if pic and previous and pic["id"]==previous["id"] and pic["url"]==previous["url"] and previous.get("objectKey"):
                     pic.setdefault("objectKey",previous["objectKey"])
-            if request.form.get("version") != row["version"] or not is_replaced(row,metadata):
+            if (request.form.get("version") != row["version"] or row["version"] != rows[a]["version"]
+                    or not is_replaced(row,metadata)):
                 if isinstance(platform,Platform) and platform.catalogs:
                     platform.catalogs.expire(p)
                 abort(409, "资产已经更新，请刷新后重新审核")
@@ -463,19 +470,21 @@ def create_app(folder=None, platform=None, *, direct_images=None):
                             raise
                         clean[side] = False
                         clean[side + "Error"] = "审核时图片加载失败"
+            # Store one opinion. Pin cross-episode uses to their own versions so
+            # replacing one member cannot invalidate the others' review.
+            shared_members = cards.picture_members(a)
+            clean["sharedPictures"] = {m["id"]:[m["version"],m["adopted"]["id"]]
+                                       for m in shared_members if m["id"] != a}
             from_list = request.form.get("origin") == "list"
             with g.db:
-                same = False
-                if from_list:
-                    # Keep a retried click idempotent and two tabs from silently
-                    # overwriting different decisions by the same reviewer.
-                    g.db.execute("BEGIN IMMEDIATE")
-                    last = g.db.execute("""SELECT id,decision,note FROM reviews
-                        WHERE project=? AND asset=? AND version=? AND uid=? ORDER BY id DESC LIMIT 1""",
-                        (p,a,row["version"],g.user["id"])).fetchone()
-                    same = last and (last["decision"],last["note"]) == (choice,note)
-                    if not same and request.form.get("previous",type=int) != (last["id"] if last else 0):
-                        abort(409,"审核意见已变更，请刷新列表后重试")
+                g.db.execute("BEGIN IMMEDIATE")
+                last = g.db.execute("""SELECT r.id,r.decision,r.note FROM review_appearances m
+                    JOIN reviews r USING(id) WHERE m.project=? AND m.asset=? AND m.version=? AND m.uid=?
+                    ORDER BY r.id DESC LIMIT 1""",(p,a,row["version"],g.user["id"])).fetchone()
+                same = last and (last["decision"],last["note"]) == (choice,note)
+                if not same and (from_list or "previous" in request.form):
+                    if request.form.get("previous",type=int) != (last["id"] if last else 0):
+                        abort(409,"审核意见已变更，请刷新后重试")
                 if not same:
                     g.db.execute("INSERT INTO reviews(project,asset,version,uid,decision,note,snapshot) VALUES(?,?,?,?,?,?,?)",
                         (p,a,row["version"],g.user["id"],choice,note,json.dumps(clean, ensure_ascii=False)))
@@ -487,9 +496,7 @@ def create_app(folder=None, platform=None, *, direct_images=None):
                 if response_format in ("1","2"):
                     log = decisions(p)
                     statuses = summary(rows,log)
-                    current = [statuses[m["id"]] for m in cards.groups[key]
-                               if cards.pictures[m["id"]] == cards.pictures[a]]
-                    status = cards.picture_status(current)
+                    status = cards.picture_status(statuses[m["id"]] for m in shared_members)
                     if response_format == "2":
                         reasons = cards.return_reasons(rows,log)
                         own = next(r for r in reversed(log) if r["asset"] == a
@@ -502,21 +509,32 @@ def create_app(folder=None, platform=None, *, direct_images=None):
                 return redirect(url_for("assets",p=p,**params),code=303)
             flash("审核意见已保存")
             log = decisions(p)
-            done = {cards.keys[r["asset"]] for r in log if r["uid"] == g.user["id"]
+            done = {(cards.keys[r["asset"]],cards.pictures[r["asset"]]) for r in log if r["uid"] == g.user["id"]
                     and r["asset"] in rows and r["version"] == rows[r["asset"]]["version"]}
-            hits,_ = cards.listing(summary(rows,log),params)
+            hits,_ = cards.listing(summary(rows,log),params,skip_pictures=done)
             pos = cards.order.index(key)
-            eligible = {cards.keys[r["id"]]:r["id"] for r in hits if cards.keys[r["id"]] not in done}
-            nxt = next((eligible[k] for k in cards.order[pos+1:]+cards.order[:pos] if k in eligible),None)
+            eligible = {cards.keys[r["id"]]:r["id"] for r in hits}
+            nxt = next((eligible[k] for k in cards.order[pos+1:]+cards.order[:pos+1] if k in eligible),None)
             return redirect(url_for("compare",p=p,a=nxt,**params) if nxt else url_for("assets",p=p,**params))
-        history = list(g.db.execute("""SELECT reviews.*,users.name AS reviewer FROM reviews JOIN users ON users.id=uid
-                 WHERE project=? AND asset=? ORDER BY reviews.id DESC""",(p,a)))
+        history = list(g.db.execute("""SELECT r.id,m.version,r.decision,r.note,r.stamp,u.name AS reviewer
+                 FROM review_appearances m JOIN reviews r USING(id) JOIN users u ON u.id=r.uid
+                 WHERE m.project=? AND m.asset=? ORDER BY m.id DESC""",(p,a)))
+        log = decisions(p)
+        statuses = summary(rows,log)
+        shared_members = cards.picture_members(a)
+        status = cards.picture_status(statuses[m["id"]] for m in shared_members)
+        own = next((r for r in reversed(log) if r["asset"] == a and r["version"] == row["version"]
+                    and r["uid"] == g.user["id"]),None)
         appearances = {}
         for member in cards.groups[key]:
+            if params.get("episode") and str(member["episode"]) != params["episode"]:
+                continue
             appearances.setdefault(cards.pictures[member["id"]],[]).append(member)
         return render_template("compare.html", p=p,row=row,title=projects().get(p,p),history=history,
             params=params,card_name=cards.names[key],appearances=appearances.values(),
-            member_count=len(cards.groups[key]))
+            member_count=sum(map(len,appearances.values())),picture_status=status,own=own,
+            shared_episodes=cards.episode_label(shared_members),
+            reasons=cards.return_reasons(rows,log).get((key,cards.pictures[a]),[]))
 
     def fetch_image(p, row, side, thumb):
         try:
@@ -575,11 +593,10 @@ def create_app(folder=None, platform=None, *, direct_images=None):
         records = g.db.execute("""SELECT r.*,u.name reviewer FROM reviews r JOIN users u ON r.uid=u.id
            WHERE r.project=? ORDER BY r.id DESC""",(p,))
         entries = []
-        seen = set()
+        active_ids = {r["id"] for r in decisions(p) if r["asset"] in rows
+                      and r["version"] == rows[r["asset"]]["version"]}
         for r in records:
-            key = (r["asset"],r["version"],r["uid"])
-            active = key not in seen and r["asset"] in rows and rows[r["asset"]]["version"] == r["version"]
-            seen.add(key)
+            active = r["id"] in active_ids
             snapshot = json.loads(r["snapshot"])
             if ((request.args.get("all") and (r["asset"] in rows or snapshot.get("replaced")))
                     or (active and r["decision"]=="changes")):

@@ -1,12 +1,12 @@
 {% macro csrf() %}<input type="hidden" name="csrf" value="{{session.csrf}}">{% endmacro %}
 {% macro pager(total,page) %}{% if total>24 %}<div class="pager">{% if page>1 %}<a href="{{url_for(request.endpoint,**dict(request.view_args,**dict(request.args,page=page-1)))}}">上一页</a>{% endif %}<span>{{page}} / {{(total+23)//24}}</span>{% if page*24<total %}<a href="{{url_for(request.endpoint,**dict(request.view_args,**dict(request.args,page=page+1)))}}">下一页</a>{% endif %}</div>{% endif %}{% endmacro %}
-{% macro photo(p,row,side,small=false,empty='') %}
+{% macro photo(p,row,side,small=false,empty='',stamped=false) %}
 <div class="photo {{'thumb' if small else 'large'}}">{% if row[side] %}
 {% set label = row.name ~ ' · ' ~ ('原图' if side=='source' else '替换图') %}
 <button class="photo-open" type="button" aria-label="放大{{label}}" aria-haspopup="dialog" data-full="{{url_for('image',p=p,a=row.id,v=row.version,side=side,thumb=0)}}">
 <img alt="{{label}}" {% if direct_images %}data-direct referrerpolicy="no-referrer"{% endif %} data-photo="{{url_for('image',p=p,a=row.id,v=row.version,side=side,thumb=1 if small else 0)}}"></button>
 <button class="retry" hidden type="button">重新加载</button>
-{% if small and side == 'adopted' %}<span class="approval-stamp" aria-hidden="true">已通过</span><span class="return-stamp" aria-hidden="true">不通过</span>{% endif %}
+{% if (small or stamped) and side == 'adopted' %}<span class="approval-stamp" aria-hidden="true">已通过</span><span class="return-stamp" aria-hidden="true">不通过</span>{% endif %}
 {% else %}<span>{{empty or ('缺少原图' if side=='source' else '尚无采用图')}}</span>{% endif %}</div>{% endmacro %}
 
 {% macro reason_list(reasons) %}<ul>{% for reason in reasons %}<li><b>{{reason.reviewer or '审核员'}}</b><p>{{reason.note}}</p></li>{% endfor %}</ul>{% endmacro %}

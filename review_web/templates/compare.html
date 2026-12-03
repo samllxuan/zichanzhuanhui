@@ -1,6 +1,33 @@
-{% extends "base.html" %}{% from "macros.html" import csrf,photo with context %}{% block body %}<a class="crumb" href="{{url_for('assets',p=p,**params)}}">{{title}} / 资产列表</a><div class="heading"><div><h1>{{card_name}}</h1><p>{% if row.name != card_name %}{{row.name}} · {% endif %}第 {{row.episode or '—'}} 集 · {{types.get(row.kind,row.kind)}}</p></div><a class="btn" href="{{url_for('opinions',p=p)}}">审核意见</a></div>{% if member_count > 1 %}
-<details class="panel"><summary>查看各集原图与采用图（{{member_count}} 条记录）</summary>
+{% extends "base.html" %}
+{% from "macros.html" import csrf,photo,reason_list with context %}
+{% block body %}
+<a class="crumb" href="{{url_for('assets',p=p,**params)}}">{{title}} / 资产列表</a>
+<div class="heading"><div>
+  <h1>{{card_name}}</h1>
+  <p>{% if row.name != card_name %}{{row.name}} · {% endif %}第 {{row.episode or '—'}} 集 · {{types.get(row.kind,row.kind)}}{% if shared_episodes %} · {{shared_episodes}}{% endif %}</p>
+</div><a class="btn" href="{{url_for('opinions',p=p)}}">审核意见</a></div>
+{% if member_count > 1 %}
+<details class="panel"><summary>{{'查看本集其他参考记录' if params.episode else '查看各集原图与采用图'}}（{{member_count}} 条记录）</summary>
 {% for members in appearances %}
-<div class="op"><p>{{'采用图 ' ~ loop.index if members[0].adopted else '尚无采用图'}} · {{members|length}} 条记录</p>
-{% for member in members %}{% if member.id == row.id %}<strong>第 {{member.episode or '—'}} 集 · 当前</strong>{% else %}<a class="btn" href="{{url_for('compare',p=p,a=member.id,**params)}}">第 {{member.episode or '—'}} 集 · {{member.name}}</a>{% endif %} {% endfor %}</div>
-{% endfor %}</details>{% endif %}<div class="twocol pair">{% for side,label in [('source','原图'),('adopted','当前采用图')] %}<figure><figcaption>{{label}}</figcaption>{{photo(p,row,side)}}</figure>{% endfor %}</div><section class="panel"><form method="post" class="stack">{{csrf()}}<input type="hidden" name="version" value="{{row.version}}"><label>审核意见<textarea name="note" maxlength="2000" placeholder="需要修改时，请说明画面中的具体问题。"></textarea></label><div class="actions"><button name="decision" value="pass" class="primary">通过并继续</button><button name="decision" value="changes">需修改并继续</button></div></form></section>{% if history %}<section class="panel"><h2>审核记录</h2>{% for r in history %}<div class="op"><b>{{r.reviewer}} · {{'通过' if r.decision=='pass' else '需修改'}}</b><small>{{r.stamp}} · {{'当前版本' if r.version==row.version else '历史版本'}}</small><p>{{r.note}}</p></div>{% endfor %}</section>{% endif %}{% endblock %}
+  <div class="op"><p>{{'采用图 ' ~ loop.index if members[0].adopted else '尚无采用图'}} · {{members|length}} 条记录</p>
+  {% for member in members %}{% if member.id == row.id %}<strong>第 {{member.episode or '—'}} 集 · 当前</strong>{% else %}<a class="btn" href="{{url_for('compare',p=p,a=member.id,**params)}}">第 {{member.episode or '—'}} 集 · {{member.name}}</a>{% endif %} {% endfor %}</div>
+{% endfor %}
+</details>
+{% endif %}
+<div class="twocol pair" data-approved="{{1 if picture_status == '已通过' else 0}}" data-rejected="{{1 if picture_status == '需修改' else 0}}">
+  <figure><figcaption>原图</figcaption>{{photo(p,row,'source')}}</figure>
+  <figure><figcaption>当前采用图 · <span data-picture-status>{{picture_status}}</span></figcaption>
+    {{photo(p,row,'adopted',stamped=true)}}
+    {% if reasons %}<div class="return-reasons"><strong>退回原因</strong>{{reason_list(reasons)}}</div>{% endif %}
+  </figure>
+</div>
+<section class="panel"><form method="post" class="stack">
+  {{csrf()}}<input type="hidden" name="version" value="{{row.version}}">
+  <input type="hidden" name="previous" value="{{own.id if own else 0}}">
+  <label>审核意见<textarea name="note" maxlength="2000" placeholder="需要修改时，请说明画面中的具体问题。"></textarea></label>
+  <div class="actions"><button name="decision" value="pass" class="primary">通过并继续</button><button name="decision" value="changes">需修改并继续</button></div>
+</form></section>
+{% if history %}<section class="panel"><h2>审核记录</h2>{% for r in history %}
+  <div class="op"><b>{{r.reviewer}} · {{'通过' if r.decision=='pass' else '需修改'}}</b><small>{{r.stamp}} · {{'当前版本' if r.version==row.version else '历史版本'}}</small><p>{{r.note}}</p></div>
+{% endfor %}</section>{% endif %}
+{% endblock %}

@@ -111,9 +111,9 @@ class ReviewTests(unittest.TestCase):
 
     def test_paging_filter_navigation_missing_and_retry(self):
         self.assertEqual(self.client.get("/p/A").text.count('class="cardlink"'),24)
-        self.assertEqual(self.client.get("/p/A?page=2").text.count('class="cardlink"'),5)
+        self.assertEqual(self.client.get("/p/A?page=2").text.count('class="cardlink"'),6)
         self.assertIn("角色1",self.client.get("/p/A?episode=2").text)
-        self.assertIn("/p/A/a/2",self.send().location)
+        self.assertIn("/p/A/a/1",self.send().location)
         self.up.rows[0]["primaryImage"]=None
         self.assertEqual(self.client.get("/p/A/a/0").status_code,404)
         self.up.fail=1
@@ -124,6 +124,8 @@ class ReviewTests(unittest.TestCase):
     def test_associated_assets_across_pages_and_episodes(self):
         self.up.rows[-1]["linkGroupId"] = "g"
         self.up.rows[2]["name"] = self.up.rows[0]["name"]
+        for i in (1,2,29):
+            self.up.rows[i]["primaryImage"] = self.up.rows[0]["primaryImage"].copy()
         first = self.client.get("/p/A").text
         self.assertIn("共 27 项已替换资产",first)
         self.assertIn("共 4 集",first)
@@ -145,18 +147,39 @@ class ReviewTests(unittest.TestCase):
         self.up.rows[29].update(name="林小曼-变体1")
         page1 = self.client.get("/p/A").text
         both = page1 + self.client.get("/p/A?page=2").text
-        self.assertEqual(both.count("<h3>林小曼</h3>"),2)  # one character and one scene
+        self.assertEqual(both.count("<h3>林小曼</h3>"),1)  # scene
+        self.assertEqual(both.count("<h3>林小曼 · 造型 "),2)
         self.assertEqual(both.count("<h3>林小曼-变体1</h3>"),1)
-        self.assertIn("共 2 集",page1)
-        self.assertIn("2 张采用图",page1)
-        self.assertIn("第 28 集 · 林小曼",self.client.get("/p/A/a/0").text)
+        self.assertNotIn("2 张采用图",page1)
+        self.assertNotIn("/p/A/a/27",self.client.get("/p/A/a/0").text)
         self.assertIn("/p/A/a/1",self.send().location)
         pending=self.client.get("/p/A?state=待审核&episode=28").text
-        self.assertIn("<h3>林小曼</h3>",pending)
-        self.assertNotIn("<h3>林小曼</h3>",self.client.get("/p/A?state=已通过").text)
+        self.assertIn("<h3>林小曼 · 造型 2</h3>",pending)
+        self.assertNotIn("造型 1",pending)
+        self.assertIn("<h3>林小曼 · 造型 1</h3>",self.client.get("/p/A?state=已通过").text)
         v = self.up.assets("A")["27"]["version"]
         self.client.post("/p/A/a/27",data=dict(csrf="test",version=v,decision="pass"))
-        self.assertEqual(self.client.get("/p/A?state=已通过").text.count("<h3>林小曼</h3>"),1)
+        self.assertEqual(self.client.get("/p/A?state=已通过").text.count("<h3>林小曼 · 造型 "),2)
+
+    def test_shared_upload_across_asset_paths_and_different_outfits_in_one_link(self):
+        from review_web.grouping import ReviewCards
+        from urllib.parse import quote
+        for i, row in enumerate(self.up.rows[:4]):
+            digest = ("a" if i < 2 else "b") * 64
+            path = f"users/u/projects/A/assets/{i}/variants/{digest}.png"
+            row.update(name="念念", linkGroupId="same-person", primaryImage={
+                "variantId":str(i), "url":"/api/local-media?key=" + quote(path, safe="")})
+        rows = catalog(self.up.rows[:4])
+        rows["1"]["adopted"].update(url="/api/media/proxy",objectKey="users/u/projects/A/assets/1/variants/"+"a"*64+".png")
+        cards = ReviewCards(rows,{("0","0"):(("run","念念"),"a"*64)})
+        self.assertEqual(cards.keys["0"],cards.keys["1"])
+        self.assertEqual(cards.keys["2"],cards.keys["3"])
+        self.assertNotEqual(cards.keys["0"],cards.keys["2"])
+        states = {aid:"待审核" for aid in rows}
+        states["0"] = "需修改"
+        visible, counts = cards.listing(states,{})
+        self.assertEqual([(r["episode_count"],r["picture_count"]) for r in visible],[(2,1),(2,1)])
+        self.assertEqual(counts,{"需修改":1,"待审核":1})
 
     def test_verified_identities_separate_ambiguous_alias_and_share_delivered_picture(self):
         from review_web.grouping import ReviewCards
@@ -290,7 +313,8 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("外套和原图太像",self.client.get("/p/A/opinions").text)
         page=self.client.get(listing).text
         self.assertIn('action="/p/A/a/1?kind=character"',page)
-        self.assertIn('已审 1 张',page)
+        self.assertEqual(page.count('class="cardlink"'),2)
+        self.assertIn('data-rejected="1"',page)
         self.assertIn('action="/p/A/a/0?',self.client.get(listing+"&state=需修改").text)
         data.update(decision="pass",note="")
         self.assertEqual(self.client.post(url,data=data,headers=headers).status_code,409)
@@ -352,7 +376,8 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("已改过的旧意见",listing)
         next_card=self.client.get("/p/A").text
         self.assertIn('data-rejected="0"',next_card)
-        self.assertIn('图 1 · 退回原因',next_card)
+        self.assertEqual(next_card.count('class="cardlink"'),2)
+        self.assertIn('data-rejected="1"',next_card)
         different=self.client.get("/p/A?episode=3").text
         self.assertNotIn("发型需要调整",different)
         data.update(previous=result["previous"],decision="pass",note="")
@@ -360,12 +385,111 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(still_returned["status"],"需修改")
         self.assertEqual(still_returned["reasons"],result["reasons"][1:])
         self.assertNotIn("发型需要调整",self.client.get("/p/A?state=需修改").text)
-        self.up.rows[0]["primaryImage"]["variantId"]="new-version"
-        self.assertNotIn("请换外套",self.client.get("/p/A").text)
+        self.up.rows[0]["primaryImage"] = dict(variantId="new-version",
+            url="/api/local-media?key=projects/A/assets/0/variants/changed.png")
+        self.assertNotIn("请换外套",self.client.get("/p/A?episode=1").text)
+        self.assertIn("请换外套",self.client.get("/p/A?episode=2").text)
         data["version"]=self.up.assets("A")["0"]["version"]
         data["previous"]=0
         self.assertEqual(post()["reasons"],[])
         self.assertIn('data-rejected="0"',self.client.get("/p/A?episode=1").text)
+
+    def test_shared_review_in_a_hundred_episode_lists_details_and_admin(self):
+        self.up.rows = [
+            dict(assetId=str(i), name="顾念", type="character", episodeNumber=i+1, linkGroupId="coat",
+                 sourceImage=dict(variantId=f"s{i}",url=f"source{i}"),
+                 primaryImage=dict(variantId=f"v{i}",
+                     url=f"/api/local-media?key=projects/A/assets/{i}/variants/{'a'*64}.png"))
+            for i in range(100)]
+        self.assertEqual(self.send("changes","请调整斗篷袖口").status_code,302)
+        all_episodes = self.client.get("/p/A").text
+        self.assertEqual(all_episodes.count('class="cardlink"'),1)
+        self.assertEqual(all_episodes.count("请调整斗篷袖口"),1)
+        for i in range(100):
+            with self.subTest(episode=i+1):
+                params = f"?episode={i+1}&kind=character"
+                page = self.client.get("/p/A"+params).text
+                self.assertIn('<span>需修改</span><b>1</b>',page)
+                self.assertIn('data-rejected="1"',page)
+                self.assertIn("请调整斗篷袖口",page)
+                detail = self.client.get(f"/p/A/a/{i}"+params).text
+                self.assertIn('<span data-picture-status>需修改</span>',detail)
+                self.assertIn('第 1–100 集共用',detail)
+                self.assertIn('<p>请调整斗篷袖口</p></li>',detail)
+                self.assertRegex(detail,fr'/p/A/image/{i}/[0-9a-f]+/source')
+        self.as_user(1)
+        manifest = self.client.get("/admin/rework/A/manifest").get_json()
+        self.assertEqual(manifest["count"],1)
+        self.assertEqual(manifest["text"].count("请调整斗篷袖口"),1)
+        self.assertEqual(manifest["text"].count("assetId="),100)
+        self.as_user(2)
+        version = self.up.assets("A")["99"]["version"]
+        form = dict(csrf="test",version=version,previous=0,decision="pass",origin="list")
+        self.assertEqual(self.client.post("/p/A/a/99",data=form).status_code,409)
+        form.update(previous=1,decision="changes",note="请调整斗篷袖口")
+        self.assertEqual(self.client.post("/p/A/a/99",data=form).status_code,303)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM reviews").fetchone()[0],1)
+        form.update(decision="pass",note="")
+        self.assertEqual(self.client.post("/p/A/a/99",data=form).status_code,303)
+        self.assertIn('<span data-picture-status>已通过</span>',self.client.get("/p/A/a/0").text)
+        self.assertNotIn("请调整斗篷袖口",self.client.get("/p/A/opinions").text)
+        self.as_user(1)
+        self.assertEqual(self.client.get("/admin/rework/A/manifest").get_json()["count"],0)
+
+    def test_episode_counts_outfits_sources_and_next_review_stay_in_scope(self):
+        self.up.rows = self.up.rows[:5]
+        for i,row in enumerate(self.up.rows):
+            row.update(name="顾念", episodeNumber=(30,45,45,45,31)[i], linkGroupId=None)
+            if i in (1,2):
+                row["primaryImage"] = self.up.rows[0]["primaryImage"].copy()
+        self.up.rows[4]["type"] = "scene"
+        self.send("changes","斗篷领口")
+        params = "?episode=45&kind=character"
+        page = self.client.get("/p/A"+params).text
+        self.assertIn("第 45 集 · 共 2 项已替换资产",page)
+        self.assertIn("<span>需修改</span><b>1</b>",page)
+        self.assertIn("<span>待审核</span><b>1</b>",page)
+        self.assertIn('state=%E9%9C%80%E4%BF%AE%E6%94%B9&amp;episode=45&amp;kind=character',page)
+        detail = self.client.get("/p/A/a/1"+params).text
+        self.assertIn('href="/p/A/a/2?episode=45&amp;kind=character"',detail)
+        self.assertNotIn('href="/p/A/a/0?',detail)
+        self.assertNotIn('斗篷领口',self.client.get("/p/A/a/3"+params).text)
+        empty = self.client.get("/p/A?episode=45&kind=scene").text
+        self.assertIn("共 0 项已替换资产",empty)
+        self.as_user(3)
+        def approve(i):
+            return self.client.post(f"/p/A/a/{i}"+params,data=dict(csrf="test",decision="pass",
+                previous=0,version=self.up.assets("A")[str(i)]["version"])).location
+        self.assertEqual(approve(1),"/p/A/a/3"+params)
+        self.assertEqual(approve(3),"/p/A"+params)
+
+    def test_scene_and_prop_share_uploaded_picture_within_their_own_type(self):
+        self.up.rows = self.up.rows[:4]
+        for i,row in enumerate(self.up.rows):
+            kind = "scene" if i < 2 else "prop"
+            row.update(name="大厅",type=kind,linkGroupId=None,
+                       primaryImage={"variantId":str(i),"url":
+                           f"/api/local-media?key=projects/A/assets/{i}/variants/{'b'*64}.png"})
+        self.send("changes","修改灯光")
+        for i in (0,1):
+            self.assertIn("<p>修改灯光</p></li>",self.client.get(f"/p/A/a/{i}").text)
+        self.assertIn("<span data-picture-status>待审核</span>",self.client.get("/p/A/a/2").text)
+        self.client.post("/p/A/a/2",data=dict(csrf="test",decision="pass",version=self.up.assets("A")["2"]["version"]))
+        self.assertIn("<span data-picture-status>已通过</span>",self.client.get("/p/A/a/3").text)
+
+    def test_shared_rejection_survives_partial_replacement_and_new_image_recheck(self):
+        self.up.rows = self.up.rows[:2]
+        self.up.rows[1]["primaryImage"] = self.up.rows[0]["primaryImage"].copy()
+        self.send("changes","原造型需改")
+        self.up.rows[0]["primaryImage"] = dict(variantId="new",url="/api/local-media?key=projects/A/assets/0/variants/new.png")
+        original = self.client.get("/p/A/a/1").text
+        updated = self.client.get("/p/A/a/0").text
+        self.assertIn('<span data-picture-status>需修改</span>',original)
+        self.assertIn('<p>原造型需改</p></li>',original)
+        self.assertIn('<span data-picture-status>待复核</span>',updated)
+        self.assertNotIn('class="return-reasons"',updated)
+        self.as_user(1)
+        self.assertIn("1 张待修改 · 1 张待复核",self.client.get("/admin/rework?project=A").text)
 
     def test_slow_image_does_not_hold_web_request(self):
         release,started = Event(),Event()
@@ -463,7 +587,7 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("保留意见\n另一行",text)
         self.assertIn("第 1、2 集",text)
         self.assertIn("assetId=1  variantId=adopted",text)
-        self.assertIn("图 2 · 第 3 集",text)
+        self.assertIn("造型 2 · 角色 · 图 1 · 第 3 集",text)
         self.assertIn("修改意见-26。",text)
         self.assertIn("场景",text)
         self.assertIn("道具",text)

@@ -6,8 +6,11 @@ import json
 def pending_reviews(db, project=None):
     scope = "WHERE project=?" if project is not None else ""
     return db.execute(f"""WITH latest AS (
-        SELECT MAX(id) AS id FROM reviews {scope} GROUP BY project,asset,version,uid)
-        SELECT r.project,r.id,r.asset,r.version,r.note,r.stamp,r.snapshot,u.name AS reviewer,v.old_variant
+        SELECT asset,version,shared_variant,MAX(id) AS id FROM review_appearances {scope}
+        GROUP BY project,asset,version,uid)
+        SELECT r.project,r.id,latest.asset,latest.version,r.asset AS origin_asset,r.note,r.stamp,u.name AS reviewer,
+               COALESCE(latest.shared_variant,json_extract(r.snapshot,'$.adopted.id'),
+                        json_extract(r.snapshot,'$.adoptedVariantId'),v.old_variant) AS old_variant
         FROM latest JOIN reviews r USING(id) LEFT JOIN users u ON u.id=r.uid
         LEFT JOIN rework_old_variants v ON v.review_id=r.id
         WHERE r.decision='changes' ORDER BY r.id DESC""", (project,) if project is not None else ())
@@ -21,9 +24,7 @@ def picture_queues(rows, cards, reviews, saved, passes):
         aid = opinion["asset"]
         if aid not in rows:
             continue
-        snapshot = json.loads(opinion["snapshot"])
-        adopted = snapshot.get("adopted")
-        old = (adopted.get("id") if isinstance(adopted,dict) else None) or snapshot.get("adoptedVariantId") or opinion["old_variant"]
+        old = opinion["old_variant"]
         if rows[aid]["version"] == opinion["version"]:
             old = rows[aid]["adopted"]["id"]
         if old:
@@ -32,7 +33,7 @@ def picture_queues(rows, cards, reviews, saved, passes):
         aid, old = member["asset"], member["old_variant"]
         for note_id in json.loads(member["notes"]):
             if note_id in by_id:
-                history[aid][old][note_id] = by_id[note_id]
+                history[aid][old].setdefault(note_id,by_id[note_id])
 
     changes, rechecks = [], []
     for key in cards.order:
@@ -63,7 +64,7 @@ def picture_queues(rows, cards, reviews, saved, passes):
                     continue
             chosen = current_rejections or relevant
             feedback = {i:r for _,_,notes in chosen for i,r in notes.items()}
-            original = feedback[max(feedback)]["asset"]
+            original = feedback[max(feedback)]["origin_asset"]
             row = next((m for _,m,_ in chosen if m["id"]==original),chosen[0][1])
             items = changes if current_rejections else rechecks
             episodes = sorted({r["episode"] for r in members if r["episode"] is not None})

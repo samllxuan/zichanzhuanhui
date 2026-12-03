@@ -17,8 +17,8 @@
 .approval-stamp, .return-stamp {display:none; position:absolute; bottom:9px; right:7px; transform:rotate(-8deg); pointer-events:none;
   padding:3px 8px; border:4px double #146448; border-radius:4px; background:#f0fff5f5; color:#13583f;
   font-size:1.15rem; font-weight:800; line-height:1.13; letter-spacing:.075em; box-shadow:0 1px 3px #12291e38}
-.cards [data-approved="1"] .approval-stamp {display:block}
-.cards [data-rejected="1"] .return-stamp {display:block; color:#8d251d; border-color:#a53024; background:#fff2eff5}
+.cards [data-approved="1"] .approval-stamp, .pair[data-approved="1"] .approval-stamp {display:block}
+.cards [data-rejected="1"] .return-stamp, .pair[data-rejected="1"] .return-stamp {display:block; color:#8d251d; border-color:#a53024; background:#fff2eff5}
 .cards [data-rejected="1"] .state {color:#8d251d; background:#fbeae7}
 .return-reasons {margin:0 16px 14px; padding:9px 12px; border-left:3px solid #b8392c; border-radius:4px; background:#fff4f1; overflow-wrap:anywhere}
 .return-reasons strong {font-size:.87rem; color:#872c21}
