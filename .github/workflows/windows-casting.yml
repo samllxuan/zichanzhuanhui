@@ -1,0 +1,29 @@
+name: Windows casting regression
+on:
+  push:
+    branches: [codex/test-costume-category]
+permissions:
+  contents: read
+jobs:
+  casting:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Use standard Win32 path limits
+        shell: pwsh
+        run: |
+          $fs = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+          Set-ItemProperty -Path $fs -Name LongPathsEnabled -Value 0
+          if ((Get-ItemPropertyValue -Path $fs -Name LongPathsEnabled) -ne 0) { throw 'Expected MAX_PATH' }
+      - run: python -m venv .venv
+      - run: .\.venv\Scripts\python.exe -X utf8 -m pip install -r review_web/requirements.txt
+      - name: Assigned character and casting regression with default TEMP
+        run: |
+          $env:PYTHONPATH = 'tests'
+          .\.venv\Scripts\python.exe -X utf8 -B -m unittest -v test_repaint_assignment.AssignedWorkerTests.test_assigned_character_redraw_to_verified_primary test_repaint_casting
