@@ -549,8 +549,8 @@ def redraw_group(queue, project, key, reason):
                 acquire(lock)
                 prior_generation = read_record(pointer).get("generationId")
                 if (snapshot.get("costumeRequirement") or snapshot.get("costumeAssessment")) and prior_generation:
-                    write_record(pointer.parent / (prior_generation + ".rejection.json"),
-                                 {"generationId": prior_generation, "reason": reason.strip()})
+                    write_record(folder / "generation-rejections" / (prior_generation + ".json"),
+                                 {"inputId": key, "generationId": prior_generation, "reason": reason.strip()})
                 write_record(pointer, {"generationId": None, "redrawPending": reason.strip()})
         approval = read_record(path) if path.is_file() else {}
         if approval.get("inputId") != key:
@@ -691,7 +691,14 @@ def generation_record(folder, key, generation, *, current):
     if (digest_record(record) != generation or record.get("inputId") != key or
             not record.get("costumeReview") or not record.get("attemptId")):
         raise ValueError("生成记录与本组提示词或服饰预检不符")
-    return io_path(directory / (generation + ".output.json")), record
+    # The generation digest already includes this input ID. A second digest
+    # directory here made otherwise valid Windows archives impossible to clean.
+    output = folder / "generation-outputs" / (generation + ".json")
+    if not output.is_file():
+        legacy = io_path(directory / (generation + ".output.json"))
+        if legacy.is_file():
+            output = legacy
+    return output, record
 
 
 def record_generation(queue, project, key, generation, file):
