@@ -180,6 +180,8 @@ class Assignment:
             return
         self.check_owner()
         run = self.current_run()
+        if method == "GET" and path == f"/repaint{root}/runs/{run}/claim":
+            return
         if method == "PATCH" and command == "start" and path == root and kwargs.get("json") == {
                 "repaintStatus": 3, "runId": run}:
             return

@@ -1,4 +1,5 @@
 """Persistent, run-bound credentials for the test platform's exclusive claim API."""
+from hashlib import sha256
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -122,3 +123,64 @@ def successor(queue, project, previous, run):
             raise ValueError("改组后未能确认新轮次继承原领取凭证")
         if run not in record["runs"]:
             write_record(path, {**record, "runs": [*record["runs"], run]})
+
+
+def legacy_owner(queue, project, task):
+    """Read-only ownership check for a production round whose start response is missing."""
+    run = task["runId"]
+    if task.get("status") != 3:
+        return None
+    work = queue.workdir(project, run)
+    plan_path = work.parents[1] / "pre-dispatch" / "pending-links.json"
+    dispatch_dir = work
+    if plan_path.is_file():
+        plan = read_record(plan_path)
+        if (plan.get("environment"), plan.get("projectId"), plan.get("runId")) == ("prod", project, run):
+            dispatch_dir = queue.workdir(project, plan["seed"])
+    binding = dispatch_dir / "dispatch.json"
+    if not binding.is_file():
+        return None
+    owner = read_record(binding)
+    if ((owner.get("environment"), owner.get("projectId"), owner.get("runId"), owner.get("hostId")) !=
+            ("prod", project, dispatch_dir.name, "local") or not owner.get("threadId")):
+        return None
+    _, claim = saved(queue, project, run)
+    intent = work / "start-intent.json"
+    if claim.get("conflict") or (intent.is_file() and read_record(intent).get("outcome") == "conflict"):
+        return None
+    try:
+        live = inspect(queue, project, run, claim)
+    except PlatformError as exc:
+        if exc.status in (401, 403, 404, 405, 409):
+            return None
+        raise
+    if live["status"] != 3:
+        return None
+    evidence = {"threadId": owner["threadId"], "seed": dispatch_dir.name}
+    if live.get("claimId") or claim.get("claimToken"):
+        if (live.get("owned") is True and live.get("claimId") and claim.get("claimToken")
+                and claim.get("claimId", live["claimId"]) == live["claimId"]):
+            return {**evidence, "claimId": live["claimId"]}
+        return None
+    # Only an explicit unclaimed response permits checking historical upload proof.
+    if live.get("owned") is not False or "claimId" not in live:
+        return None
+    for item in task.get("items", []):
+        if item.get("done") is not True:
+            continue
+        asset = item["assetId"]
+        name = sha256(asset.encode()).hexdigest() + ".json"
+        path, verified = work / "upload-acks" / name, work / "upload-verified" / name
+        if not path.is_file() or not verified.is_file():
+            continue
+        ack, state = read_record(path), read_record(verified)
+        receipt = ack.get("receipt") or {}
+        variant = item.get("variantId")
+        if (variant and item.get("currentVariantId") == variant == state.get("verifiedVariantId") == receipt.get("variantId")
+                and ack.get("assetId") == receipt.get("assetId") == state.get("assetId") == asset
+                and receipt.get("done") is True and receipt.get("runId") == state.get("runId") == run
+                and state.get("projectId") == project and state.get("capturedBeforeUpload") is True
+                and state.get("attempts", 0) > 0 and not ack.get("recoveredFromReadback")
+                and ack.get("sha256") and state.get("sha256") == ack["sha256"]):
+            return {**evidence, "ackAssetId": asset}
+    return None

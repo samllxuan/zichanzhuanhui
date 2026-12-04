@@ -68,6 +68,35 @@ class WorkerTests(unittest.TestCase):
     def run_job(self):
         return worker.run_worker(self.queue, self.assignment, self.root, self.rpc)
 
+    def test_legacy_started_round_wakes_only_proven_original_thread(self):
+        self.dispatch.update(threadId=self.thread, hostId="local", workerTransport=worker.ROUTE)
+        self.save()
+        self.task["status"] = 3
+        (self.folder / "started").touch()
+        worker.platform.write_record(self.folder / "claim.json", {
+            "projectId": self.project, "environment": "prod", "seed": self.seed,
+            "runs": [self.seed], "claimToken": "test-token"})
+        queue = worker.platform.Queue.__new__(worker.platform.Queue)
+        queue.runs_dir = self.assignment.runs
+        owned = False
+
+        def read(path, **kwargs):
+            if path == "/projects/" + self.project:
+                return {"projectId": self.project, "repaintStatus": 3, "repaintTask": self.task}
+            self.assertEqual(path, worker.platform.repaint_claim.route(self.project, self.seed))
+            return {"runId": self.seed, "status": 3, "claimId": "claim", "owned": owned}
+
+        with patch.object(queue, "request", side_effect=read):
+            with self.assertRaisesRegex(ValueError, "归属待核"):
+                worker.run_worker(queue, self.assignment, self.root, self.rpc)
+            self.rpc.call.assert_not_called()
+            owned = True
+            result = worker.run_worker(queue, self.assignment, self.root, self.rpc)
+        self.assertEqual(result["threadId"], self.thread)
+        resumes = [c for c in self.rpc.call.call_args_list if c.args[0] == "thread/resume"]
+        self.assertEqual([c.args[1]["threadId"] for c in resumes], [self.thread])
+        self.assertNotIn("thread/start", [c.args[0] for c in self.rpc.call.call_args_list])
+
     def test_creation_and_resume_pin_reviewer_on_every_turn(self):
         for _ in range(2):
             self.assertEqual(self.run_job()["status"], "completed")

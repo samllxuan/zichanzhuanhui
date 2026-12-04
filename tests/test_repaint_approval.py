@@ -116,6 +116,8 @@ print(reason, flush=True)
 
     def test_scheduler_resumes_same_started_run_only_after_both_hold_records_are_resolved(self):
         (self.folder / "started").touch()
+        write_record(self.folder / "start-receipt.json", {"environment": "prod", "projectId": "p", "runId": "r",
+                     "status": 3, "source": "patch-response", "ownershipConfirmed": True})
         paths = [self.folder / "approval-block.json", self.folder / "dispatch.json"]
         for path in paths:
             write_record(path, self.block)

@@ -83,7 +83,7 @@ class CastingTests(unittest.TestCase):
             art.accept_artwork(self.q, "p", item["inputId"], self.studio.png, review_path)
             preview = art.artwork_prompt(self.q, "p", self.second["inputId"], "换装",
                                          costume_review=self.studio.costume(self.second), preview=True)
-            self.assertIn(str(self.faces / "one.png"), preview)
+            self.assertIn(str((self.faces / "one.png").resolve()), preview)
         art.request_repaint(self.q, "p", self.studio.plan)
         self.q.dispatch("BA", "C")
         self.q.task["status"] = 1

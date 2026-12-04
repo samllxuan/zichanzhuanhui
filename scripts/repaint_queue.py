@@ -127,7 +127,12 @@ class Queue:
             project_path = re.fullmatch(r"/projects/([^/]+)(?:/asset-links)?", path)
             if target:
                 self.check_write_hold(*target.groups())
-                if self.claim_protocol:
+                if self.legacy_start(*target.groups()):
+                    if not self.confirmed_start(*target.groups()):
+                        raise ValueError("旧轮须由原窗口先恢复开工回执")
+                    if verify_uploads(self, *target.groups(), completed_only=True)["issues"]:
+                        raise ValueError("旧轮已交代表项的回执与平台不符，须先对账")
+                if self.claim_protocol or self.legacy_start(*target.groups()):
                     _, record = repaint_claim.saved(self, *target.groups())
                     headers.update(repaint_claim.proof(record))
             elif project_path and (kwargs.get("json") or {}).get("runId"):
@@ -332,6 +337,22 @@ class Queue:
                         if task.get("status") == 3:
                             work = self.workdir(project, run)
                             intent = work / "start-intent.json"
+                            try:
+                                legacy = self.legacy_start(project, run)
+                            except (OSError, ValueError, KeyError):
+                                waiting_start.append({**entry, "runId": run, "reason": "invalid-local-start-record"})
+                                continue
+                            if legacy:
+                                try:
+                                    proof = lookup(entry, lambda: repaint_claim.legacy_owner(self, project, task))
+                                except (KeyError, ValueError, OSError):
+                                    proof = None
+                                if proof:
+                                    resume.append({**entry, "runId": run, "threadId": proof["threadId"],
+                                                   "seedRunId": proof["seed"], "reconcileUploads": True})
+                                else:
+                                    waiting_start.append({**entry, "runId": run})
+                                continue
                             if intent.is_file() and not self.confirmed_start(project, run):
                                 if read_record(intent).get("outcome") != "conflict":
                                     entry = {**entry, "runId": run}
@@ -516,8 +537,24 @@ class Queue:
         if not starting:
             self.check_start_owner(project, run)
 
+    def legacy_start(self, project, run):
+        if self.environment != "prod":
+            return False
+        work = self.workdir(project, run)
+        if not ((work / "started").is_file() or (work / "start-intent.json").is_file()):
+            return False
+        path = work / "start-receipt.json"
+        return not self.confirmed_start(project, run) or read_record(path).get("source") == "legacy-owner-readback"
+
     def check_start_owner(self, project, run):
         folder = self.workdir(project, run)
+        if self.legacy_start(project, run):
+            task = self.detail(project)
+            if task.get("runId") == run and task.get("status") == 2 and self.confirmed_start(project, run):
+                return  # Closed rounds can reconcile receipts; POSTs still require status 3.
+            if task.get("runId") != run or not repaint_claim.legacy_owner(self, project, task):
+                raise ValueError("旧轮开工归属待核，保留原窗口")
+            return
         if (folder / "start-intent.json").exists() and not self.confirmed_start(project, run):
             if self.claim_protocol and repaint_claim.owned(self, project, run)["status"] == 4:
                 return  # The platform still permits this owner to reconcile the manifest.
@@ -636,6 +673,12 @@ class Queue:
         if problem:
             yield {"working": False, **problem}
             return
+        legacy = self.legacy_start(project, run)
+        if legacy:
+            task = self.detail(project)
+            if task.get("runId") == run and task.get("status") == 3 and not repaint_claim.legacy_owner(self, project, task):
+                yield {"working": False, "reason": "start-owner-unconfirmed", "runId": run}
+                return
         folder.mkdir(parents=True, exist_ok=True)
         with ExitStack() as stack:
             lock = stack.enter_context((folder / "worker.lock").open("a"))
@@ -678,7 +721,20 @@ class Queue:
                 yield {"working": False, "reason": "awaiting-start-readback", "runId": run}
                 return
             if task["status"] == 3:
-                if self.claim_protocol and repaint_claim.saved(self, project, run)[1].get("claimToken"):
+                if legacy:
+                    proof = repaint_claim.legacy_owner(self, project, task)
+                    if not proof:
+                        yield {"working": False, "reason": "start-owner-unconfirmed", "runId": run}
+                        return
+                    if any(i.get("done") for i in task["items"]):
+                        checked = verify_uploads(self, project, run, completed_only=True)
+                        if checked["issues"]:
+                            yield {"working": False, "reason": "reconcile-completed-uploads", **checked}
+                            return
+                    write_record(receipt_path, {**identity, **proof, "status": 3, "source": "legacy-owner-readback",
+                                                "ownershipConfirmed": True})
+                    marker.touch(exist_ok=True)
+                elif self.claim_protocol and repaint_claim.saved(self, project, run)[1].get("claimToken"):
                     ownership = repaint_claim.owned(self, project, run)
                     if ownership["status"] != 3:
                         raise ValueError("本轮开工归属或状态已变化")

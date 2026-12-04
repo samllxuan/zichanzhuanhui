@@ -27,3 +27,5 @@ jobs:
         run: |
           $env:PYTHONPATH = 'tests'
           .\.venv\Scripts\python.exe -X utf8 -B -m unittest -v test_repaint_assignment.AssignedWorkerTests.test_assigned_character_redraw_to_verified_primary test_repaint_casting
+      - name: Full regression
+        run: .\.venv\Scripts\python.exe -X utf8 -B -m unittest discover -s tests

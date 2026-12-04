@@ -271,6 +271,9 @@ def dispatch_message(assignment, record, task, rules, source, pending_plan=None)
                      '按返回的 dispatch.runId 继续开工、制图、回传及回读。')
     if rules:
         parts.append("本项目适用的专项要求\n" + "\n".join(rule["instruction"] for rule in rules))
+    if task["status"] == 3:
+        parts.append(f"恢复原窗口。先用本轮 start {project} {run} --no-deliver 回读归属，再用 resume-uploads 核对在途回执。"
+                     "按平台 done、上传回执及主图核对已交代表，仅对剩余项按摘要交付。")
     if task["status"] == 2:
         parts.append("平台已结轮。本次仅核对未决回执、成员及生效主图，完成本地收尾。")
     parts.extend([f"独立回读原文可运行 .\\.venv\\Scripts\\python.exe -X utf8 -B scripts\\repaint_worker.py "

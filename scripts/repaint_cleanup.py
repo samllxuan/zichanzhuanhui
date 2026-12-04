@@ -1,6 +1,8 @@
 """Remove downloaded media only after the corresponding run is verified."""
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 from contextlib import nullcontext
 from urllib.parse import quote
@@ -16,8 +18,18 @@ else:
 IMAGE_SUFFIXES = {"", ".img", ".image", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp"}
 
 
+def io_path(path):
+    """Use Win32 extended syntax for long internal files, including UNC paths."""
+    if os.name != "nt":
+        return path
+    name = os.path.abspath(path)
+    if name.startswith("\\\\?\\") or len(name.encode("utf-16-le")) // 2 < 248:
+        return path
+    return Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
+
+
 def read_record(path):
-    record = json.loads(path.read_text(encoding="utf-8-sig"))
+    record = json.loads(io_path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(record, dict):
         raise ValueError(f"无效记录 {path.name}")
     return record

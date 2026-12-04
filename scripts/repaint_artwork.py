@@ -20,7 +20,7 @@ if __package__:
     from . import repaint_costume as costume
     from .repaint_costume import check_costume
     from .check_scene_ratio import check_scene_header
-    from .repaint_cleanup import read_record
+    from .repaint_cleanup import io_path, read_record
     from .repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, record_name,
                                    local_ratio_hold, source_version, upload_lock, verified_ratio_crop, write_record)
     from .repaint_inputs import project_brief, render_group_prompt, select_source
@@ -34,7 +34,7 @@ else:
     import repaint_costume as costume
     from repaint_costume import check_costume
     from check_scene_ratio import check_scene_header
-    from repaint_cleanup import read_record
+    from repaint_cleanup import io_path, read_record
     from repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, record_name,
                                   local_ratio_hold, source_version, upload_lock, verified_ratio_crop, write_record)
     from repaint_inputs import project_brief, render_group_prompt, select_source
@@ -416,6 +416,9 @@ def group_snapshot(queue, project, ids, brief, *, retry_reads=False, plan=None):
         if plan.get("lookReviewVersion") == 2 and version == 2:
             snapshot["lookReviewVersion"] = 2
             ensemble.subject(members)
+            colors = costume.english_source_colors(members)
+            if colors:
+                snapshot["sourceGarmentColors"] = colors
         else:
             ensemble.applies(members)
         rule = next((r for group, r in costume.requirements(plan) if group == sorted(ids)), None)
@@ -688,7 +691,7 @@ def generation_record(folder, key, generation, *, current):
     if (digest_record(record) != generation or record.get("inputId") != key or
             not record.get("costumeReview") or not record.get("attemptId")):
         raise ValueError("生成记录与本组提示词或服饰预检不符")
-    return directory / (generation + ".output.json"), record
+    return io_path(directory / (generation + ".output.json")), record
 
 
 def record_generation(queue, project, key, generation, file):

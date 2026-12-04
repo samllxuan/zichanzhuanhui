@@ -119,6 +119,8 @@ class DeliveryTests(unittest.TestCase):
         self.folder = self.queue.workdir("p", "r")
         self.folder.mkdir(parents=True)
         (self.folder / "started").touch()
+        delivery.write_record(self.folder / "start-receipt.json", {"environment": "prod", "projectId": "p", "runId": "r",
+                     "status": 3, "source": "patch-response", "ownershipConfirmed": True})
         self.file = self.folder / "image.png"
         self.file.write_bytes(PNG)
         self.name = delivery.record_name("A")

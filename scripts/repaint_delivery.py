@@ -15,11 +15,11 @@ import requests
 
 if __package__:
     from .check_scene_ratio import check_scene_header
-    from .repaint_cleanup import read_record
+    from .repaint_cleanup import io_path, read_record
     from .repaint_lock import acquire
 else:
     from check_scene_ratio import check_scene_header
-    from repaint_cleanup import read_record
+    from repaint_cleanup import io_path, read_record
     from repaint_lock import acquire
 
 
@@ -61,6 +61,7 @@ def replace_record(source, target):
 
 
 def write_record(path, data):
+    path = io_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8")
     tmp = Path(stream.name)
@@ -547,7 +548,7 @@ def resume_uploads(queue, project, run):
     return {"confirmed": confirmed, "issues": issues}
 
 
-def verify_uploads(queue, project, run):
+def verify_uploads(queue, project, run, *, completed_only=False):
     problem = queue.assignment_problem(project, run)
     if problem:
         raise ValueError(json.dumps(problem, ensure_ascii=False))
@@ -582,6 +583,10 @@ def verify_uploads(queue, project, run):
                                or bound.get("environment") != queue.environment):
         raise ValueError("派单快照的项目、环境或轮次不符")
     issues = []
+    if completed_only:
+        if task.get("status") != 3:
+            raise ValueError("旧轮续跑核验时平台状态已变化")
+        items = [item for item in items if item.get("done") is True]
     image_digests = {}
     for item in items:
         asset = item["assetId"]
@@ -641,6 +646,8 @@ def verify_uploads(queue, project, run):
             issues.append({"assetId": asset, "reason": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)})
     total = len(items)
     verified = total - len(issues)
+    if completed_only:
+        return {"verified": verified, "issues": issues}
     if frozen is not None:
         for asset in sorted(frozen.keys() - {i["assetId"] for i in items}):
             issues.append({"assetId": asset, "reason": "结轮清单遗漏首次绑定的代表项"})

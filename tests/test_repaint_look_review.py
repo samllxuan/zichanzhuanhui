@@ -150,3 +150,54 @@ class LookReviewTests(unittest.TestCase):
         amber = {"gown":{"color":"amber","evidence":"procession"}}
         with self.assertRaises(costume.CostumeMismatch):
             costume.check_color_directions(amber, "An amber gown. The gown's colour must be blue.")
+
+    def test_mandatory_evening_gown_draft_redraw_and_actual_png(self):
+        for story, correct, wrong, actual, detail in (
+                ("女宾必须穿一件式露肩晚礼服赴宴", "露肩晚礼裙", "正式西裤", "trousers", "两条西裤裤腿分别落地"),
+                ("She must wear a red evening gown", "红色露肩晚礼裙", "蓝色晚礼裙配红色腰带", "dress", "蓝色晚礼裙的裙摆连续")):
+            with self.subTest(story=story):
+                c = studio.ArtworkTests()
+                c.setUp()
+                self.addCleanup(c.doCleanups)
+                for asset in "AB":
+                    c.q.items[asset]["description"] = story
+                group = c.prepare()[0]
+                key = group["inputId"]
+                def issue(outfit):
+                    pre = dict(c.costume(group), outfit=outfit, originalOutfit="双肩礼裙",
+                               designedCategory=costume.primary_category(outfit).pop())
+                    return art.artwork_prompt(c.q,"p",key,"正脸",costume_review=pre,structured=True)
+                with self.assertRaises(ValueError):
+                    issue(wrong)
+                self.assertFalse((c.folder/"prompts"/key/"current-generation.json").exists())
+                first = issue(correct)
+                art.redraw_group(c.q,"p",key,"重做剪裁")
+                with self.assertRaises(ValueError):
+                    issue(wrong)
+                second = issue(correct)
+                self.assertNotEqual(first["generationId"], second["generationId"])
+                bound = art.record_generation(c.q,"p",key,second["generationId"],c.png)
+                visual = dict(c.jacket_visual(),category=actual,front=detail,side=detail,back=detail,
+                              colors={"礼裙":"蓝色"},retained={})
+                review = dict(bound,decision="approved",personId="one",observation="核对本稿",
+                              costumeObservation=detail,costumeVisual=visual,
+                              portraitSha256=hashlib.sha256((c.folder/"faces/one.png").read_bytes()).hexdigest())
+                path=c.png.parent/"proof.json"
+                write_record(path,review)
+                with self.assertRaises(costume.CostumeMismatch):
+                    art.accept_artwork(c.q,"p",key,c.png,path)
+                self.assertIsNone(art.approved_image(c.folder,group["memberIds"],key))
+                self.assertFalse(c.q.uploads)
+
+    def test_formal_garment_choice_and_english_accessory(self):
+        c=self.studio
+        for asset in "AB":
+            self.q.items[asset]["description"]="正式出席，裙裤均可"
+        group=c.prepare()[0]
+        pre=dict(c.costume(group),outfit="正式西裤",designedCategory="trousers")
+        self.assertTrue(self.prompt(group,pre)["generationId"])
+        colors=costume.story_colors([{"description":"She must wear a red evening gown"}],{"storyColors":{}})
+        costume.check_story_colors(colors,"red evening gown with a silver belt")
+        for text in ("blue evening gown with a red belt","red belt over a blue evening gown"):
+            with self.assertRaises(costume.CostumeMismatch):
+                costume.check_story_colors(colors,text)
