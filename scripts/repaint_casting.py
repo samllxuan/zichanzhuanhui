@@ -37,7 +37,7 @@ def appearances(queue, project):
     task = queue.detail(project)
     dispatched = {asset for item in task.get("items", []) for asset in art.member_ids(item["memberIds"])}
     for row in queue.assets(project, categories=("character",))["items"]:
-        if not human({"members": [row]}):
+        if not human({"members": [row]}) or (queue.environment == "test" and art.ensemble.applies([row])):
             continue
         person = cast["assetPersonIds"].get(row["assetId"])
         if not person:
@@ -183,6 +183,8 @@ def context(queue, project, input_id):
     art.check_access(queue, project)
     plan, groups = art.verified_plan(queue, project)
     snapshot = art.load_input(queue, project, input_id)
+    if queue.environment == "test" and art.ensemble.applies(snapshot["members"]):
+        raise ValueError("群像以整组同框造型核验")
     if not human(snapshot) or art.member_ids(snapshot["members"]) not in groups:
         raise ValueError("选角需要当前已核验的人形造型组")
     detail = queue.request("/projects/" + project)

@@ -171,7 +171,21 @@ def match_category(expected, declared, text):
         raise ValueError("请说明足以辨认本次品类的实际衣件或可见结构")
 
 
-def current_design(design, review, rule):
+def cohort_outfits(review, rule):
+    """Check each wardrobe within a group photograph against its own description."""
+    entries = review.get("cohorts")
+    if not isinstance(entries, dict) or len(entries) < 2:
+        raise ValueError("群像有多套穿搭时请用 cohorts 分别记录各类成员与实际穿搭")
+    parts = []
+    for label, entry in entries.items():
+        if not nonempty(label) or not isinstance(entry, dict) or not nonempty(entry.get("outfit")):
+            raise ValueError("请按群像成员分别说明穿搭")
+        match_category(rule["category"], entry.get("category"), entry["outfit"])
+        parts.append(label + "：" + entry["outfit"])
+    return "；".join(parts)
+
+
+def current_design(design, review, rule, *, group_portrait=False):
     if not isinstance(review, dict) or not nonempty(review.get("outfit")):
         raise ValueError("需要本次服饰预检与一套当前穿搭")
     outfit = review["outfit"].strip()
@@ -182,30 +196,54 @@ def current_design(design, review, rule):
         raise ValueError("服饰品类或当前设计重复：把当前穿搭写入 outfit 一次，旧稿归入历史")
     if separate_history(outfit)[1]:
         raise ValueError("当前穿搭中包含历史要求")
-    match_category(rule["category"], review.get("designedCategory"), outfit)
+    if group_portrait and "cohorts" in review:
+        if outfit != cohort_outfits(review, rule):
+            raise ValueError("群像当前穿搭须逐项对应 cohorts")
+    else:
+        match_category(rule["category"], review.get("designedCategory"), outfit)
     check_pieces(rule, outfit, review.get("pieces"))
     return active or "依照本套造型设计。", history
 
 
-def validate_sent(prompt, rule, review):
+def validate_sent(prompt, rule, review, *, group_portrait=False):
     # Operate on the composed instructions, excluding quoted source metadata.
     _, boundary, directions = prompt.partition("\n本组转绘设计\n")
     outfits = [line.removeprefix("成图穿搭：") for line in directions.splitlines() if line.startswith("成图穿搭：")]
     if not boundary or outfits != [review["outfit"].strip()]:
         raise ValueError("最终提示词须只有一套当前穿搭")
     directions = "\n".join(line for line in directions.splitlines() if not line.startswith("人物面部参考图（"))
-    match_category(rule["category"], review["designedCategory"], directions)
+    if group_portrait and "cohorts" in review:
+        entries = review["cohorts"]
+        for phrase in re.split(r"[，,。；;\n]", directions.replace("成图穿搭：" + cohort_outfits(review, rule), "")):
+            if primary_category(phrase):
+                labelled = [entry for label, entry in entries.items() if label in phrase]
+                for entry in labelled or entries.values():
+                    match_category(rule["category"], entry["category"], entry["outfit"] + "。" + phrase)
+    else:
+        match_category(rule["category"], review["designedCategory"], directions)
 
 
-def check_visible(rule, review, precheck, keep):
+def check_visible(rule, review, precheck, keep, *, group_portrait=False):
     visual = review.get("costumeVisual")
-    if not isinstance(visual, dict) or not all(nonempty(visual.get(k)) for k in ("front", "side", "back")):
+    views = ("ensemble",) if group_portrait else ("front", "side", "back")
+    if not isinstance(visual, dict) or not all(nonempty(visual.get(k)) for k in views):
+        if group_portrait:
+            raise ValueError("打开群像 PNG，在 costumeVisual.ensemble 说明同框可见的实际穿搭")
         raise ValueError("打开本次 PNG，分别记录全身正、侧、背的可见结构")
-    observation = "\n".join([visual[k] for k in ("front", "side", "back")] + [review["costumeObservation"], review.get("observation", "")])
-    match_category(rule["category"], visual.get("category"), observation)
+    observation = "\n".join([visual[k] for k in views] + [review["costumeObservation"], review.get("observation", "")])
+    if group_portrait and "cohorts" in precheck:
+        observed = visual.get("cohorts")
+        if not isinstance(observed, dict) or set(observed) != set(precheck["cohorts"]):
+            raise ValueError("打开群像并逐项记录各类成员画面中可见的衣件")
+        cohort_outfits(visual, rule)
+        for label, entry in precheck["cohorts"].items():
+            if not compatible_category(category_name(entry["category"]), category_name(observed[label]["category"])):
+                raise CostumeMismatch("群像成员实际穿搭与本次设计不符")
+    else:
+        match_category(rule["category"], visual.get("category"), observation)
+        if not compatible_category(category_name(precheck["designedCategory"]), category_name(visual["category"])):
+            raise CostumeMismatch("实际 PNG 品类与本次设计不符")
     check_pieces(rule, observation, visual.get("pieces"))
-    if not compatible_category(category_name(precheck["designedCategory"]), category_name(visual["category"])):
-        raise CostumeMismatch("实际 PNG 品类与本次设计不符")
     retained = visual.get("retained")
     if not isinstance(retained, dict) or set(retained) != set(rule["mustKeep"]) or not all(map(nonempty, retained.values())):
         raise ValueError("须逐项记录画面如何满足本组剧情约束")

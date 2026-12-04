@@ -615,10 +615,13 @@ class Queue:
                 raise ValueError("请先用 group-inputs 回读本轮造型组，再编写人物提示词")
             return artwork.artwork_prompt(self, project, group["inputId"], design, asset,
                                           costume_review=costume_review, structured=structured)
-        prompt = render_prompt(inputs["projectBrief"], item, design)
+        collective = self.environment == "test" and human and artwork.ensemble.applies([item], costume_review)
+        prompt = render_prompt(inputs["projectBrief"], item, design, group_portrait=collective)
         if human and self.environment == "test":
             direction, review = artwork.check_costume(costume_review, self.workdir(project).parent, run, [item], inputs["projectBrief"])
             prompt += "\n" + direction
+            if collective:
+                artwork.ensemble.check_layout(prompt.partition("\n本组转绘设计\n")[2])
             record = {"runId": run, "assetId": asset, "costumeReview": review, "prompt": prompt}
             write_record(path.parent / "prompts" / (artwork.digest_record(record) + ".json"), record)
         return {"prompt": prompt, "generationId": None} if structured else prompt

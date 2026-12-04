@@ -1,3 +1,9 @@
+if __package__:
+    from . import repaint_group_portrait as ensemble
+else:
+    import repaint_group_portrait as ensemble
+
+
 def select_source(row):
     """Return the original image URL or the reason this asset is skipped."""
     for field, reason in (("primaryImage", "未定妆"), ("sourceImage", "缺少原图")):
@@ -59,11 +65,11 @@ def format_fields(fields):
     return "\n".join(lines)
 
 
-def render_prompt(brief, item, design):
-    return render_group_prompt(brief, [item], design)
+def render_prompt(brief, item, design, *, group_portrait=False):
+    return render_group_prompt(brief, [item], design, group_portrait=group_portrait)
 
 
-def render_group_prompt(brief, members, design):
+def render_group_prompt(brief, members, design, *, group_portrait=False):
     if not design.strip():
         raise ValueError("缺少本组看过原图后的具体设计")
     kinds = {m["type"] for m in members}
@@ -80,6 +86,10 @@ def render_group_prompt(brief, members, design):
         "scene": "16:9 横向无人环境图，保留这场戏需要的空间与走位。",
         "prop": "中性背景，单件道具完整入画，清楚呈现结构、材质和使用方式。",
     }
+    layout = layouts[kinds.pop()]
+    if group_portrait:
+        ensemble.check_layout(design)
+        layout = ensemble.LAYOUT
     lines.extend(["全剧题材与背景用于把握气质和本地化细节，具体地点、剧情状态与造型按本项设计。",
-                  "本组转绘设计", design.strip(), layouts[kinds.pop()], "画面无额外题字、姓名或编号。"])
+                  "本组转绘设计", design.strip(), layout, "画面无额外题字、姓名或编号。"])
     return "\n".join(lines)

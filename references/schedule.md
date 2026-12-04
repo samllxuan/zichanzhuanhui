@@ -260,5 +260,13 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 3. 从常规 `group-prompt` 或 `render-prompt` 获取有效提示词。首次成功发号同时保存 `source-requirement.json`。后续 `group-inputs` 的 `confirmedCostume` 显示同一输入的实际裁定。重新打开专窗无需重复归档。按本轮派单及同一编号验收。
 
 - 每次 `group-prompt` 或本轮的 `render-prompt` 都使用当前 `--costume-review`。常见衣件会从实际穿搭推定。遇到剧情特有的服装，由执行窗口按来源定名，在当前穿搭与成图观察中用同一品类名说明可见结构。也可在 `designedCategory` 登记本稿品类，`outfit` 写唯一的完整穿搭。设计文本写人物、风格和构图。收到退回先用 `redraw-group` 保存理由，起草新的服饰设计。已退回的图和提示词保留在本地历史。使用 `--json` 返回的最终文本和本次编号实际生成。
-- 用 `record-generation` 绑定本次 PNG。打开全身三面，在 `--face-review` 中增补 `costumeVisual`。填写 `category`、`front`、`side`、`back`，用可见结构描述品类。`retained` 以每项必留特征为键，记下画面依据。按原帧改款时再填 `axis`、`observedShape`、`difference`，记录在同一景别能看清的真实变化。颜色或装饰变化不足以认定结构已改。`keep` 另填 `sourceCostumePreserved: true` 并从画面确认穿戴状态。按文字设计时记录查证结果，验收实际品类及剧情要求。
+- 用 `record-generation` 绑定本次 PNG。单人打开全身三面，在 `--face-review` 中增补 `costumeVisual`。填写 `category`、`front`、`side`、`back`，用可见结构描述品类。`retained` 以每项必留特征为键，记下画面依据。按原帧改款时再填 `axis`、`observedShape`、`difference`，记录在同一景别能看清的真实变化。颜色或装饰变化不足以认定结构已改。`keep` 另填 `sourceCostumePreserved: true` 并从画面确认穿戴状态。按文字设计时记录查证结果，验收实际品类及剧情要求。
 - 续跑使用当前组的取材快照、生成编号、绑定的 PNG 摘要与原正脸，重新读待传项。对已有线上回执使用原轮次核验。已有测试样本显式登记的约束继续适用。正式服轮次沿用既有版本。
+
+
+### 测试服群像出图与验收
+
+- `group-inputs` 对已识别的群像显示 `layout=groupPortrait`。平台的角色子字段 `character.subjectKind` 区分 group 和 individual。同一演员跨集关联的多个资产仍可交付单人设定图。缺字段时查名称、简介和原帧；若从原帧判明群体是资产主体，在已有服饰预检填 `subjectKind: "group"`、`subjectEvidence`。主体矛盾时核对分组。
+- 设计文件写整群人在同一白底画面里的相互位置、动作、身份和穿着。各人自然朝向可以不同，每人入画一次。执行窗口将队列生成的完整提示词原样发给图像服务。群像的设计和服饰预检都不能沿用单人模板中的头像区、分栏或旋转展示。群像不套用单人正脸；若有剧情指定的成员，由窗口核对其辨识特征。
+- 启用服饰品类的轮次保留来源裁定。群体穿搭不同且须分别核对时，在 `--costume-review` 的 `cohorts` 中以角色分工为键，为每项填 `category`、`outfit`；总 `outfit` 按相同顺序写成「分工：穿搭；分工：穿搭」。原帧同时包含不同衣件时，用逐成员的 `sourceAssessment` 说明哪些限定适用于整体，哪些只属于其中一类人。
+- 打开本次 PNG，在原有 `--face-review` 中填写 `groupVisual` 的 `peopleCount`、`singleFrame`、`eachPersonOnce` 和 `composition`，记录实际人数、重复情况与相互位置。多视图、独立头像区或重复人像须重绘。服饰品类验收在 `costumeVisual.ensemble` 记录同框可见结构；若设计使用 `cohorts`，在 `costumeVisual.cohorts` 中用同样的分工逐项记录实际品类和可见穿搭。沿用本稿的生成编号、PNG 摘要和派单回读。
