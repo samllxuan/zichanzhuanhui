@@ -1,4 +1,4 @@
-"""Validate the execution window's wardrobe comparison before issuing a test prompt."""
+"""Validate the execution window's wardrobe comparison before issuing a prompt."""
 import hashlib
 
 # Compare shape and construction at the same framing, independently of colour or trim.
@@ -15,7 +15,7 @@ STRUCTURE = {
 
 def check_costume(review, project_dir, scope, members, brief):
     if not isinstance(review, dict):
-        raise ValueError("测试服人形角色出图前须提供 --costume-review，先核对本组原片与服饰设计")
+        raise ValueError("人形角色出图前须提供 --costume-review，先核对本组原片与服饰设计")
     if (review.get("projectId") != project_dir.name or review.get("scopeId") != scope
             or review.get("assetId") not in {member["assetId"] for member in members}):
         raise ValueError("服饰检查与当前项目、取材编号或所选参考成员不符")

@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import io
 import json
 import os
@@ -80,6 +81,132 @@ class AssignedWorkerTests(unittest.TestCase):
 
     def capture(self):
         self.run_command("capture-dispatch", self.project, self.seed, scoped=False)
+
+    def start_new_window(self):
+        worker, scheduler = str(uuid4()), str(uuid4())
+        owner = dict(self.owner, schedulerThreadId=scheduler, slotReserved=True, reservationId="slot",
+                     authorizationThreadId=str(uuid4()), authorizationTurnId=str(uuid4()),
+                     authorizationUserItemId=str(uuid4()))
+        del owner["threadId"]
+        write_record(self.assignment.folder / "dispatch.json", owner)
+        rpc = MagicMock()
+        def call(method, params):
+            if method == "thread/start":
+                return {"thread": {"id": worker, "projectId": "workspace"}, "cwd": str(self.root),
+                        "model": repaint_worker.MODEL, "reasoningEffort": "high", "approvalPolicy": "on-request",
+                        "approvalsReviewer": "auto_review"}
+            if method == "thread/name/set":
+                return {}
+            self.assertEqual(method, "turn/start")
+            self.assertIn("record-generation", params["input"][0]["text"])
+            return {"turn": {"id": "isolated-turn"}}
+        rpc.call.side_effect = call
+        rpc.wait.return_value = "completed"
+        with patch.dict(os.environ, CODEX_THREAD_ID=scheduler), patch.object(repaint_worker, "project_at", return_value="workspace"), \
+                patch.object(repaint_worker, "original_message", return_value="测试授权"):
+            result = repaint_worker.run_worker(repaint_queue.Queue(self.credentials.return_value), self.assignment,
+                                               self.root.resolve(), rpc)
+        self.assertEqual(result["threadId"], worker)
+        self.enterContext(patch.dict(os.environ, CODEX_THREAD_ID=worker))
+
+    def test_assigned_character_redraw_to_verified_primary(self):
+        settings = self.root / "runs" / ".dispatch" / "scheduler.json"
+        write_record(settings, {"environment": "prod", "artworkVersion": 2})
+        for item in self.api.task["items"]:
+            item["type"] = "character"
+        for row in self.api.items.values():
+            row.update(type="character", character={"age": "青年"})
+        self.capture()
+        write_record(settings, {"environment": "prod", "artworkVersion": 1})
+        self.capture()
+        self.assertEqual(self.assignment.snapshot()["artworkVersion"], 2)
+        self.start_new_window()
+        work = self.assignment.folder
+        plan = work / "plan.json"
+        write_record(plan, {"environment": "prod", "projectId": self.project, "runId": self.seed,
+                            "groups": [{"assetIds": ["A", "B"]}]})
+        self.run_command("prepare-links", self.project, plan, "--repaint")
+        with patch("sys.stdin") as stdin, patch("scripts.repaint_approval.wait_for_release", return_value="terminal-closed"):
+            stdin.isatty.return_value = True
+            self.run_command("start", self.project, self.next_run)
+        faces = work.parents[1] / "pre-dispatch" / "artwork" / "faces"
+        write_record(faces / "cast.json", {"environment": "prod", "projectId": self.project,
+                     "assetPersonIds": {"A": "actor", "B": "actor"}, "castingRoles": {"actor": "lead"}, "portraits": {}})
+        inventory = self.run_command("cast-inventory", self.project)
+        self.assertEqual(inventory["environment"], "prod")
+        group, = self.run_command("group-inputs", self.project)["items"]
+        key = group["inputId"]
+        image = work / "result.png"
+        Image.new("RGB", (32, 24), "navy").save(image)
+        original = image.read_bytes()
+        library = MagicMock(bucket="test", prefix="people/")
+        library.catalog.return_value = {"bucket": "test", "prefix": "people/", "objects": {
+            "people/actor.png": {"category": "people", "etag": "version", "bytes": len(original)}}}
+        library.fetch.return_value = image
+        with patch.object(repaint_queue.artwork.casting, "FaceLibrary", return_value=library):
+            page = self.run_command("face-options", self.project, key, "--category", "people")
+            choice = self.run_command("face-choice", self.project, key, "--catalog-id", page["catalogId"],
+                                      "--reason", "已比对该角色的气质与原帧", "--key", "people/actor.png")
+        self.assertEqual(choice["sourceSha256"], hashlib.sha256(original).hexdigest())
+        costume, design, review = (work / name for name in ("costume.json", "design.txt", "review.json"))
+        design.write_text("初稿", encoding="utf8")
+        write_record(costume, {"projectId": self.project, "assetId": "A", "scopeId": key, "source": "description",
+                              "evidence": "角色简介", "lookupResult": "邻镜也未拍到衣着",
+                              "constraints": "通勤场景", "outfit": "短外套配长裤"})
+        args = ["group-prompt", self.project, key, design, "--costume-review", costume, "--json"]
+        first = self.run_command(*args)["generationId"]
+        self.run_command("record-generation", self.project, key, first, image)
+        Image.new("RGB", (32, 24), "brown").save(image)
+        with self.assertRaisesRegex(ValueError, "其他 PNG"):
+            self.run_command("record-generation", self.project, key, first, image)
+        design.write_text("重绘，外套敞开可见衬衫", encoding="utf8")
+        final = self.run_command(*args)["generationId"]
+        self.assertNotEqual(first, final)
+        with self.assertRaisesRegex(ValueError, "其他 PNG"):
+            self.run_command("record-generation", self.project, key, first, image)
+        binding = self.run_command("record-generation", self.project, key, final, image)
+        portrait = faces / "actor.png"
+        portrait.write_bytes(original)
+        cast = read_record(faces / "cast.json")
+        cast["portraits"]["actor"] = portrait.name
+        write_record(faces / "cast.json", cast)
+        face = dict(binding, personId="actor", portraitSha256=choice["sourceSha256"], sourceSha256=choice["sourceSha256"],
+                    decision="approved", observation="颧颊一致")
+        write_record(review, face)
+        accept = ["accept-group", self.project, key, image, "--face-review", review]
+        with self.assertRaisesRegex(ValueError, "服饰预检"):
+            self.run_command(*accept)
+        face["costumeObservation"] = "肩部及上胸可见短外套和内搭"
+        write_record(review, dict(face, generationId=first))
+        with self.assertRaisesRegex(ValueError, "摘要"):
+            self.run_command(*accept)
+        write_record(review, face)
+        with self.assertRaisesRegex(ValueError, "assigned-run"):
+            self.run_command(*accept, scoped=False)
+        scope = self.root / "runs" / self.project / "auto" / self.next_run / "scope.json"
+        write_record(scope, {"excludedAssetIds": ["B"]})
+        with self.assertRaisesRegex(ValueError, "范围"):
+            self.run_command(*accept)
+        scope.unlink()
+        accepted = self.run_command(*accept)
+        self.assertEqual(accepted["sha256"], binding["sha256"])
+        delivered = self.run_command("deliver-groups", self.project, self.next_run, "--image", "A=" + binding["sha256"])
+        self.assertTrue(delivered["delivered"][0]["done"])
+        self.assertTrue(self.run_command("verify-uploads", self.project, self.next_run)["complete"])
+        self.assertEqual(self.api.uploads, ["A"])
+
+    def test_unversioned_dispatch_keeps_legacy_after_rollout(self):
+        self.capture()
+        path = self.assignment.folder / "dispatch-inputs.json"
+        old = read_record(path)
+        old.pop("artworkVersion")
+        write_record(path, old)
+        write_record(self.root / "runs" / ".dispatch" / "scheduler.json", {"environment": "prod", "artworkVersion": 2})
+        self.capture()
+        self.assertEqual(read_record(path), old)
+        self.assertEqual(self.assignment.snapshot()["artworkVersion"], 1)
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            self.run_command("cast-inventory", self.project)
 
     def test_candidate_frame_evidence_matches_assigned_asset_and_source(self):
         self.capture()

@@ -121,7 +121,13 @@ class ArtworkTests(unittest.TestCase):
         person = self.cast["assetPersonIds"][group["memberIds"][0]]
         portrait = self.folder / "faces" / self.cast["portraits"][person]
         path = self.png.parent / (group["inputId"] + "-review.json")
-        write_record(path, {"inputId": group["inputId"], "sha256": hashlib.sha256(self.png.read_bytes()).hexdigest(),
+        trace = {}
+        if group.get("artworkVersion") == 2:
+            generation = artwork.artwork_prompt(self.q, "p", group["inputId"], "按组试装",
+                                                costume_review=self.costume(group), structured=True)["generationId"]
+            artwork.record_generation(self.q, "p", group["inputId"], generation, self.png)
+            trace = {"generationId": generation, "costumeObservation": "短夹克敞开，衬衫前襟在特写可见"}
+        write_record(path, {**trace, "inputId": group["inputId"], "sha256": hashlib.sha256(self.png.read_bytes()).hexdigest(),
                             "personId": person, "portraitSha256": hashlib.sha256(portrait.read_bytes()).hexdigest(),
                             "decision": "approved", "observation": "眼形和眉尾与已定正脸一致"})
         return path
@@ -558,9 +564,20 @@ class ArtworkTests(unittest.TestCase):
         self.assertFalse((self.folder / "prompts").exists())
         review = self.costume(group, "B")
         self.assertIn(review["visibleDifference"], self.q.group_prompt("p", "r", "B", "重绘", costume_review=review))
-        saved, = (self.folder / "prompts" / key).glob("*.json")
+        saved, = (self.folder / "prompts" / key).glob("?" * 64 + ".json")
         frame = self.q.workdir("p").parent / review["frameFile"]
         self.assertEqual(json.loads(saved.read_text())["costumeReview"], dict(review, frameSha256=hashlib.sha256(frame.read_bytes()).hexdigest()))
+
+    def test_existing_test_preparation_keeps_old_acceptance_contract(self):
+        self.prepare()
+        latest = self.folder.parent / "latest.json"
+        receipt = json.loads(latest.read_text())
+        receipt.pop("artworkVersion")
+        write_record(latest, receipt)
+        legacy = self.prepare()[0]
+        self.assertNotIn("artworkVersion", legacy)
+        accepted = self.accept(legacy)
+        self.assertNotIn("generationId", accepted["faceReview"])
 
     def test_props_are_grouped_prompted_accepted_and_delivered_without_costume_review(self):
         for item in self.q.items.values():

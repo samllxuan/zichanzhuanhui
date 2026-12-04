@@ -8,9 +8,11 @@ import tempfile
 from pathlib import Path
 
 if __package__:
+    from .repaint_cleanup import casting_cache_root
     from . import repaint_artwork as art
     from .repaint_face_library import FaceLibrary
 else:
+    from repaint_cleanup import casting_cache_root
     import repaint_artwork as art
     from repaint_face_library import FaceLibrary
 
@@ -24,13 +26,13 @@ def human(snapshot):
 
 
 def appearances(queue, project):
-    if queue.environment != "test":
-        raise ValueError("仅在测试环境盘点选角")
+    if queue.environment != "test" and getattr(queue, "assigned_artwork_version", None) != 2:
+        raise ValueError("素材库需要测试环境或已启用选角的正式派单")
     art.check_access(queue, project)
     faces = art.artwork_folder(queue, project) / "faces"
     cast = art.read_record(faces / "cast.json")
-    if (cast.get("environment"), cast.get("projectId")) != ("test", project):
-        raise ValueError("人物表不属于当前测试项目")
+    if (cast.get("environment"), cast.get("projectId")) != (queue.environment, project):
+        raise ValueError("人物表不属于当前项目或环境")
     people, unmapped = {}, []
     task = queue.detail(project)
     dispatched = {asset for item in task.get("items", []) for asset in art.member_ids(item["memberIds"])}
@@ -56,7 +58,7 @@ def appearances(queue, project):
         entry["names"] = sorted(entry["names"])
         entry["episodes"] = sorted(entry["episodes"])
         entry["episodeCount"] = len(entry["episodes"])
-    result = {"projectId": project, "environment": "test", "runId": task.get("runId"), "people": people, "unmapped": unmapped,
+    result = {"projectId": project, "environment": queue.environment, "runId": task.get("runId"), "people": people, "unmapped": unmapped,
               "mappingDigest": art.digest_record(cast["assetPersonIds"])}
     art.write_record(faces / "appearances.json", result)
     return result
@@ -64,8 +66,8 @@ def appearances(queue, project):
 
 def cast_info(faces, snapshot):
     cast = art.read_record(faces / "cast.json")
-    if (cast.get("environment"), cast.get("projectId")) != ("test", snapshot["projectId"]):
-        raise ValueError("人物表不属于当前测试项目")
+    if (cast.get("environment"), cast.get("projectId")) != (snapshot["environment"], snapshot["projectId"]):
+        raise ValueError("人物表不属于当前项目或环境")
     people = {cast["assetPersonIds"].get(m["assetId"]) for m in snapshot["members"]}
     if len(people) != 1 or not all(isinstance(p, str) and p.strip() for p in people):
         raise ValueError("先按全剧人物表核对本组成员的 personId")
@@ -77,7 +79,7 @@ def cast_info(faces, snapshot):
             raise ValueError("本剧已登记的正脸文件缺失或超出项目")
         portrait = path
     role = cast.get("castingRoles", {}).get(person)
-    if portrait and "castingRoles" not in cast:
+    if portrait and "castingRoles" not in cast and art.artwork_version(snapshot) == 1:
         return person, "existing", portrait
     counts = faces / "appearances.json"
     lead = any((m.get("character") or {}).get("leadRole") == "lead" for m in snapshot["members"])
@@ -88,13 +90,20 @@ def cast_info(faces, snapshot):
         lead = lead or inventory["people"].get(person, {}).get("platformLead", False)
     if lead:
         role = "lead"
-    if portrait and not decisions(faces).get(person):
+    if not decisions(faces).get(person):
         # A resumed production can add classification after its portraits were already approved.
-        digest = hashlib.sha256(portrait.read_bytes()).hexdigest()
+        digest = hashlib.sha256(portrait.read_bytes()).hexdigest() if portrait else None
+        prior = set()
         for path in (faces.parent / "approvals").glob("*.json"):
             old = art.read_record(path).get("faceReview") or {}
-            if (old.get("personId"), old.get("portraitSha256"), old.get("decision")) == (person, digest, "approved"):
-                return person, "existing", portrait
+            if old.get("personId") == person and old.get("decision") == "approved" and old.get("portraitSha256"):
+                prior.add(old["portraitSha256"])
+        if prior:
+            if digest not in prior:
+                raise ValueError("已有人物正脸验收记录，请恢复已验收正脸后续跑")
+            return person, "existing", portrait
+        if portrait and "castingRoles" not in cast:
+            return person, "existing", portrait
     if role not in ("lead", "recurring", "minor"):
         raise ValueError("先在 castingRoles 登记本剧人物定位 lead、recurring 或 minor")
     return person, role, portrait
@@ -156,22 +165,20 @@ def check_review(faces, snapshot, review, *, pin=False):
 
 
 def context(queue, project, input_id):
-    if queue.environment != "test":
-        raise ValueError("素材库选角只用于测试环境")
+    if queue.environment != "test" and getattr(queue, "assigned_artwork_version", None) != 2:
+        raise ValueError("素材库需要测试环境或已启用选角的正式派单")
     art.check_access(queue, project)
-    _, groups = art.verified_plan(queue, project)
+    plan, groups = art.verified_plan(queue, project)
     snapshot = art.load_input(queue, project, input_id)
     if not human(snapshot) or art.member_ids(snapshot["members"]) not in groups:
         raise ValueError("选角需要当前已核验的人形造型组")
+    detail = queue.request("/projects/" + project)
+    art.validate_input(queue, project, snapshot, detail, brief=art.preparation_brief(queue, project, detail, plan))
     faces = art.artwork_folder(queue, project) / "faces"
     person, role, _ = cast_info(faces, snapshot)
     if role not in ("lead", "recurring"):
         raise ValueError("此人物沿用已定正脸或普通配角流程")
     return faces, snapshot, person
-
-
-def search_paths(faces, person):
-    return faces / "searches" / art.digest_record(person)
 
 
 def options(queue, project, input_id, *, category=None, page=1, refresh=False):
@@ -184,7 +191,8 @@ def options(queue, project, input_id, *, category=None, page=1, refresh=False):
         selected = reference(faces, bound) if bound["source"] == "library" else None
         return {"personId": person, "choice": bound, "referenceImage": str(selected) if selected else None}
     lib = FaceLibrary(queue.runs_dir / "七牛素材库配置.env")
-    directory = search_paths(faces, person)
+    cache_root = casting_cache_root(faces, snapshot.get("artworkScope"))
+    directory = cache_root / "searches" / art.digest_record(person)
     index = directory / "index.json"
     if refresh or not index.exists():
         catalog = lib.catalog()
@@ -207,7 +215,7 @@ def options(queue, project, input_id, *, category=None, page=1, refresh=False):
     if not 1 <= page <= pages:
         raise ValueError("候选目录或页码不存在")
     keys = keys[(page - 1) * PAGE_SIZE:page * PAGE_SIZE]
-    cache = faces / "library-cache"
+    cache = cache_root / "library-cache"
     with ThreadPoolExecutor(max_workers=4) as pool:
         files = list(pool.map(lambda k: lib.fetch(k, objects[k], cache), keys))
     from PIL import Image, ImageDraw, ImageOps
@@ -240,7 +248,8 @@ def choose(queue, project, input_id, *, key, categories, reason, catalog_id):
     faces, snapshot, person = context(queue, project, input_id)
     if not reason.strip():
         raise ValueError("请记录基于候选原图和剧情的选角依据")
-    directory = search_paths(faces, person)
+    cache_root = casting_cache_root(faces, snapshot.get("artworkScope"))
+    directory = cache_root / "searches" / art.digest_record(person)
     catalog = art.read_record(directory / "index.json")
     if catalog_id != art.digest_record(catalog):
         raise ValueError("候选目录版本已变化，请重新查看")
@@ -256,7 +265,7 @@ def choose(queue, project, input_id, *, key, categories, reason, catalog_id):
         if not entry or not any(key in art.read_record(p)["keys"] for p in
                                 (viewed / art.digest_record(entry["category"])).glob("*.json")):
             raise ValueError("先查看包含该库图的候选页")
-        data = lib.fetch(key, entry, faces / "library-cache").read_bytes()
+        data = lib.fetch(key, entry, cache_root / "library-cache").read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         from PIL import Image
         with Image.open(io.BytesIO(data)) as image:

@@ -1,5 +1,6 @@
 """Prepare and approve group artwork independently of a platform delivery run."""
 import hashlib
+from contextlib import nullcontext
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from urllib.parse import quote
 import requests
 
 if __package__:
+    from .repaint_settings import artwork_version
     from . import repaint_casting as casting
     from .repaint_costume import check_costume
     from .check_scene_ratio import check_scene_header
@@ -22,6 +24,7 @@ if __package__:
     from .repaint_links import check_phase, intake_sources, plan_groups
     from .repaint_lock import acquire
 else:
+    from repaint_settings import artwork_version
     import repaint_casting as casting
     from repaint_costume import check_costume
     from check_scene_ratio import check_scene_header
@@ -82,7 +85,9 @@ def check_face_review(folder, snapshot, approval):
     if (Path(ref).is_absolute() or not portrait.is_relative_to(faces.resolve()) or not portrait.is_file()
             or hashlib.sha256(portrait.read_bytes()).hexdigest() != review.get("portraitSha256")):
         raise ValueError("验收使用的正脸与该人物当前定脸不一致")
-    if snapshot["environment"] == "test":
+    if artwork_version(snapshot) == 2:
+        check_generation(folder, approval)
+    if snapshot["environment"] == "test" or artwork_version(snapshot) == 2:
         casting.check_review(faces, snapshot, review)
 
 
@@ -157,6 +162,7 @@ def begin_preparation(queue, project):
                     and prior.get("environment") == queue.environment
                     and not (receipt.get("boundRunId") and receipt.get("preparationId") == prior.get("preparationId")))
         scope["preparationId"] = (prior.get("preparationId") if reusable else None) or str(uuid.uuid4())
+        scope["artworkVersion"] = artwork_version(prior) if reusable else (2 if queue.environment == "test" else 1)
         # Even a failure in the subsequent paginated read must leave the project
         # registered. A partial inventory must never authorize a dispatch.
         if scope["preparationId"] != prior.get("preparationId"):
@@ -337,7 +343,7 @@ def read_group_input(queue, path, retry_reads):
     return queue.request(path)
 
 
-def group_snapshot(queue, project, ids, brief, *, retry_reads=False):
+def group_snapshot(queue, project, ids, brief, *, retry_reads=False, plan=None):
     members, sources = [], {}
     group_ids = set()
     route = "/projects/" + quote(project, safe="") + "/assets/"
@@ -358,8 +364,16 @@ def group_snapshot(queue, project, ids, brief, *, retry_reads=False):
         members.append(member)
     if len(group_ids) != 1 or len({m["type"] for m in members}) != 1:
         raise ValueError("成员的组号或资产类型不一致")
-    return {"projectId": project, "environment": queue.environment, "linkGroupId": group_ids.pop(),
-            "projectBrief": brief, "members": members}, sources
+    if plan is None:
+        plan, _ = verified_plan(queue, project)
+    snapshot = {"projectId": project, "environment": queue.environment, "linkGroupId": group_ids.pop(),
+                "projectBrief": brief, "members": members}
+    version = artwork_version(plan)
+    if getattr(queue, "assigned_artwork_version", version) != version:
+        raise ValueError("分组规则版本与原始派单不一致")
+    if version == 2:
+        snapshot.update(artworkVersion=version, artworkScope=plan.get("preparationId") or plan.get("afterRunId") or "initial")
+    return snapshot, sources
 
 
 def preparation_brief(queue, project, detail, plan):
@@ -387,7 +401,7 @@ def group_inputs(queue, project, *, retry_reads=False):
         groups = [ids for ids in groups if required.intersection(ids)]
     for ids in groups:
         try:
-            snapshot, urls = group_snapshot(queue, project, ids, brief, retry_reads=retry_reads)
+            snapshot, urls = group_snapshot(queue, project, ids, brief, retry_reads=retry_reads, plan=plan)
         except ValueError as exc:
             skipped.append({"memberIds": ids, "reason": str(exc)})
             continue
@@ -395,7 +409,7 @@ def group_inputs(queue, project, *, retry_reads=False):
         write_record(folder / "inputs" / (input_id + ".json"), snapshot)
         items.append(dict(snapshot, inputId=input_id, memberIds=ids, sourceUrls=urls,
                           acceptedImage=approved_image(folder, ids, input_id)))
-        if queue.environment == "test" and casting.human(snapshot):
+        if (queue.environment == "test" or artwork_version(snapshot) == 2) and casting.human(snapshot):
             try:
                 person, choice, portrait = casting.casting_state(folder / "faces", snapshot)
                 items[-1]["casting"] = {"personId": person, "choice": choice, "hasPortrait": bool(portrait)}
@@ -419,6 +433,8 @@ def load_input(queue, project, key):
 def validate_input(queue, project, snapshot, detail, *, brief=None):
     if detail.get("projectId") != project:
         raise ValueError("平台返回了其他项目")
+    if hasattr(queue, "check_group_scope"):
+        queue.check_group_scope(snapshot)
     ids = member_ids(snapshot["members"])
     folder = artwork_folder(queue, project).parent
     for path in (folder / "latest.json", folder / "plan.json"):
@@ -430,9 +446,15 @@ def validate_input(queue, project, snapshot, detail, *, brief=None):
     return sources
 
 
-def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume_review=None):
+def check_production_workflow(queue, record):
+    if queue.environment == "prod" and artwork_version(record) == 2 and getattr(queue, "assigned_artwork_version", None) != 2:
+        raise ValueError("新版正式转绘须由本轮 --assigned-run 执行窗口操作")
+
+
+def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume_review=None, structured=False):
     check_access(queue, project)
     plan, _ = verified_plan(queue, project)
+    check_production_workflow(queue, plan)
     snapshot = load_input(queue, project, key)
     detail = queue.request("/projects/" + quote(project, safe=""))
     validate_input(queue, project, snapshot, detail, brief=preparation_brief(queue, project, detail, plan))
@@ -442,20 +464,87 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
         raise ValueError("选用的参考资产不在该组")
     prompt = render_group_prompt(snapshot["projectBrief"], selected, design)
     extra = {}
-    if queue.environment == "test" and casting.human(snapshot):
+    if (queue.environment == "test" or artwork_version(snapshot) == 2) and casting.human(snapshot):
         direction, review = check_costume(costume_review, queue.workdir(project).parent, key, selected, snapshot["projectBrief"])
         prompt += "\n" + direction
         extra["costumeReview"] = review
         face = casting.prompt_reference(artwork_folder(queue, project) / "faces", snapshot)
         if face:
             extra["faceReference"] = str(face)
+            if artwork_version(snapshot) == 2:
+                extra["faceReferenceSha256"] = hashlib.sha256(face.read_bytes()).hexdigest()
             prompt += f"\n人物面部参考图（作为图像输入附上）：{face}\n沿用参考图的面孔，按本组剧情设计妆发服饰。"
     record = {"inputId": key, "referenceAssetId": selected[0]["assetId"] if len(selected) == 1 else None,
               "referenceAssetIds": member_ids(selected), **extra, "prompt": prompt}
+    traced = artwork_version(snapshot) == 2 and casting.human(snapshot)
+    if traced:
+        record["attemptId"] = uuid.uuid4().hex
     digest = digest_record(record if extra.get("costumeReview") else prompt)
-    path = artwork_folder(queue, project) / "prompts" / key / (digest + ".json")
+    folder = artwork_folder(queue, project)
+    path = folder / "prompts" / key / (digest + ".json")
     write_record(path, record)
-    return prompt
+    if traced:
+        with (path.parent / "generation.lock").open("a+b") as lock:
+            acquire(lock)
+            write_record(path.parent / "current-generation.json", {"generationId": digest})
+    return {"prompt": prompt, "generationId": digest if traced else None} if structured else prompt
+
+
+def generation_record(folder, key, generation, *, current):
+    if not isinstance(generation, str) or not re.fullmatch("[0-9a-f]{64}", generation):
+        raise ValueError("须提供本次出图的 generationId")
+    directory = folder / "prompts" / key
+    if current and read_record(directory / "current-generation.json").get("generationId") != generation:
+        raise ValueError("已生成新的提示词，请使用本次初稿或重绘的 generationId")
+    record = read_record(directory / (generation + ".json"))
+    if (digest_record(record) != generation or record.get("inputId") != key or
+            not record.get("costumeReview") or not record.get("attemptId")):
+        raise ValueError("生成记录与本组提示词或服饰预检不符")
+    return directory / (generation + ".output.json"), record
+
+
+def record_generation(queue, project, key, generation, file):
+    check_access(queue, project)
+    snapshot = load_input(queue, project, key)
+    plan, _ = verified_plan(queue, project)
+    check_production_workflow(queue, plan)
+    detail = queue.request("/projects/" + quote(project, safe=""))
+    validate_input(queue, project, snapshot, detail, brief=preparation_brief(queue, project, detail, plan))
+    if artwork_version(snapshot) != 2 or not casting.human(snapshot):
+        raise ValueError("本组没有逐次服饰预检")
+    folder = artwork_folder(queue, project)
+    with file.open("rb") as source:
+        data = source.read(MAX_BYTES + 1)
+    if content_type(data) != "image/png":
+        raise ValueError("生成结果须为 PNG")
+    result = {"inputId": key, "generationId": generation, "sha256": hashlib.sha256(data).hexdigest()}
+    directory = folder / "prompts" / key
+    if not directory.is_dir():
+        raise ValueError("请先生成并核对本组提示词")
+    with (directory / "generation.lock").open("a+b") as lock:
+        acquire(lock)
+        path, _ = generation_record(folder, key, generation, current=False)
+        if path.is_file():
+            if read_record(path) != result:
+                raise ValueError("这次生成已绑定其他 PNG，重绘须重新取得提示词")
+            return result
+        write_record(path, result)
+    return result
+
+
+def check_generation(folder, approval, *, current=False):
+    review = approval["faceReview"]
+    observation = review.get("costumeObservation")
+    if not isinstance(observation, str) or not observation.strip():
+        raise ValueError("须记录本次 PNG 与服饰预检相符的实际可见特征")
+    key, generation = approval["inputId"], review.get("generationId")
+    path, record = generation_record(folder, key, generation, current=current)
+    reference = record.get("faceReferenceSha256")
+    if reference and reference not in (review.get("sourceSha256"), review.get("portraitSha256")):
+        raise ValueError("本次生成使用的参考脸与验收记录的 sourceSha256 或 portraitSha256 不一致")
+    expected = {"inputId": key, "generationId": generation, "sha256": approval["sha256"]}
+    if not path.is_file() or read_record(path) != expected:
+        raise ValueError("PNG 未与本次生成绑定或摘要已变化")
 
 
 def save_approval(queue, project, approval, snapshot):
@@ -464,9 +553,15 @@ def save_approval(queue, project, approval, snapshot):
     path = folder / "approvals" / (digest_record(ids) + ".json")
 
     def record_approval():
-        if queue.environment == "test" and casting.human(snapshot):
-            casting.check_review(folder / "faces", snapshot, approval["faceReview"], pin=True)
-        write_record(path, approval)
+        human = casting.human(snapshot)
+        traced = human and artwork_version(snapshot) == 2
+        with ((folder / "prompts" / approval["inputId"] / "generation.lock").open("a+b") if traced else nullcontext()) as lock:
+            if traced:
+                acquire(lock)
+                check_generation(folder, approval, current=True)
+            if human and (queue.environment == "test" or traced):
+                casting.check_review(folder / "faces", snapshot, approval["faceReview"], pin=True)
+            write_record(path, approval)
 
     # Order the local acceptance against start binding the dispatch. Release the
     # plan lock before taking the upload lock, which also guards reconciliation.
@@ -506,6 +601,7 @@ def save_approval(queue, project, approval, snapshot):
 def accept_artwork(queue, project, key, file, face_review=None, *, deliver_ready=True):
     check_access(queue, project)
     plan, _ = verified_plan(queue, project)
+    check_production_workflow(queue, plan)
     snapshot = load_input(queue, project, key)
     detail = queue.request("/projects/" + quote(project, safe=""))
     validate_input(queue, project, snapshot, detail, brief=preparation_brief(queue, project, detail, plan))
@@ -582,12 +678,14 @@ def check_artwork_upload(queue, project, task, item, file, digest):
     file = file.resolve()
     archived = queue.workdir(project, task["runId"]) / "pre-dispatch-links.json"
     accepted_file = file.is_relative_to((folder / "accepted").resolve())
-    if not accepted_file and not (preparing_dispatch(queue, project) and archived.is_file()):
+    bound = read_record(archived) if archived.is_file() else {}
+    check_production_workflow(queue, bound)
+    if not accepted_file and not ((preparing_dispatch(queue, project) or artwork_version(bound) == 2) and bound):
         return  # Ordinary run-specific uploads use their original checks.
     check_access(queue, project)
     ids = member_ids(item["memberIds"])
     if archived.is_file():
-        assigned = read_record(archived).get("dispatchedItems")
+        assigned = bound.get("dispatchedItems")
         if assigned is not None and assigned.get(item["assetId"]) != ids:
             raise ValueError("派单代表或成员与本轮首次绑定的清单不一致")
     record = folder / "approvals" / (digest_record(ids) + ".json")

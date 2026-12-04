@@ -109,6 +109,7 @@ def regroup(queue, project, plan, repaint):
             raise ValueError("归组方案含有本轮被排除的成员")
         if not state:
             actual = dispatch_items(task)
+            version = getattr(queue, "assigned_artwork_version", 2 if queue.environment == "test" else 1)
             if {a for ids in actual for a in ids} != members:
                 raise ValueError("归组方案必须与本轮全部待交付成员逐项一致")
             if any(not any(set(ids) <= set(target) for target in groups) for ids in actual):
@@ -126,6 +127,8 @@ def regroup(queue, project, plan, repaint):
                         raise ValueError("上轮准备仍待核销，请先核对轮次归属")
                 elif not intake.get("afterRunId") and "assetIds" in intake and set(intake["assetIds"]) != members:
                     raise ValueError("准备阶段的授权范围与当前派单不符")
+                elif queue.environment == "test" and intake.get("preparationId"):
+                    version = artwork.artwork_version(intake)
             original = {r["assetId"]: r for r in queue.assets(project, repaint_inputs=True)["items"]}
             if not members.issubset(original):
                 raise ValueError("当前派单中有缺少可用原图或主图的成员")
@@ -150,6 +153,7 @@ def regroup(queue, project, plan, repaint):
             path = run_folder / "pending-link-plan.json"
             write_record(path, plan)
             state = {"key": key, "seed": seed, "projectId": project, "environment": queue.environment,
+                     "artworkVersion": version,
                      "runId": seed, "planPath": str(path), "repaint": repaint, "snapshots": snapshots}
             write_record(journal, state)
         if state.get("batch") or task.get("runId") != state["runId"]:
@@ -239,9 +243,10 @@ def regroup(queue, project, plan, repaint):
                 raise ValueError("替换轮次已存在不同的执行范围")
             write_record(dest, replacement)
         receipt = {**plan, "preparationId": key, "boundRunId": state["runId"], "verified": True,
+                   "artworkVersion": state.get("artworkVersion", 1),
                    "verifiedGroupIds": group_ids}
         write_record(folder / "intake-scope.json", {"projectId": project, "environment": queue.environment,
-                     "preparationId": key, "assetIds": sorted(members),
+                     "preparationId": key, "artworkVersion": receipt["artworkVersion"], "assetIds": sorted(members),
                      "sourceVersions": {a: s["source"] for a, s in state["snapshots"].items()}})
         write_record(folder / "plan.json", plan)
         write_record(folder / "latest.json", receipt)

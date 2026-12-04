@@ -182,6 +182,12 @@ def prepare_links(queue, project, plan):
             intent["preparationId"] = scope["preparationId"]
         path = folder / "latest.json"
         previous = read_record(path) if path.exists() else {}
+        if scope.get("preparationId") and scope.get("afterRunId") == after_run:
+            intent["artworkVersion"] = scope.get("artworkVersion", 1)
+        elif previous and previous.get("afterRunId") == after_run:
+            intent["artworkVersion"] = previous.get("artworkVersion", 1)
+        else:
+            intent["artworkVersion"] = 2 if queue.environment == "test" else 1
         opening = {a: {"linkGroupId": state.group, "memberIds": sorted(state.members), "primaryVariantId": state.primary}
                    for a, state in before.items()}
         if (previous.get("opening") and previous.get("verified") is False and previous.get("groups") == intent["groups"]

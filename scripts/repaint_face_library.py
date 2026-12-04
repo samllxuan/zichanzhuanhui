@@ -7,10 +7,28 @@ from functools import wraps
 import tempfile
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
 import requests
+
+
+class TemporaryReadError(ValueError):
+    def __init__(self, response):
+        super().__init__(f"七牛读取暂不可用 HTTP {response.status_code}")
+        value = response.headers.get("Retry-After", "")
+        try:
+            self.delay = max(0, int(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            self.delay = 0
+
+
+def check_read_status(response):
+    if response.status_code == 429 or 500 <= response.status_code <= 599:
+        raise TemporaryReadError(response)
+    if response.status_code != 200:
+        raise ValueError(f"七牛读取失败 HTTP {response.status_code}")
 
 
 def retry_read(operation):
@@ -22,6 +40,10 @@ def retry_read(operation):
                 return operation(*args, **kwargs)
             except requests.exceptions.SSLError:
                 raise ValueError("素材库 HTTPS 证书校验失败") from None
+            except TemporaryReadError as exc:
+                if delay is None or exc.delay > 60:
+                    raise ValueError(f"{exc}，请保留该人物待选，{exc.delay:g} 秒后或下次续跑时复查") from None
+                time.sleep(max(delay, exc.delay))
             except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError):
                 if delay is None:
                     raise ValueError("素材库读取中断，已重试两次，请保留该人物待选") from None
@@ -47,7 +69,7 @@ class FaceLibrary:
                 config[key.strip()] = value.strip().strip("\"'")
         fields = ("QINIU_ACCESS_KEY", "QINIU_SECRET_KEY", "QINIU_BUCKET", "QINIU_PREFIX", "QINIU_DOWNLOAD_DOMAIN")
         if not all(config.get(key) for key in fields):
-            raise ValueError("测试素材库配置不完整")
+            raise ValueError("本环境七牛素材库配置不完整")
         self.ak, self.secret, self.bucket, self.prefix, self.domain = (config[k] for k in fields)
         self.domain = self.domain.rstrip("/")
         parts = urlsplit(self.domain)
@@ -72,8 +94,7 @@ class FaceLibrary:
             signature = self.sign(f"GET {path}\nHost: {host}\nContent-Type: {mime}\nX-Qiniu-Date: {date}\n\n")
             headers = {"Authorization": f"Qiniu {self.ak}:{signature}", "Content-Type": mime, "X-Qiniu-Date": date}
             with requests.get(f"https://{host}{path}", headers=headers, allow_redirects=False, timeout=(12, 60)) as r:
-                if r.status_code != 200:
-                    raise ValueError(f"七牛列举失败 HTTP {r.status_code}")
+                check_read_status(r)
                 page = r.json()
             for item in page["items"]:
                 key = item["key"]
@@ -107,8 +128,7 @@ class FaceLibrary:
         signed = url + "?e=" + str(int(time.time()) + 300)
         with requests.get(signed + "&token=" + self.ak + ":" + self.sign(signed),
                           stream=True, allow_redirects=False, timeout=(12, 60)) as r:
-            if r.status_code != 200:
-                raise ValueError(f"素材图读取失败 HTTP {r.status_code}，请复查该文件")
+            check_read_status(r)
             image = bytearray()
             for chunk in r.iter_content(128 * 1024):
                 image.extend(chunk)

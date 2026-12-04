@@ -10,6 +10,7 @@ import requests
 
 import test_repaint_artwork as fixture
 from scripts import repaint_artwork as art
+from scripts import repaint_cleanup
 from scripts.repaint_face_library import qiniu_etag
 
 
@@ -109,8 +110,9 @@ class CastingTests(unittest.TestCase):
     def test_failed_listing_or_failed_page_is_not_no_match(self):
         self.status = 503
         args = self.q, "p", self.first["inputId"]
-        with self.assertRaisesRegex(ValueError, "503"):
+        with patch("scripts.repaint_face_library.time.sleep") as wait, self.assertRaisesRegex(ValueError, "503"):
             art.casting.options(*args)
+        self.assertEqual(wait.call_count, 2)
         self.status = 200
         index = art.casting.options(*args)
         self.status = 404
@@ -119,6 +121,44 @@ class CastingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "完整查看"):
             self.choose(self.first, index, "--no-match", "--category", "local")
         self.assertFalse((self.faces / "casting.json").exists())
+
+    def test_429_retry_after_and_verified_round_cache_cleanup(self):
+        throttled = requests.Response()
+        throttled.status_code = 429
+        throttled.headers["Retry-After"] = "6"
+        def get(url, **kw):
+            if self.net.call_count == 1:
+                return throttled
+            return self.get(url, **kw)
+        throttled._content_consumed = True
+        self.net.side_effect = get
+        with patch("scripts.repaint_face_library.time.sleep") as wait:
+            page = self.browse(self.first)
+        wait.assert_called_once_with(6)
+        choice = self.choose(self.first, page, "--key", self.key)
+        saved = art.casting.reference(self.faces, choice)
+        cached = Path(page["candidates"][0]["file"])
+        self.q.dispatch("BA", "C")
+        work = self.q.workdir("p", "r").resolve()
+        self.q.dispatch_link_check("p", self.q.task)
+        # The readback and every representative's receipt must agree before cleaning this round.
+        self.assertTrue(repaint_cleanup.clean_run(self.q, work, True).get("skipped"))
+        self.assertTrue(cached.is_file())
+        self.q.task.update(status=2, done=2, total=2)
+        for row in self.q.task["items"]:
+            a = row["assetId"]
+            row.update(done=True, variantId="v1", currentVariantId="v1")
+            art.write_record(work / "upload-acks" / art.record_name(a),
+                             {"assetId": a, "receipt": {"assetId": a, "runId": "r", "done": True, "variantId": "v1"}})
+        other = repaint_cleanup.casting_cache_root(self.faces, "next") / "library-cache" / cached.name
+        other.parent.mkdir(parents=True)
+        other.write_bytes(self.original)
+        self.assertEqual(repaint_cleanup.clean_run(self.q, work, False)["files"], 2)
+        self.assertEqual(repaint_cleanup.clean_run(self.q, work, True)["files"], 2)
+        self.assertFalse(cached.exists())
+        self.assertFalse(Path(page["sheet"]).exists())
+        self.assertTrue(saved.is_file() and other.is_file())
+        self.assertIsNone(repaint_cleanup.clean_run(self.q, work, True))
 
     def test_verified_group_and_test_environment_required(self):
         (self.studio.folder.parent / "latest.json").unlink()
@@ -156,4 +196,19 @@ class CastingTests(unittest.TestCase):
         self.studio.cast["portraits"].pop("two")
         self.save_cast()
         self.assertIn("新配角", self.prompt(self.second, "新配角"))
+        self.net.assert_not_called()
+
+    def test_new_round_prefers_historical_approved_portrait(self):
+        cast = self.studio.cast
+        portrait = self.faces / "one.png"
+        digest = hashlib.sha256(portrait.read_bytes()).hexdigest()
+        art.write_record(self.faces.parent / "approvals" / "historical.json", {
+            "faceReview": {"personId": "one", "portraitSha256": digest, "decision": "approved"}})
+        self.assertEqual(art.casting.prompt_reference(self.faces, self.first), portrait.resolve())
+        with self.assertRaisesRegex(ValueError, "已定正脸"):
+            self.browse(self.first)
+        cast["portraits"].pop("one")
+        self.save_cast()
+        with self.assertRaisesRegex(ValueError, "恢复"):
+            self.browse(self.first)
         self.net.assert_not_called()

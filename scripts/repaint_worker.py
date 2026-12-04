@@ -255,6 +255,8 @@ def dispatch_message(assignment, record, task, rules, source, pending_plan=None)
         "读取当前工作区 SKILL.md、references/schedule.md 和 references/platform.md。"
         f"第一条队列命令为 {cli} assigned-task {project} {seed}。"
         f"后续队列命令统一以 {cli} --assigned-run {seed} 开头，用平台回读的生效轮次核对成员、范围、原图及主图版本。",
+        "按 assigned-task 返回的 artworkVersion 续跑。版本 2 的人形组由本窗口完成选角和服饰预检，"
+        "用 group-prompt --json 取得本次提示词，出图后立即 record-generation，按本张 PNG 记录服饰观察再验收。",
         f"本次派单记录位于 {assignment.folder}。核对原始及生效轮次已登记的范围与排除项。"
         "先看原图、描述和需要的分集邻镜，完成本地归组、关联写回与逐成员回读，取得生效轮次后再开工。"
         "在原窗口持锁，按已核验的组转绘。验收通过即归档，按本组真实代表和 PNG 摘要申请回传，"

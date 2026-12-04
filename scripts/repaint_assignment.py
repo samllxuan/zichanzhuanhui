@@ -7,11 +7,13 @@ from urllib.parse import quote
 from uuid import UUID
 
 if __package__:
+    from .repaint_settings import artwork_version
     from .repaint_artwork import digest_record
     from .repaint_cleanup import read_record
     from .repaint_delivery import check_scope, member_ids, write_record
     from .repaint_lock import acquire
 else:
+    from repaint_settings import artwork_version
     from repaint_artwork import digest_record
     from repaint_cleanup import read_record
     from repaint_delivery import check_scope, member_ids, write_record
@@ -35,7 +37,8 @@ def dispatch_settings(runs, environment):
             checked_id(source[key])
         if source.get("authorizationProposalTurnId"):
             checked_id(source["authorizationProposalTurnId"])
-    return {"environment": environment, "standingAuthorization": source, "handoff": config.get("handoff")}
+    return {"environment": environment, "standingAuthorization": source, "handoff": config.get("handoff"),
+            "artworkVersion": artwork_version(config)}
 
 
 def dispatch_context(runs, environment, project, run, effective=None):
@@ -109,6 +112,7 @@ class Assignment:
                             != (ids[a]["assetId"], ids[a].get("type"), ids[a].get("currentVariantId")) for a in ids):
                     raise ValueError("本轮已登记的成员、代表、类型或主图发生变化")
             else:
+                record["artworkVersion"] = dispatch_settings(self.runs, "prod")["artworkVersion"]
                 write_record(path, record)
         return {"projectId": self.project, "runId": self.seed, "members": len(ids), "path": str(path)}
 
@@ -143,7 +147,7 @@ class Assignment:
                 source["proposalTurnId"] = checked_id(dispatch["authorizationProposalTurnId"])
         except (KeyError, ValueError):
             source = None
-        return {**task, "authorizationSource": source}
+        return {**task, "authorizationSource": source, "artworkVersion": artwork_version(record)}
 
     def current_run(self):
         journal = self.folder.parents[1] / "pre-dispatch" / "pending-links.json"

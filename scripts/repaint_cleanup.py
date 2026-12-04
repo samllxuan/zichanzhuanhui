@@ -34,7 +34,45 @@ def children(directory, root):
         yield from (p for p in directory.iterdir() if local_path(p, root))
 
 
+def casting_cache_root(faces, scope):
+    if scope is None:
+        return faces
+    return faces / "round-cache" / hashlib.sha256(scope.encode()).hexdigest()
+
+
+def casting_cache_files(folder):
+    project = folder.parents[1]
+    prep = project / "pre-dispatch"
+    archive = folder / "pre-dispatch-links.json"
+    if not local_path(archive, project) or not archive.is_file():
+        return
+    plan = read_record(archive)
+    if (plan.get("verified"), plan.get("projectId"), plan.get("boundRunId")) != (True, project.name, folder.name):
+        return
+    scope = None
+    if plan.get("artworkVersion") == 2:
+        scope = plan.get("preparationId") or plan.get("afterRunId") or "initial"
+    else:
+        latest = prep / "latest.json"
+        intake = prep / "intake-scope.json"
+        if not local_path(latest, project) or not latest.is_file() or read_record(latest).get("boundRunId") != folder.name:
+            return
+        if intake.exists() and (not local_path(intake, project) or read_record(intake).get("preparationId") != plan.get("preparationId")):
+            return
+    cache = casting_cache_root(prep / "artwork" / "faces", scope)
+    for path in children(cache / "library-cache", project):
+        if re.fullmatch(r"[0-9a-f]{64}", path.name) and path.is_file():
+            yield path
+    for person in children(cache / "searches", project):
+        for catalog in children(person, project):
+            for category in children(catalog, project):
+                for page in children(category, project):
+                    if re.fullmatch(r"[0-9]+\.jpg", page.name) and page.is_file():
+                        yield page
+
+
 def media_files(folder):
+    yield from casting_cache_files(folder)
     for name in ("originals", "inputs"):
         for path in children(folder / name, folder):
             if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file():

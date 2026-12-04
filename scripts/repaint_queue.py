@@ -487,14 +487,17 @@ class Queue:
             result["linkCheck"] = links
         return result
 
-    def group_prompt(self, project, run, asset, design, *, costume_review=None):
+    def group_prompt(self, project, run, asset, design, *, costume_review=None, structured=False):
         if artwork.drawing_paused(self, project):
             raise ValueError("该项目的按组转绘已暂停")
-        if artwork.preparing_dispatch(self, project):
+        prepared = artwork.preparing_dispatch(self, project)
+        if prepared:
             task = self.detail(project)
             if task.get("runId") != run or task.get("status") not in (1, 3):
                 raise ValueError("本轮任务已变更，请重新取单")
             artwork.require_dispatch(self, project, task)
+            plan, _ = artwork.verified_plan(self, project)
+            artwork.check_production_workflow(self, plan)
         path = self.workdir(project, run) / "task-inputs.json"
         inputs = read_record(path) if path.is_file() else {}
         if inputs and (inputs.get("projectId"), inputs.get("runId")) != (project, run):
@@ -508,22 +511,26 @@ class Queue:
         if item is None:
             raise ValueError("未找到该代表资产的待转绘输入")
         check_scope(path.parent, project, run, item)
-        human_test = self.environment == "test" and artwork.casting.human({"members": [item]})
-        if human_test and artwork.preparing_dispatch(self, project):
+        human = artwork.casting.human({"members": [item]})
+        archive = path.parent / "pre-dispatch-links.json"
+        bound = read_record(archive) if archive.is_file() else {}
+        artwork.check_production_workflow(self, bound)
+        if human and (artwork.artwork_version(bound) == 2 or (self.environment == "test" and prepared)):
             folder = artwork.artwork_folder(self, project)
             groups = read_record(folder / "worklist.json")["items"]
             ids = artwork.member_ids(item["memberIds"])
             group = next((g for g in groups if g["memberIds"] == ids), None)
             if group is None:
                 raise ValueError("请先用 group-inputs 回读本轮造型组，再编写人物提示词")
-            return artwork.artwork_prompt(self, project, group["inputId"], design, asset, costume_review=costume_review)
+            return artwork.artwork_prompt(self, project, group["inputId"], design, asset,
+                                          costume_review=costume_review, structured=structured)
         prompt = render_prompt(inputs["projectBrief"], item, design)
-        if human_test:
+        if human and self.environment == "test":
             direction, review = artwork.check_costume(costume_review, self.workdir(project).parent, run, [item], inputs["projectBrief"])
             prompt += "\n" + direction
             record = {"runId": run, "assetId": asset, "costumeReview": review, "prompt": prompt}
             write_record(path.parent / "prompts" / (artwork.digest_record(record) + ".json"), record)
-        return prompt
+        return {"prompt": prompt, "generationId": None} if structured else prompt
 
     @contextmanager
     def start(self, project, run, *, deliver_ready=True):
@@ -620,7 +627,17 @@ class AssignedQueue(Queue):
         self.assignment = assignment
         self.command = command
         self.original = assigned_members(snapshot)
+        self.assigned_artwork_version = artwork.artwork_version(snapshot)
         self.delivery_images = {}
+
+    def check_group_scope(self, snapshot):
+        for member in snapshot["members"]:
+            row = self.original.get(member["assetId"])
+            if not row or row["type"] != member["type"]:
+                raise ValueError("造型成员超出原始派单")
+            check_scope(self.assignment.folder, self.assignment.project, self.assignment.seed, row)
+            run = self.assignment.current_run()
+            check_scope(self.workdir(self.assignment.project, run), self.assignment.project, run, row)
 
     def request(self, path, method="GET", **kwargs):
         self.assignment.check_request(self.command, self.original, path, method, kwargs, images=self.delivery_images)
@@ -688,6 +705,11 @@ def main():
     staged_prompt.add_argument("input_id")
     staged_prompt.add_argument("design", type=Path)
     staged_prompt.add_argument("--reference-asset", help="选用同组中已核实的参考成员")
+    generation = commands.add_parser("record-generation", help="把本次生成编号绑定到实际输出的 PNG")
+    generation.add_argument("project")
+    generation.add_argument("input_id")
+    generation.add_argument("generation_id")
+    generation.add_argument("file", type=Path)
     accept = commands.add_parser("accept-group", help="登记并保存已验收的分组成图")
     accept.add_argument("project")
     accept.add_argument("input_id")
@@ -710,7 +732,8 @@ def main():
         prompt.add_argument(field)
     prompt.add_argument("design", type=Path, help="本组具体设计的 UTF-8 文本")
     for builder in (staged_prompt, prompt):
-        builder.add_argument("--costume-review", type=Path, help="测试服人形角色生成前的服饰对照 JSON")
+        builder.add_argument("--json", action="store_true", help="返回提示词及本次生成编号")
+        builder.add_argument("--costume-review", type=Path, help="本轮人形角色生成前的服饰对照 JSON")
     assets = commands.add_parser("assets", help="按类型分页读取全集资产")
     assets.add_argument("project")
     assets.add_argument("--types", default="character,scene,prop", help="用逗号分隔资产类型")
@@ -748,8 +771,9 @@ def main():
         notice.add_argument(field)
     notice.add_argument("--review-ticket",required=True)
     args = parser.parse_args()
-    if args.cmd in ("cast-inventory", "face-options", "face-choice") and args.env != "test":
-        parser.error("素材库选角仅支持 --env test")
+    casting_commands = {"cast-inventory", "face-options", "face-choice", "record-generation"}
+    if args.env == "prod" and args.cmd in casting_commands and not args.assigned_run:
+        parser.error("正式服须通过 --assigned-run 操作本轮选角与生成记录")
     if args.cmd == "dispatch-settings":
         if args.assigned_run:
             parser.error("dispatch-settings 无需派单前缀")
@@ -774,7 +798,7 @@ def main():
         elif args.cmd == "resume-uploads":
             args.pending_only = True
     scoped_commands = {"prepare-links", "start", "task-inputs", "review-video", "candidate-frames", "record-identity-review", "group-inputs",
-                       "group-prompt", "accept-group", "deliver-groups", "resume-uploads", "verify-uploads"}
+                       "group-prompt", "accept-group", "deliver-groups", "resume-uploads", "verify-uploads"} | casting_commands
     if args.assigned_run or args.cmd in {"capture-dispatch", "assigned-task"}:
         if args.env != "prod" or (args.assigned_run and args.cmd not in scoped_commands):
             parser.error("该命令不在正式服已派单执行范围内")
@@ -797,6 +821,8 @@ def main():
             print(json.dumps(assignment.capture(detail), ensure_ascii=False))
             return
         snapshot = assignment.snapshot()
+        if args.cmd in casting_commands and artwork.artwork_version(snapshot) != 2:
+            parser.error("本轮绑定旧版转绘规则")
         queue = AssignedQueue(configuration("prod"), assignment, args.cmd, snapshot)
         problem = queue.assignment_problem(args.project, assignment.seed)
         if problem:
@@ -806,7 +832,7 @@ def main():
         expected_run = assignment.current_run()
         if getattr(args, "run", expected_run) != expected_run:
             raise ValueError("命令轮次与实际派单不符")
-        for field in ("file", "plan", "face_review", "design"):
+        for field in ("file", "plan", "face_review", "design", "costume_review"):
             path = getattr(args, field, None)
             if path is not None and not any(path.resolve().is_relative_to(base.resolve()) for base in (
                     assignment.folder, queue.workdir(args.project, expected_run),
@@ -865,10 +891,14 @@ def main():
         result = artwork.casting.choose(queue, args.project, args.input_id, key=args.key,
                                         categories=args.category, reason=args.reason, catalog_id=args.catalog_id)
     elif args.cmd == "group-prompt":
-        print(artwork.artwork_prompt(queue, args.project, args.input_id,
-                                     args.design.read_text(encoding="utf-8-sig"), args.reference_asset,
-                                     costume_review=read_record(args.costume_review) if args.costume_review else None))
-        return
+        result = artwork.artwork_prompt(queue, args.project, args.input_id, args.design.read_text(encoding="utf-8-sig"),
+                                        args.reference_asset, costume_review=read_record(args.costume_review) if args.costume_review else None,
+                                        structured=args.json)
+        if not args.json:
+            print(result)
+            return
+    elif args.cmd == "record-generation":
+        result = artwork.record_generation(queue, args.project, args.input_id, args.generation_id, args.file)
     elif args.cmd == "accept-group":
         result = artwork.accept_artwork(queue, args.project, args.input_id, args.file, args.face_review,
                                         deliver_ready=not args.no_deliver)
@@ -908,9 +938,12 @@ def main():
     elif args.cmd == "task-inputs":
         result = queue.task_inputs(args.project, args.run)
     elif args.cmd == "render-prompt":
-        print(queue.group_prompt(args.project, args.run, args.asset, args.design.read_text(encoding="utf-8-sig"),
-                                 costume_review=read_record(args.costume_review) if args.costume_review else None))
-        return
+        result = queue.group_prompt(args.project, args.run, args.asset, args.design.read_text(encoding="utf-8-sig"),
+                                    costume_review=read_record(args.costume_review) if args.costume_review else None,
+                                    structured=args.json)
+        if not args.json:
+            print(result)
+            return
     elif args.cmd == "review-video":
         result = review(queue, args.project, args.run, args.asset, args.whole_episode)
     elif args.cmd == "record-identity-review":
