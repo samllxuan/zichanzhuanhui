@@ -267,6 +267,6 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 ### 测试服群像出图与验收
 
 - `group-inputs` 对已识别的群像显示 `layout=groupPortrait`。平台的角色子字段 `character.subjectKind` 区分 group 和 individual。同一演员跨集关联的多个资产仍可交付单人设定图。缺字段时查名称、简介和原帧；若从原帧判明群体是资产主体，在已有服饰预检填 `subjectKind: "group"`、`subjectEvidence`。主体矛盾时核对分组。
-- 设计文件写整群人在同一白底画面里的相互位置、动作、身份和穿着。各人自然朝向可以不同，每人入画一次。执行窗口将队列生成的完整提示词原样发给图像服务。群像的设计和服饰预检都不能沿用单人模板中的头像区、分栏或旋转展示。群像不套用单人正脸；若有剧情指定的成员，由窗口核对其辨识特征。
+- 设计文件写众人如何在浅色背景前横向站成近似一排，留出每张脸；全员正脸、平视镜头、双臂自然下垂。撤掉设计或附加指令里的转头、手势和剧情互动。原片的坐席、通道和主角用于辨认身份，取景改用站立群像。参考图仅提供构图，成员数量、性别、时代和服装采用本组证据。执行窗口将队列生成的完整提示词原样发给图像服务。群像的设计和服饰预检都不能沿用单人模板中的头像区、分栏或旋转展示。群像不套用单人正脸；若有剧情指定的成员，由窗口核对其辨识特征。
 - 启用服饰品类的轮次保留来源裁定。群体穿搭不同且须分别核对时，在 `--costume-review` 的 `cohorts` 中以角色分工为键，为每项填 `category`、`outfit`；总 `outfit` 按相同顺序写成「分工：穿搭；分工：穿搭」。原帧同时包含不同衣件时，用逐成员的 `sourceAssessment` 说明哪些限定适用于整体，哪些只属于其中一类人。
-- 打开本次 PNG，在原有 `--face-review` 中填写 `groupVisual` 的 `peopleCount`、`singleFrame`、`eachPersonOnce` 和 `composition`，记录实际人数、重复情况与相互位置。多视图、独立头像区或重复人像须重绘。服饰品类验收在 `costumeVisual.ensemble` 记录同框可见结构；若设计使用 `cohorts`，在 `costumeVisual.cohorts` 中用同样的分工逐项记录实际品类和可见穿搭。沿用本稿的生成编号、PNG 摘要和派单回读。
+- 打开本次 PNG，在原有 `--face-review` 中填写 `groupVisual` 的 `peopleCount`、`singleFrame`、`eachPersonOnce`、`composition`、`standingRow`、`allFacingCamera` 和 `atRest`，在 `composition` 记录实际人数、每人的正脸朝向和静立姿态。任何成员侧目、鞠躬或做手势都要退回。多视图、独立头像区或重复人像须重绘。服饰品类验收在 `costumeVisual.ensemble` 记录同框可见结构；若设计使用 `cohorts`，在 `costumeVisual.cohorts` 中用同样的分工逐项记录实际品类和可见穿搭。沿用本稿的生成编号、PNG 摘要和派单回读。

@@ -130,6 +130,11 @@ class CostumeCategoryTests(unittest.TestCase):
         prompt = "资料\n本组转绘设计\n棚拍。\n" + review
         wardrobe.validate_sent(prompt, self.dress["costumeRequirement"], record)
 
+    def test_qipao_skirt_body_is_one_garment(self):
+        wardrobe.match_category("旗袍", "旗袍", "背后旗袍裙身及踝，侧面旗袍的裙摆开衩。")
+        with self.assertRaises(wardrobe.CostumeMismatch):
+            wardrobe.match_category("旗袍", "旗袍", "上身仿旗袍，搭配另穿的半身裙。")
+
     def test_text_basis_needs_no_unseen_original_shape(self):
         group = self.dress
         pre = {"projectId": "p", "scopeId": group["inputId"], "assetId": group["memberIds"][0],

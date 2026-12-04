@@ -1,12 +1,19 @@
 """Choose and verify a single shared frame for ensemble character assets."""
 import re
 
-LAYOUT = "横版纯白背景，单镜头拍摄整群人物。所有成员在同一空间自然站位、同一比例，每人只出现一次，面貌、衣着和姿态各有区别。"
+LAYOUT = ("宽幅横向中远景，素白到浅灰摄影棚背景，整群人物全身站立，在同一地面从左至右排成疏密自然的一横排。"
+          "允许轻微前后错位，各张脸清楚露出，身体和肩膀自然靠近；头顶留白，人物占画面主体。"
+          "每个人的脸和肩膀正对相机，双眼平视镜头，神情平静自然。双臂放松垂在身体两侧，两脚自然站稳。"
+          "单一镜头，每人只出现一次，各人的脸形、年龄和发式有辨识度。人数、身份和衣着取自本组剧情。")
 MULTIVIEW = re.compile(
     r"[三四多34]\s*(?:个)?视图|三向造型|正[、侧面与和\s]*侧[、面与和\s]*背|"
     r"(?:左侧?|左边|左部).{0,15}(?:特写|面部|正脸|头像|张脸)|"
     r"头像墙|分镜格|逐人分栏|独立头像区|每人(?:单独)?(?:画|出现)[三四两]次|(?:turnaround|contact sheet|multi[- ]?view|three[- ]view|four[- ]view)|"
     r"front[, /]+side[, /]+(?:and )?(?:back|rear)", re.I)
+OTHER_FORMATION = re.compile(
+    r"围坐|分坐|落座|坐成|坐[在于]?(?:前排|后排|椅子上)|(?:前排|后排)[^，。；]{0,6}(?:坐着|坐下|就坐)|"
+    r"沿[^，。；]{0,8}(?:过道|走廊|通道)[^，。；]{0,10}(?:两侧|两簇)|(?:分列|分站|站成)[^，。；]{0,8}(?:两侧|两簇|两列相对)|"
+    r"侧目|侧脸看|转头|扭头|欠身|鞠躬|躬身|摊手|抬手|举手|招手|挥手|互相对视|朝[左右]看|看(?:向|着)画外|望向画外|(?:视线|目光).{0,5}画外|look(?:s|ing)? off[- ]camera|wav(?:e|ing) (?:a |their )?hands?|seated (?:in|on) (?:the )?front row", re.I)
 NEGATED = re.compile(r"(?:禁止|不要|不得|避免|无需|不需要|不使用|不设|不加|无|没有|未出现|no|without)\s*$", re.I)
 
 
@@ -40,6 +47,9 @@ class RepeatedLayout(ValueError):
 
 
 def check_layout(text):
+    for match in OTHER_FORMATION.finditer(text):
+        if not NEGATED.search(text[:match.start()]):
+            raise RepeatedLayout("群像须横排静立、正脸看镜头，请修正站位、朝向或动作")
     for match in MULTIVIEW.finditer(text):
         if not NEGATED.search(text[:match.start()]):
             raise RepeatedLayout("群像只交付一张同框群像，每人一次，请移除多视图、头像墙或逐人分栏")
@@ -56,3 +66,8 @@ def check_image(review):
             or not isinstance(visual.get("composition"), str) or not visual["composition"].strip()):
         raise ValueError("群像验收要求多人同框、每人只出现一次，并记录实际站位")
     check_layout("\n".join((visual["composition"], review["observation"], review.get("costumeObservation", ""))))
+    for field in ("standingRow", "allFacingCamera", "atRest"):
+        if visual.get(field) is False:
+            raise RepeatedLayout("群像实图须全员横排站立、正脸看镜头并保持自然静止，请重绘")
+        if visual.get(field) is not True:
+            raise ValueError(f"请目视群像并在 groupVisual 记录 {field}，在 composition 说明实际头部朝向和站姿")

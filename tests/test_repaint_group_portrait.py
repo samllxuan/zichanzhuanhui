@@ -17,7 +17,7 @@ class GroupPortraitTests(unittest.TestCase):
         self.single, self.team = self.c.prepare()
         self.key = self.team["inputId"]
 
-    def prompt(self, design="众人围坐，注视中间的队长", review=None):
+    def prompt(self, design="队员并肩横向站成一排，全部正脸看镜头，双手自然垂放", review=None):
         return art.artwork_prompt(self.c.q, "p", self.key, design,
                                   costume_review=review or self.c.costume(self.team), structured=True)
 
@@ -46,7 +46,7 @@ class GroupPortraitTests(unittest.TestCase):
         c = self.c
         result = self.prompt()
         trace = art.record_generation(c.q, "p", self.key, result["generationId"], c.png)
-        proof = dict(trace, decision="approved", observation="同学围成半圈，前排两位坐着，后排站立。",
+        proof = dict(trace, decision="approved", observation="四名同学一字站开，身体稍有错位。",
                      costumeObservation="夹克敞开露出衬衣前襟。", costumeVisual=c.jacket_visual())
         path = c.png.parent / "group-review.json"
         visual = proof["costumeVisual"]
@@ -59,7 +59,7 @@ class GroupPortraitTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "群像"):
                 art.accept_artwork(c.q, "p", self.key, c.png, path)
             self.assertIsNone(art.approved_image(c.folder, self.team["memberIds"], self.key))
-        proof["groupVisual"] = {"peopleCount": 4, "singleFrame": True, "eachPersonOnce": True, "composition": "两人坐在前排，两人站在身后。"}
+        proof["groupVisual"] = {"peopleCount": 4, "singleFrame": True, "eachPersonOnce": True, "composition": "四人横向一字站开", "standingRow": True, "allFacingCamera": True, "atRest": True}
         write_record(path, proof)
         with self.assertRaisesRegex(ValueError, "已因分栏"):
             art.accept_artwork(c.q, "p", self.key, c.png, path)
@@ -83,6 +83,17 @@ class GroupPortraitTests(unittest.TestCase):
             group.applies([self.team["members"][0], dict(solo, character={"subjectKind":"individual"})])
         with self.assertRaises(ValueError):
             group.applies([solo], {"subjectKind": "group"})
+
+    def test_standing_ensemble_rejects_seated_or_divided_composition(self):
+        for design in ("两人坐前排，另外两位在后面站立", "仆役沿过道分站两侧", "众人转头看向画外，有人摊手"):
+            with self.subTest(design=design), self.assertRaisesRegex(ValueError, "横排静立"):
+                self.prompt(design)
+        for incorrect in ("standingRow", "allFacingCamera", "atRest"):
+            visual = dict(peopleCount=5, singleFrame=True, eachPersonOnce=True, standingRow=True,
+                          allFacingCamera=True, atRest=True, composition="五人并肩站立，正脸平视")
+            visual[incorrect] = False
+            with self.subTest(incorrect=incorrect), self.assertRaises(group.RepeatedLayout):
+                group.check_image({"groupVisual": visual, "observation": "看到五名不同演员"})
 
     def test_direct_upload_cannot_skip_group_review(self):
         item = dict(self.team["members"][0], memberIds=self.team["memberIds"])

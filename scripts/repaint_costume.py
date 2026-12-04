@@ -279,6 +279,8 @@ def compatible_category(required, selected):
 
 
 def primary_category(text):
+    # The skirt body and hem of a qipao are parts of that same garment.
+    text = re.sub(r"旗袍的?(?:裙身|裙摆|裙裾)", "旗袍", text)
     terms = categories(text)
     if re.search(r"半身裙|半裙|分体裙|\bskirt\b", text, re.I) and not re.search(r"礼裙|连衣裙|\bgown\b", text, re.I):
         terms.discard("dress")
