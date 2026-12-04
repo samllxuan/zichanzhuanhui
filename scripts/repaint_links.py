@@ -200,6 +200,16 @@ def prepare_links(queue, project, plan):
             intent["artworkVersion"] = previous.get("artworkVersion", 1)
         else:
             intent["artworkVersion"] = 2 if queue.environment == "test" else 1
+        if queue.environment == "test" and intent["artworkVersion"] == 2:
+            # Existing scope/receipt records without the flag belong to older rounds.
+            if scope.get("preparationId") and scope.get("afterRunId") == after_run:
+                automatic = scope.get("automaticCostume", False)
+            elif previous and previous.get("afterRunId") == after_run:
+                automatic = previous.get("automaticCostume", False)
+            else:
+                automatic = True
+            if automatic:
+                intent["automaticCostume"] = True
         opening = {a: {"linkGroupId": state.group, "memberIds": sorted(state.members), "primaryVariantId": state.primary}
                    for a, state in before.items()}
         if (previous.get("opening") and previous.get("verified") is False and previous.get("groups") == intent["groups"]

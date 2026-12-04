@@ -48,7 +48,7 @@ class HandoffTests(unittest.TestCase):
         s.cast["portraits"]["one"] = "one.png"
         c.save_cast()
         path = c.q.runs_dir / "face-review.json"
-        art.write_record(path, {**output, "costumeObservation": "夹克及腰", "personId": "one", "decision": "approved",
+        art.write_record(path, {**output, "costumeVisual": s.jacket_visual(), "costumeObservation": "夹克及腰", "personId": "one", "decision": "approved",
                                 "observation": "核对首脸", "sourceSha256": choice["sourceSha256"],
                                 "portraitSha256": hashlib.sha256((c.faces / "one.png").read_bytes()).hexdigest()})
         with self.assertRaisesRegex(ValueError, "选角决定"):

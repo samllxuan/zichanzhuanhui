@@ -253,10 +253,12 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 ### 测试服造型品类验收
 
-命令使用 `--env test`。在新样本方案的具体人物组保存 `costumeRequirement`，对照该组所有成员，勿把它写进人物身份表。新样本使用已有的逐稿登记版本 2。以下字段由看过原图、同装邻镜及剧情的执行窗口填写。
+测试服新准备与新领取轮次在首次登记时固定服饰判断模式。使用普通的项目、轮次和分组参数，无需在方案中逐组填写 `costumeRequirement`。已存在的准备回执、领取记录和待交轮次按原模式恢复。
 
-- `category` 是这一套要求的主衣件，如 `dress`、`trousers`、`robe`。其他有证据的品类可登记自己的稳定名称。剧情允许更换品类时填 `free`。即使采用自由设计，每次仍记录实际选择的品类。
-- `purpose` 写本场用途，`mustKeep` 是有证据支持的保留项列表，`editable` 说明可改的部分。`memberEvidence` 以本组每个真实资产 ID 为键，说明该成员的原帧可见内容或查证后的文字依据。发现互斥要求时先复核归组。场景、道具沿用其原流程。
-- 每次 `group-prompt` 或本轮的 `render-prompt` 都使用当前 `--costume-review`。在 `designedCategory` 登记本稿品类，`outfit` 写唯一的完整穿搭。设计文本写人物、风格和构图。收到退回先用 `redraw-group` 保存理由，起草新的服饰设计。已退回的图和提示词保留在本地历史。使用 `--json` 返回的最终文本和本次编号实际生成。
+1. 运行 `--env test group-inputs PROJECT_ID`。每个人形组返回 `costumeAssessment`，含候选品类、用途、必留特征、逐成员的依据和需要复查的成员。场景、道具和非人形沿用现有流程。规则与成员、原图版本和本次准备绑定。
+2. 执行窗口对照真实原帧、简介、造型状态和当场剧情。用途为正式或通勤且品类可选时保留 `free`；项目指定保留原服时按可见衣件核对。组内证据冲突、图文错位、未识别衣件时，先查同装邻镜。若衣件确实不同，应重新归组。只有来源材料需补充或修正时，在已有 `--costume-review` 内加 `sourceAssessment`，填 `category`、`purpose`、`mustKeep`、`editable` 和按全组成员 ID 记录的 `memberEvidence`。推翻已有依据或裁定冲突时加 `resolution` 写具体镜头与理由。只限定外搭或其他部位时，用 `requiredPieces` 按 `outer/upper/lower/onePiece` 填必须保留的衣件，下装等其他部位可独立设计。材料不足时沿用查证后的文字路径，记录可证实的范围。
+3. 从常规 `group-prompt` 或 `render-prompt` 获取有效提示词。首次成功发号同时保存 `source-requirement.json`。后续 `group-inputs` 的 `confirmedCostume` 显示同一输入的实际裁定。重新打开专窗无需重复归档。按本轮派单及同一编号验收。
+
+- 每次 `group-prompt` 或本轮的 `render-prompt` 都使用当前 `--costume-review`。常见衣件会从实际穿搭推定。遇到剧情特有的服装，由执行窗口按来源定名，在当前穿搭与成图观察中用同一品类名说明可见结构。也可在 `designedCategory` 登记本稿品类，`outfit` 写唯一的完整穿搭。设计文本写人物、风格和构图。收到退回先用 `redraw-group` 保存理由，起草新的服饰设计。已退回的图和提示词保留在本地历史。使用 `--json` 返回的最终文本和本次编号实际生成。
 - 用 `record-generation` 绑定本次 PNG。打开全身三面，在 `--face-review` 中增补 `costumeVisual`。填写 `category`、`front`、`side`、`back`，用可见结构描述品类。`retained` 以每项必留特征为键，记下画面依据。按原帧改款时再填 `axis`、`observedShape`、`difference`，记录在同一景别能看清的真实变化。颜色或装饰变化不足以认定结构已改。`keep` 另填 `sourceCostumePreserved: true` 并从画面确认穿戴状态。按文字设计时记录查证结果，验收实际品类及剧情要求。
-- 续跑使用当前组的取材快照、生成编号、绑定的 PNG 摘要与原正脸，重新读待传项。对已有线上回执使用原轮次核验。此规则只对测试服显式登记该约束的新造型生效。
+- 续跑使用当前组的取材快照、生成编号、绑定的 PNG 摘要与原正脸，重新读待传项。对已有线上回执使用原轮次核验。已有测试样本显式登记的约束继续适用。正式服轮次沿用既有版本。

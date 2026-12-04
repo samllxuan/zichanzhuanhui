@@ -161,6 +161,10 @@ def regroup(queue, project, plan, repaint):
                 raise ValueError("归组方案必须与本轮全部待交付成员逐项一致")
             if not claimed and any(not any(set(ids) <= set(target) for target in groups) for ids in actual):
                 raise ValueError("当前派单需要拆开已有组，请先取得平台对待接单拆组的清单预览")
+            automatic = queue.environment == "test" and version == 2
+            if claimed:
+                _, owner = repaint_claim.saved(queue, project, seed)
+                automatic = owner.get("automaticCostume") is True
             previous = folder / "intake-scope.json"
             if previous.exists():
                 intake = read_record(previous)
@@ -176,6 +180,7 @@ def regroup(queue, project, plan, repaint):
                     raise ValueError("准备阶段的授权范围与当前派单不符")
                 elif queue.environment == "test" and intake.get("preparationId"):
                     version = artwork.artwork_version(intake)
+                    automatic = intake.get("automaticCostume", False)
             original = {r["assetId"]: r for r in queue.assets(project, repaint_inputs=True)["items"]}
             if not members.issubset(original):
                 raise ValueError("当前派单中有缺少可用原图或主图的成员")
@@ -202,6 +207,8 @@ def regroup(queue, project, plan, repaint):
             state = {"key": key, "seed": seed, "projectId": project, "environment": queue.environment,
                      "artworkVersion": version,
                      "runId": seed, "planPath": str(path), "repaint": repaint, "snapshots": snapshots}
+            if automatic:
+                state["automaticCostume"] = True
             write_record(journal, state)
         if state.get("detach"):
             detach_member(queue, project, route, state, journal)
@@ -308,7 +315,11 @@ def regroup(queue, project, plan, repaint):
         receipt = {**plan, "preparationId": key, "boundRunId": state["runId"], "verified": True,
                    "artworkVersion": state.get("artworkVersion", 1),
                    "verifiedGroupIds": group_ids, "dispatchedItems": {rep: list(ids) for ids, rep in actual.items()}}
-        write_record(folder / "intake-scope.json", {"projectId": project, "environment": queue.environment,
+        # The client's journal, rather than user-supplied plan metadata, pins rollout.
+        receipt.pop("automaticCostume", None)
+        mode = {"automaticCostume": True} if state.get("automaticCostume") is True else {}
+        receipt.update(mode)
+        write_record(folder / "intake-scope.json", {**mode, "projectId": project, "environment": queue.environment,
                      "preparationId": key, "artworkVersion": receipt["artworkVersion"], "assetIds": sorted(members),
                      "sourceVersions": {a: s["source"] for a, s in state["snapshots"].items()}})
         write_record(folder / "plan.json", plan)

@@ -604,7 +604,8 @@ class Queue:
                 plan = read_record(latest)
                 if plan.get("boundRunId") in (None, run) and plan.get("afterRunId") != run:
                     ids = artwork.member_ids(item["memberIds"])
-                    category_review = any(group == ids for group, _ in artwork.costume.requirements(plan))
+                    category_review = plan.get("automaticCostume") is True or any(
+                        group == ids for group, _ in artwork.costume.requirements(plan))
         if human and (artwork.artwork_version(bound) == 2 or (self.environment == "test" and prepared) or category_review):
             folder = artwork.artwork_folder(self, project)
             groups = read_record(folder / "worklist.json")["items"]

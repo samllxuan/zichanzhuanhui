@@ -114,8 +114,14 @@ class ArtworkTests(unittest.TestCase):
         Image.new("RGB", (20, 20)).save(frame)
         return {"projectId": "p", "scopeId": group["inputId"], "assetId": member, "frameFile": frame.name,
                 "source": "frame", "evidence": "对应成员正面校门镜头，上半身清楚", "originalOutfit": "单层套头毛衣",
-                "constraints": "在校期间穿着便于活动", "outfit": "衬衣上叠穿短夹克",
+                "constraints": "在校期间穿着便于活动", "designedCategory": "分层穿搭", "outfit": "衬衣上叠穿短夹克",
                 "axis": "叠穿", "before": "单层", "after": "内外两层", "visibleDifference": "夹克敞开露出衬衣前襟"}
+
+    @staticmethod
+    def jacket_visual():
+        return {"category": "分层穿搭", "front": "敞开的夹克里可见衬衣", "side": "侧面两层衣摆",
+                "back": "短夹克盖住衬衣后背", "retained": {}, "axis": "叠穿", "observedShape": "内外两层",
+                "difference": "原有单层套头毛衣换成夹克叠穿衬衣"}
 
     def face_review(self, group):
         person = self.cast["assetPersonIds"][group["memberIds"][0]]
@@ -126,7 +132,7 @@ class ArtworkTests(unittest.TestCase):
             generation = artwork.artwork_prompt(self.q, "p", group["inputId"], "按组试装",
                                                 costume_review=self.costume(group), structured=True)["generationId"]
             artwork.record_generation(self.q, "p", group["inputId"], generation, self.png)
-            trace = {"generationId": generation, "costumeObservation": "短夹克敞开，衬衫前襟在特写可见"}
+            trace = {"generationId": generation, "costumeVisual": self.jacket_visual(), "costumeObservation": "短夹克敞开，衬衫前襟在特写可见"}
         write_record(path, {**trace, "inputId": group["inputId"], "sha256": hashlib.sha256(self.png.read_bytes()).hexdigest(),
                             "personId": person, "portraitSha256": hashlib.sha256(portrait.read_bytes()).hexdigest(),
                             "decision": "approved", "observation": "眼形和眉尾与已定正脸一致"})

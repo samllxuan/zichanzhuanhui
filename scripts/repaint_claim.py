@@ -93,6 +93,8 @@ def claim(queue, project, run):
             path = queue.workdir(project, run) / "claim.json"
             record = {"environment": queue.environment, "projectId": project, "seed": run, "runs": [run],
                       "operator": queue.operator, "requestId": str(uuid4())}
+            if queue.environment == "test":
+                record["automaticCostume"] = True
             write_record(path, record)
         try:
             reply = queue.request(route(project, record["seed"]), "POST", json={},

@@ -101,6 +101,9 @@ def requirement_for(row, members):
     keep = rule.get("mustKeep")
     if not isinstance(keep, list) or not all(map(nonempty, keep)):
         raise ValueError("mustKeep 须列出本套有依据的造型约束")
+    pieces = rule.get("requiredPieces", {})
+    if not isinstance(pieces, dict) or pieces.keys() - GARMENT_SLOT.keys() or not all(map(nonempty, pieces.values())):
+        raise ValueError("必留衣件须以服装部位和具体衣件登记")
     return rule
 
 
@@ -130,6 +133,7 @@ def separate_history(text):
 def categories(text):
     # Negatives describe absences only within their own clause.
     found = set()
+    text = re.sub(r"\bdress(?=[ -](?:code|pants|trousers|shoes|shirt)\b)", "", text, flags=re.I)
     for phrase in re.split(r"[，,。；;：:\n]", text):
         for name, pattern in PATTERNS.items():
             for m in re.finditer(pattern, phrase, re.I):
@@ -145,22 +149,25 @@ class CostumeMismatch(ValueError):
 def match_category(expected, declared, text):
     if not nonempty(declared):
         raise ValueError("请登记本次实际品类")
-    def family(label):
-        terms = categories(label)
-        return next(iter(terms)) if len(terms) == 1 else label
-
-    declared = family(declared)
-    if expected != "free" and declared != family(expected):
+    declared = category_name(declared)
+    if not compatible_category(category_name(expected), declared):
         raise CostumeMismatch(f"服饰品类不符：本套要求 {expected}，登记为 {declared}")
-    found = categories(text)
+    found = primary_category(text)
     separates = re.search(r"半身裙|半裙|分体裙装|\b(?:separate|two-piece) skirt\b", text, re.I)
-    if (declared == "dress" and separates) or {"trousers", "dress"}.issubset(found):
+    if declared == "skirted" and found and found <= {"dress", "skirt", "skirted"}:
+        found = {"skirted"}
+    if declared in ("dress", "skirt") and found == {"skirted"}:
+        found = {declared}
+    if (declared == "dress" and separates) or ("trousers" in found and found.intersection({"dress", "skirt", "skirted"})):
         raise CostumeMismatch("服饰品类不符：出现分体裙装或互斥的裙装和裤装")
     if declared == "free":
         raise ValueError("自由设计也须登记本次实际选择的品类")
-    if declared in PATTERNS and found - {declared}:
+    known = {*PATTERNS, "skirt", "skirted", "旗袍"}
+    if declared not in known and declared != "分层穿搭" and declared.casefold() not in text.casefold():
+        raise ValueError("自定义服饰品类须在当前穿搭或实际画面观察中写明")
+    if declared in known and found - {declared}:
         raise CostumeMismatch(f"服饰品类不符：登记为 {declared}，可辨认的衣件或结构为 {sorted(found)}")
-    if declared in PATTERNS and declared not in found:
+    if declared in known and declared not in found and not (declared == "skirt" and "裙摆" in text):
         raise ValueError("请说明足以辨认本次品类的实际衣件或可见结构")
 
 
@@ -176,6 +183,7 @@ def current_design(design, review, rule):
     if separate_history(outfit)[1]:
         raise ValueError("当前穿搭中包含历史要求")
     match_category(rule["category"], review.get("designedCategory"), outfit)
+    check_pieces(rule, outfit, review.get("pieces"))
     return active or "依照本套造型设计。", history
 
 
@@ -195,7 +203,8 @@ def check_visible(rule, review, precheck, keep):
         raise ValueError("打开本次 PNG，分别记录全身正、侧、背的可见结构")
     observation = "\n".join([visual[k] for k in ("front", "side", "back")] + [review["costumeObservation"], review.get("observation", "")])
     match_category(rule["category"], visual.get("category"), observation)
-    if visual["category"] != precheck["designedCategory"]:
+    check_pieces(rule, observation, visual.get("pieces"))
+    if not compatible_category(category_name(precheck["designedCategory"]), category_name(visual["category"])):
         raise CostumeMismatch("实际 PNG 品类与本次设计不符")
     retained = visual.get("retained")
     if not isinstance(retained, dict) or set(retained) != set(rule["mustKeep"]) or not all(map(nonempty, retained.values())):
@@ -212,3 +221,177 @@ def check_visible(rule, review, precheck, keep):
         raise CostumeMismatch("实际观察仅换颜色或结构未变，退回重绘")
     if not nonempty(visual.get("difference")):
         raise ValueError("须记录和正确原帧同一景别可见的结构差异")
+
+
+# The source assessment concerns the subject of this asset, never other outfits
+# mentioned in the project's background or the proposed redesign.
+GARMENT_SLOT = {"outer": "外搭", "upper": "上装", "lower": "下装", "onePiece": "连身"}
+PURPOSE = {"正式场合": r"正式(?:出席|场合|宴会|感|着装)|正装|礼服|宴会|晚宴|formal (?:event|attire|dress code)|black.tie",
+           "通勤": r"通勤|commut(?:e|ing)"}
+AMBIGUOUS = re.compile(r"可能|二选一|任选|或者|可穿|不确定|看不清|遮挡|并非|误标|换装前|先穿|换上|换下|没有穿|未穿|不穿|不能穿|禁止|而非|(?<=\w)或(?=\w)|\b(?:or|not|without|either)\b", re.I)
+OPTIONS = re.compile(r"不限(?:品类|裙裤)|(?:均可|皆可|任选|二选一)|either.+?or", re.I)
+OTHER_PERSON = re.compile(r"旁边|身旁|背景中|另一(?:人|位|名)|对面|橱窗|看着|手捧|手持|拿着|(?:替|帮|为)[^，。；]{1,12}(?:挑选|挑了|购买|买了|选购)|beside|mannequin", re.I)
+SELF = re.compile(r"身穿|身着|穿着|穿上|衣着|须穿|必须穿|要求穿|着装为|wear(?:s|ing)\s+", re.I)
+COLORS = re.compile(r"(粉|红|蓝|黑|白|紫|绿|黄)(?:色(?:系)?(?=[^，。；、]{0,8}(?:裙|裤|袍))|(?=裙|裤|袍))")
+
+
+def compatible_category(required, selected):
+    return (required == "free" or required == selected
+            or required == "skirted" and selected in ("dress", "skirt"))
+
+
+def primary_category(text):
+    terms = categories(text)
+    if re.search(r"半身裙|半裙|分体裙|\bskirt\b", text, re.I) and not re.search(r"礼裙|连衣裙|\bgown\b", text, re.I):
+        terms.discard("dress")
+        terms.add("skirt")
+    if not re.search(r"礼裙|连衣裙|连身裙|婚纱|\bdress(?:es)?\b|\bgowns?\b", text, re.I):
+        if "dress" in terms:
+            terms.remove("dress")
+            terms.add("skirted")
+        elif re.search(r"(?<!围)裙(?:女|男|宾客|子)|穿裙", text) and "skirt" not in terms:
+            terms.add("skirted")
+    if "婚纱" in text:
+        terms.add("dress")
+    if "旗袍" in text:
+        terms.add("旗袍")
+    return terms
+
+
+def category_name(label):
+    terms = primary_category(label)
+    return next(iter(terms)) if len(terms) == 1 else label
+
+
+# Garments that can go over many different looks constrain only their own slot.
+LAYER_ITEMS = {"白大褂": "outer", "反光背心": "outer", "防弹背心": "outer", "围裙": "outer",
+               "雨衣": "outer", "防护服": "onePiece", "连体工装": "onePiece"}
+
+
+def assess_members(members):
+    evidence, families, colors, occasions, uncertain = {}, set(), set(), set(), []
+    layers = {}
+    for m in members:
+        name, desc = m.get("name") or "", m.get("description") or ""
+        character = m.get("character") or {}
+        clothing = [character.get(k) for k in ("outfit", "costume", "clothing", "wardrobe")]
+        source = [name, *(s for s in clothing if nonempty(s))]
+        notes = [s.strip() for s in re.split(r"[。；;\n]", desc) if s.strip()]
+        for note in notes:
+            if OPTIONS.search(note) and len(primary_category(note)) >= 2:
+                continue
+            if OTHER_PERSON.search(note):
+                # A clean subject clause before a separate person is still useful.
+                note = OTHER_PERSON.split(note, 1)[0]
+            if not OTHER_PERSON.search(desc) and not AMBIGUOUS.search(note) and (primary_category(note) or any(x in note for x in LAYER_ITEMS)):
+                source.append(note)
+                continue
+            if SELF.search(note) or AMBIGUOUS.search(note) or re.match(r"^(?:着|穿|服装|装束|搭配|粉色|黑色|白色|礼裙|阔腿裤)", note):
+                source.append(note)
+        text = "。".join(source)
+        garment = primary_category(text)
+        scope_only = re.search(r"(?:只需|只要求|只限定|仅要求|仅限)[^，。；]{0,12}(?:正式|得体|通勤)|不限定?(?:服装)?品类|裙裤均可", desc)
+        if scope_only and not re.search(r"须保留|必须穿|规定穿", desc):
+            # A reference may wear a dress even when the brief only asks for formality.
+            garment = set()
+        pieces = {} if scope_only and not garment else {slot: item for item, slot in LAYER_ITEMS.items() if item in text}
+        if any(slot in layers and layers[slot] != item for slot, item in pieces.items()):
+            uncertain.append(m["assetId"])
+        layers.update(pieces)
+        if ((AMBIGUOUS.search(text) and (garment or pieces)) or len(garment) > 1
+                or (not scope_only and not garment and not pieces and (SELF.search(text) or any(clothing) or re.search(r"服饰|制服|套装|工装|盔甲|戏服|甲胄", text))
+                    and not re.search(r"正装|礼服|正式|formal attire", text, re.I))):
+            uncertain.append(m["assetId"])
+        families.update(garment)
+        if not scope_only:
+            colors.update(COLORS.findall(text))
+        occasions.update(p for p, pattern in PURPOSE.items() if re.search(pattern, name + "。" + desc, re.I))
+        evidence[m["assetId"]] = "；".join(filter(None, [name, desc, *[s for s in clothing if nonempty(s)]])) or "须查本成员原帧"
+    keep = sorted(occasions)
+    if len(colors) == 1 and families:
+        keep.append(next(iter(colors)) + "色系")
+    if families.intersection({"dress", "skirt"}):
+        families.discard("skirted")
+    if len(families) > 1 or len(colors) > 1:
+        uncertain = list(evidence)
+    return {"category": next(iter(families)) if len(families) == 1 and not uncertain else "free",
+            "purpose": "、".join(sorted(occasions)) or "按本场剧情", "mustKeep": keep,
+            "editable": "按场次和已确认的穿戴状态调整有依据的部位",
+            "memberEvidence": evidence, "needsReview": sorted(set(uncertain)),
+            **({"requiredPieces": layers} if layers else {})}
+
+
+def resolve_assessment(draft, review, brief):
+    """Use the executor's source observations before looking at its proposed outfit."""
+    if not isinstance(review, dict):
+        raise ValueError("请先核对本组原帧与服饰设计")
+    decision = review.get("sourceAssessment")
+    rule = {k: v for k, v in draft.items() if k != "needsReview"}
+    if decision is not None:
+        checked = requirement_for({"costumeRequirement": decision}, draft["memberEvidence"])
+        if (draft["needsReview"] or (draft["category"] != "free" and checked["category"] != draft["category"])
+                or not set(draft["mustKeep"]).issubset(checked["mustKeep"])
+                or any(checked.get("requiredPieces", {}).get(k) != v for k, v in draft.get("requiredPieces", {}).items())):
+            if not nonempty(decision.get("resolution")):
+                raise ValueError("请逐成员查同装镜头，在 resolution 记录图文冲突及裁定依据")
+        rule = dict(checked)
+    elif draft["needsReview"]:
+        raise ValueError("本组来源含不同穿搭或图文歧义，执行窗口须查同装镜头并记录 sourceAssessment，必要时拆组")
+    original = review.get("originalOutfit", "") if review.get("source") == "frame" else ""
+    visible = primary_category(original)
+    if decision is None and rule["category"] != "free" and any(
+            not (compatible_category(rule["category"], v) or compatible_category(v, rule["category"])) for v in visible):
+        raise ValueError("参考画面与成员描述的品类不同，请查同装镜头并记录 sourceAssessment")
+    # A visual fact alone (for example, a skirt worn to an ordinary reception)
+    # does not lock the look. Use the worker's explicit story/continuity finding.
+    if decision is None:
+        constraints = review.get("constraints") or ""
+        normative = re.search(r"须保留|必须穿|剧情限定|剧情要求|同装连续|规定穿|must (?:wear|retain)", constraints, re.I)
+        required = primary_category(constraints) if normative else set()
+        if required and not AMBIGUOUS.search(constraints):
+            if len(required) != 1:
+                raise ValueError("剧情约束列出多个品类，请查同装镜头并记录 sourceAssessment")
+            selected = next(iter(required))
+            if compatible_category(rule["category"], selected):
+                rule["category"] = selected
+            elif not compatible_category(selected, rule["category"]):
+                raise ValueError("剧情约束与组内材料有分歧，请查同装镜头并记录 sourceAssessment")
+        if required and visible and not any(compatible_category(v, r) or compatible_category(r, v) for v in visible for r in required):
+            raise ValueError("剧情约束与参考画面有分歧，请查同装镜头并记录 sourceAssessment")
+    if brief.get("costumeLocalization") == "keep":
+        original_pieces = {slot: item for item, slot in {**LAYER_ITEMS, "毛衣": "upper", "衬衫": "upper",
+                           "夹克": "outer", "半身裙": "lower"}.items() if item in original}
+        if original_pieces:
+            rule["requiredPieces"] = {**rule.get("requiredPieces", {}), **original_pieces}
+    if brief.get("costumeLocalization") == "keep" and rule["category"] == "free":
+        if len(visible) == 1:
+            rule["category"] = visible.pop()
+        elif not rule.get("requiredPieces"):
+            raise ValueError("须从可见穿搭或查证后的文字依据确定保留原服的范围")
+    return rule
+
+
+def inferred_design(review):
+    if not isinstance(review, dict) or not nonempty(review.get("outfit")) or review.get("designedCategory"):
+        return review
+    found = primary_category(review["outfit"])
+    if len(found) == 1:
+        return dict(review, designedCategory=found.pop())
+    if not found and (any(item in review["outfit"] for item in LAYER_ITEMS) or re.search(r"上衣|衬[衣衫]|夹克|[外大]套|针织衫|shirt|jacket", review["outfit"], re.I)):
+        return dict(review, designedCategory="分层穿搭")
+    return review
+
+
+def check_pieces(rule, text, pieces):
+    required = rule.get("requiredPieces", {})
+    if not isinstance(required, dict) or set(required) - GARMENT_SLOT.keys():
+        raise ValueError("服装部位须属于 onePiece、upper、lower、outer")
+    if not required:
+        return
+    if pieces is not None and not isinstance(pieces, dict):
+        raise ValueError("本套有必留衣件，请登记本次各部位的实际衣件")
+    for slot, item in required.items():
+        seen = any(not re.search(r"(?:脱下|脱掉|不穿|未穿|没穿|没有|去掉|取消|不保留|without)\s*$", text[:m.start()], re.I)
+                   for m in re.finditer(re.escape(item), text, re.I))
+        if not seen or (pieces is not None and pieces.get(slot) != item):
+            raise CostumeMismatch(f"{GARMENT_SLOT[slot]}须保留{item}，请核对穿搭及可见结构")

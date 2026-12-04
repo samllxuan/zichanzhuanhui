@@ -73,9 +73,12 @@ def check_face_review(folder, snapshot, approval, *, for_delivery=False):
             or review.get("inputId") != approval["inputId"] or review.get("sha256") != approval["sha256"]
             or not isinstance(review.get("observation"), str) or not review["observation"].strip()):
         raise ValueError("缺少对应最终 PNG 的人物正脸目视验收记录")
-    if snapshot.get("costumeRequirement"):
+    assessed = "costumeAssessment" in snapshot
+    if assessed or snapshot.get("costumeRequirement"):
         generation = check_generation(folder, approval, current=for_delivery)
-        if generation.get("costumeRequirement") != snapshot["costumeRequirement"]:
+        expected = (read_record(folder / "prompts" / approval["inputId"] / "source-requirement.json")
+                    if assessed else snapshot["costumeRequirement"])
+        if generation.get("costumeRequirement") != expected:
             raise ValueError("生成记录与本套已核验服饰约束不一致")
     faces = folder / "faces"
     cast = read_record(faces / "cast.json")
@@ -93,7 +96,7 @@ def check_face_review(folder, snapshot, approval, *, for_delivery=False):
     if (Path(ref).is_absolute() or not portrait.is_relative_to(faces.resolve()) or not portrait.is_file()
             or hashlib.sha256(portrait.read_bytes()).hexdigest() != review.get("portraitSha256")):
         raise ValueError("验收使用的正脸与该人物当前定脸不一致")
-    if artwork_version(snapshot) == 2 and not snapshot.get("costumeRequirement"):
+    if artwork_version(snapshot) == 2 and not assessed and not snapshot.get("costumeRequirement"):
         check_generation(folder, approval, current=for_delivery)
     if snapshot["environment"] == "test" or artwork_version(snapshot) == 2:
         casting.check_review(faces, snapshot, review)
@@ -110,7 +113,7 @@ def approved_image(folder, ids, key):
         return None
     try:
         snapshot = read_record(folder / "inputs" / (key + ".json"))
-        check_face_review(folder, snapshot, approval, for_delivery=bool(snapshot.get("costumeRequirement")))
+        check_face_review(folder, snapshot, approval, for_delivery=bool(snapshot.get("costumeRequirement") or snapshot.get("costumeAssessment")))
     except (KeyError, OSError, ValueError):
         return None
     file = folder / "accepted" / key / (digest + ".png")
@@ -175,6 +178,8 @@ def begin_preparation(queue, project):
                     and not (receipt.get("boundRunId") and receipt.get("preparationId") == prior.get("preparationId")))
         scope["preparationId"] = (prior.get("preparationId") if reusable else None) or str(uuid.uuid4())
         scope["artworkVersion"] = artwork_version(prior) if reusable else (2 if queue.environment == "test" else 1)
+        if queue.environment == "test" and (prior.get("automaticCostume") if reusable else True):
+            scope["automaticCostume"] = True
         # Even a failure in the subsequent paginated read must leave the project
         # registered. A partial inventory must never authorize a dispatch.
         if scope["preparationId"] != prior.get("preparationId"):
@@ -395,6 +400,8 @@ def group_snapshot(queue, project, ids, brief, *, retry_reads=False, plan=None):
             if version != 2:
                 raise ValueError("服饰品类检查需要启用逐稿登记的新测试样本")
             snapshot["costumeRequirement"] = rule
+        elif plan.get("automaticCostume") is True and version == 2:
+            snapshot["costumeAssessment"] = costume.assess_members(members)
     return snapshot, sources
 
 
@@ -431,6 +438,10 @@ def group_inputs(queue, project, *, retry_reads=False):
         write_record(folder / "inputs" / (input_id + ".json"), snapshot)
         items.append(dict(snapshot, inputId=input_id, memberIds=ids, sourceUrls=urls,
                           acceptedImage=approved_image(folder, ids, input_id)))
+        if snapshot.get("costumeAssessment"):
+            confirmed = folder / "prompts" / input_id / "source-requirement.json"
+            if confirmed.is_file():
+                items[-1]["confirmedCostume"] = read_record(confirmed)
         if (queue.environment == "test" or artwork_version(snapshot) == 2) and casting.human(snapshot):
             try:
                 person, choice, portrait = casting.casting_state(folder / "faces", snapshot)
@@ -497,7 +508,7 @@ def redraw_group(queue, project, key, reason):
             with (pointer.parent / "generation.lock").open("a+b") as lock:
                 acquire(lock)
                 prior_generation = read_record(pointer).get("generationId")
-                if snapshot.get("costumeRequirement") and prior_generation:
+                if (snapshot.get("costumeRequirement") or snapshot.get("costumeAssessment")) and prior_generation:
                     write_record(pointer.parent / (prior_generation + ".rejection.json"),
                                  {"generationId": prior_generation, "reason": reason.strip()})
                 write_record(pointer, {"generationId": None, "redrawPending": reason.strip()})
@@ -538,6 +549,17 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
         raise ValueError("选用的参考资产不在该组")
     extra = {}
     rule = snapshot.get("costumeRequirement")
+    assessment = snapshot.get("costumeAssessment")
+    requirement_file = folder / "prompts" / key / "source-requirement.json"
+    if assessment:
+        costume_review = costume.inferred_design(costume_review)
+        if requirement_file.is_file():
+            rule = read_record(requirement_file)
+            if isinstance(costume_review, dict) and costume_review.get("sourceAssessment") is not None:
+                if costume.resolve_assessment(assessment, costume_review, snapshot["projectBrief"]) != rule:
+                    raise ValueError("本套已核定的来源约束发生变化，请重新核验本组取材")
+        else:
+            rule = costume.resolve_assessment(assessment, costume_review, snapshot["projectBrief"])
     if rule:
         design, history = costume.current_design(design, costume_review, rule)
         extra.update(costumeRequirement=rule, costumeHistory=history,
@@ -579,6 +601,10 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
     if traced:
         with (path.parent / "generation.lock").open("a+b") as lock:
             acquire(lock)
+            if assessment:
+                if requirement_file.exists() and read_record(requirement_file) != rule:
+                    raise ValueError("本套造型已有其他已核定的来源约束，请回读取材")
+                write_record(requirement_file, rule)
             write_record(path.parent / "current-generation.json", {"generationId": digest})
     return {"prompt": prompt, "generationId": digest if traced else None} if structured else prompt
 
