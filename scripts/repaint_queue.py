@@ -726,7 +726,8 @@ class Queue:
                     if not proof:
                         yield {"working": False, "reason": "start-owner-unconfirmed", "runId": run}
                         return
-                    if any(i.get("done") for i in task["items"]):
+                    if (any(i.get("done") for i in task["items"]) or task.get("done")
+                            or next((folder / "upload-acks").glob("*.json"), None)):
                         checked = verify_uploads(self, project, run, completed_only=True)
                         if checked["issues"]:
                             yield {"working": False, "reason": "reconcile-completed-uploads", **checked}

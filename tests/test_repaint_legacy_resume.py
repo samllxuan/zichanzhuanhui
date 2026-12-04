@@ -82,6 +82,16 @@ class LegacyResumeTests(unittest.TestCase):
         self.assertFalse(self.writes)
         self.assertFalse((self.work/'worker.lock').exists())
 
+    def test_original_token_does_not_override_unmatched_local_upload_receipt(self):
+        self.token()
+        self.claim.update(owned=True, claimId='owned')
+        write_record(self.work / "upload-acks" / repaint_queue.artwork.record_name("A"),
+                     {"assetId":"A", "receipt":{"runId":"r", "assetId":"A", "done":True, "variantId":"v1"}})
+        with self.q.start("p", "r", deliver_ready=False) as lease:
+            self.assertEqual(lease["reason"], "reconcile-completed-uploads")
+        self.assertFalse((self.work / "start-receipt.json").exists())
+        self.assertFalse(self.writes)
+
     def test_partial_run_rechecks_receipts_and_delivers_only_remaining(self):
         # An actual local POST response and verified upload journal predate the disconnect.
         receipt = self.work / 'start-receipt.json'

@@ -586,7 +586,14 @@ def verify_uploads(queue, project, run, *, completed_only=False):
     if completed_only:
         if task.get("status") != 3:
             raise ValueError("旧轮续跑核验时平台状态已变化")
-        items = [item for item in items if item.get("done") is True]
+        completed = [item for item in items if item.get("done") is True]
+        if (any(type(item.get("done")) is not bool for item in items)
+                or task.get("done", len(completed)) != len(completed)):
+            issues.append({"reason": "平台已交数量与逐项状态不一致"})
+        completed_logs = {record_name(item["assetId"]) for item in completed}
+        if any(path.name not in completed_logs for path in (folder / "upload-acks").glob("*.json")):
+            issues.append({"reason": "本地已有上传回执的代表项未在平台列为已交"})
+        items = completed
     image_digests = {}
     for item in items:
         asset = item["assetId"]
@@ -645,9 +652,9 @@ def verify_uploads(queue, project, run, *, completed_only=False):
         except (ValueError, TypeError, KeyError, OSError, requests.RequestException) as exc:
             issues.append({"assetId": asset, "reason": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)})
     total = len(items)
-    verified = total - len(issues)
     if completed_only:
-        return {"verified": verified, "issues": issues}
+        return {"verified": total - sum("assetId" in issue for issue in issues), "issues": issues}
+    verified = total - len(issues)
     if frozen is not None:
         for asset in sorted(frozen.keys() - {i["assetId"] for i in items}):
             issues.append({"assetId": asset, "reason": "结轮清单遗漏首次绑定的代表项"})
