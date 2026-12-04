@@ -2,12 +2,14 @@
 from urllib.parse import quote
 
 if __package__:
+    from . import repaint_claim
     from . import repaint_artwork as artwork
     from .repaint_cleanup import read_record
     from .repaint_delivery import check_scope_items, member_ids, source_version, write_record
     from .repaint_links import current_links, plan_groups
     from .repaint_lock import acquire
 else:
+    import repaint_claim
     import repaint_artwork as artwork
     from repaint_cleanup import read_record
     from repaint_delivery import check_scope_items, member_ids, source_version, write_record
@@ -24,16 +26,16 @@ def dispatch_items(task):
             raise ValueError("当前派单成员重复、缺少代表或已有交付")
         items[ids] = rep
         seen.update(ids)
-    if task.get("status") != 1 or task.get("done") != 0 or not items or task.get("total") != len(items):
+    if task.get("status") not in (1, 4) or task.get("done") != 0 or not items or task.get("total") != len(items):
         raise ValueError("仅可刷新待接单且零交付的完整清单")
     return items
 
 
-def batch_result(reply, batch, previous, total, *, preview):
+def batch_result(reply, batch, previous, total, *, preview, expected_status=1):
     represented = {tuple(member_ids(row["assetIds"])): row for row in reply["linked"]}
     if (reply.get("dryRun") is not preview or reply.get("skipped") != [] or
             reply.get("previousRunId") != previous or not reply.get("runId") or
-            (preview and reply["runId"] != previous) or reply.get("status") != 1 or
+            (preview and reply["runId"] != previous) or reply.get("status") != expected_status or
             reply.get("done") != 0 or reply.get("total") != total or
             len(represented) != len(reply["linked"]) or set(represented) != set(batch)):
         raise ValueError("改组回执的轮次、成员、跳过项或预计交付数量不符")
@@ -65,12 +67,53 @@ def check_versions(snapshots, rows):
             raise ValueError(f"{asset} 的原图或主图已变化或不可用")
 
 
+def detach_member(queue, project, route, state, journal):
+    step = state["detach"]
+    previous, asset = state["runId"], step["assetId"]
+    task = queue.detail(project)
+    if task.get("status") != 4 or task.get("done") != 0:
+        raise ValueError("拆组需要本机持证的零交付轮次")
+    current = dispatch_items(task)
+    before = {tuple(ids): rep for rep, ids in step["before"].items()}
+    origin = next(ids for ids in before if asset in ids)
+    unaffected = {ids: rep for ids, rep in before.items() if ids != origin}
+    expected = set(unaffected) | {(asset,), tuple(a for a in origin if a != asset)}
+    rows = {r["assetId"]: r for r in queue.assets(project, repaint_inputs=True)["items"]}
+    check_versions(state["snapshots"], rows)
+    for run in {state["seed"], previous, task["runId"]}:
+        queue.check_write_hold(project, run)
+        check_scope_items(queue.workdir(project, run), project, run,
+                          ({"memberIds": [a], "type": rows[a]["type"]} for a in origin))
+    if task["runId"] == previous:
+        if current != before:
+            raise ValueError("拆组前清单已发生变化")
+        repaint_claim.owned(queue, project, previous)
+        _, record = repaint_claim.saved(queue, project, previous)
+        reply = queue.request(route + "/asset-links/" + quote(asset, safe=""), "DELETE",
+                              protocol_headers={**repaint_claim.proof(record), "X-Repaint-Run-Id": previous})
+        task = queue.detail(project)
+        if (reply.get("runId", task.get("runId")) != task.get("runId")
+                or reply.get("previousRunId", previous) != previous or reply.get("assetId", asset) != asset):
+            raise ValueError("拆组回执与平台轮次或成员不符")
+        current = dispatch_items(task)
+    if (task["runId"] == previous or set(current) != expected
+            or any(current[ids] != rep for ids, rep in unaffected.items())):
+        raise ValueError("拆组后平台清单与本次移出成员的预期范围不符")
+    repaint_claim.successor(queue, project, previous, task["runId"])
+    state["runId"] = task["runId"]
+    del state["detach"]
+    write_record(journal, state)
+
+
 def regroup(queue, project, plan, repaint):
     seed = plan.get("runId")
     groups = [tuple(ids) for ids in plan_groups(plan, project, queue.environment)]
     if not isinstance(seed, str) or not seed or plan.get("afterRunId"):
         raise ValueError("已派单归组需要当前方案的原始 runId")
     artwork.check_access(queue, project)
+    claimed = queue.claim_protocol
+    if claimed:
+        repaint_claim.claim(queue, project, seed)
     run_folder = queue.workdir(project, seed)
     folder = artwork.artwork_folder(queue, project).parent
     folder.mkdir(parents=True, exist_ok=True)
@@ -86,6 +129,8 @@ def regroup(queue, project, plan, repaint):
                 raise ValueError("已有另一份归组方案，请先核对本项目的改组回执")
             state = {}
         task = queue.detail(project)
+        if claimed and not state.get("complete") and task.get("status") != 4:
+            raise ValueError("领取后的零交付轮次才可核验和改组")
         if state.get("complete"):
             if task.get("runId") != state["runId"]:
                 raise ValueError("该方案已完成，平台当前轮次已经变化")
@@ -112,7 +157,7 @@ def regroup(queue, project, plan, repaint):
             version = getattr(queue, "assigned_artwork_version", 2 if queue.environment == "test" else 1)
             if {a for ids in actual for a in ids} != members:
                 raise ValueError("归组方案必须与本轮全部待交付成员逐项一致")
-            if any(not any(set(ids) <= set(target) for target in groups) for ids in actual):
+            if not claimed and any(not any(set(ids) <= set(target) for target in groups) for ids in actual):
                 raise ValueError("当前派单需要拆开已有组，请先取得平台对待接单拆组的清单预览")
             previous = folder / "intake-scope.json"
             if previous.exists():
@@ -156,6 +201,9 @@ def regroup(queue, project, plan, repaint):
                      "artworkVersion": version,
                      "runId": seed, "planPath": str(path), "repaint": repaint, "snapshots": snapshots}
             write_record(journal, state)
+        if state.get("detach"):
+            detach_member(queue, project, route, state, journal)
+            task = queue.detail(project)
         if state.get("batch") or task.get("runId") != state["runId"]:
             if (state.get("environment"), state.get("projectId"), state.get("seed"),
                     set(state["snapshots"])) != (queue.environment, project, seed, members):
@@ -189,6 +237,15 @@ def regroup(queue, project, plan, repaint):
                     raise ValueError("清单成员已发生变化")
                 if set(actual) == set(groups):
                     break
+                if claimed:
+                    split = next((ids for ids in actual if not any(set(ids) <= set(g) for g in groups)), None)
+                    if split:
+                        keep = max((set(split).intersection(g) for g in groups), key=len)
+                        asset = next(a for a in split if a not in keep)
+                        state["detach"] = {"assetId": asset, "before": {rep: list(ids) for ids, rep in actual.items()}}
+                        write_record(journal, state)
+                        detach_member(queue, project, route, state, journal)
+                        continue
                 batch = [ids for ids in groups if len(ids) > 1 and ids not in actual][:50]
                 touched = {a for ids in batch for a in ids}
                 covered = [ids for ids in actual if touched.intersection(ids)]
@@ -197,7 +254,8 @@ def regroup(queue, project, plan, repaint):
                 total = len(actual) - len(covered) + len(batch)
                 body = {"runId": state["runId"], "groups": [{"assetIds": list(ids)} for ids in batch]}
                 preview = queue.request(route + "/asset-links", "POST", json={**body, "dryRun": True})
-                representatives = batch_result(preview, batch, state["runId"], total, preview=True)
+                representatives = batch_result(preview, batch, state["runId"], total, preview=True,
+                                               expected_status=4 if claimed else 1)
                 untouched = {rep: list(ids) for ids, rep in actual.items() if ids not in covered}
                 pending = {"body": body, "before": {rep: list(ids) for ids, rep in actual.items()},
                            "expected": {**untouched, **{r: list(ids) for ids, r in representatives.items()}}, "total": total}
@@ -207,13 +265,16 @@ def regroup(queue, project, plan, repaint):
             body = pending["body"]
             batch = [tuple(member_ids(row["assetIds"])) for row in body["groups"]]
             reply = queue.request(route + "/asset-links", "POST", json={**body, "dryRun": False})
-            applied = batch_result(reply, batch, body["runId"], pending["total"], preview=False)
+            applied = batch_result(reply, batch, body["runId"], pending["total"], preview=False,
+                                   expected_status=4 if claimed else 1)
             if any(pending["expected"].get(rep) != list(ids) for ids, rep in applied.items()):
                 raise ValueError("提交结果与预检代表项不一致")
             task = queue.detail(project)
             if (task.get("runId") != reply["runId"] or
                     {rep: list(ids) for ids, rep in dispatch_items(task).items()} != pending["expected"]):
                 raise ValueError("实际轮次或清单与本批提交回执不一致")
+            if claimed:
+                repaint_claim.successor(queue, project, body["runId"], reply["runId"])
             state["runId"] = reply["runId"]
             del state["batch"]
             write_record(journal, state)
@@ -244,7 +305,7 @@ def regroup(queue, project, plan, repaint):
             write_record(dest, replacement)
         receipt = {**plan, "preparationId": key, "boundRunId": state["runId"], "verified": True,
                    "artworkVersion": state.get("artworkVersion", 1),
-                   "verifiedGroupIds": group_ids}
+                   "verifiedGroupIds": group_ids, "dispatchedItems": {rep: list(ids) for ids, rep in actual.items()}}
         write_record(folder / "intake-scope.json", {"projectId": project, "environment": queue.environment,
                      "preparationId": key, "artworkVersion": receipt["artworkVersion"], "assetIds": sorted(members),
                      "sourceVersions": {a: s["source"] for a, s in state["snapshots"].items()}})

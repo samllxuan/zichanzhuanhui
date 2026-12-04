@@ -1,5 +1,6 @@
 """Durable reconciliation of individual repaint uploads."""
 import hashlib
+import io
 import json
 import os
 import re
@@ -90,6 +91,21 @@ def content_type(data):
     if len(data) > MAX_BYTES:
         raise ValueError("回传文件超过 10 MiB")
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        from PIL import Image
+        try:
+            with io.BytesIO(data) as stream:
+                with Image.open(stream, formats=["PNG"]) as png:
+                    png.verify()
+                # Pillow verifies chunks up to IEND, excluding its length and CRC.
+                if data[stream.tell()-8:stream.tell()+4] != b"\0\0\0\0IEND\xaeB\x60\x82":
+                    raise ValueError("缺少完整 PNG 结束块")
+                stream.seek(0)
+                with Image.open(stream, formats=["PNG"]) as png:
+                    for frame in range(png.n_frames):
+                        png.seek(frame)
+                        png.load()
+        except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+            raise ValueError("PNG 文件不完整或无法解码，请重新导出") from exc
         return "image/png"
     if data.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
@@ -573,6 +589,9 @@ def verify_uploads(queue, project, run):
         try:
             ack = read_record(folder / "upload-acks" / name)
             row = assets[asset]
+            primary_url = (row.get("primaryImage") or {}).get("url")
+            if not isinstance(primary_url, str) or not primary_url.strip():
+                raise ValueError("派单代表项缺少生效主图地址")
             if (item.get("done") is not True or ack.get("assetId") != asset
                     or not check_receipt(ack["receipt"], asset, run)
                     or not (ack["receipt"]["variantId"] == item.get("variantId") == item.get("currentVariantId")
@@ -599,7 +618,7 @@ def verify_uploads(queue, project, run):
                     continue
                 picture = assets[member].get("primaryImage") or {}
                 url = picture.get("url")
-                if not url or not picture.get("variantId"):
+                if not isinstance(url, str) or not url.strip() or not picture.get("variantId"):
                     raise ValueError(f"同组成员 {member} 缺少生效主图")
                 if url != row["primaryImage"].get("url"):
                     if url not in image_digests:

@@ -100,7 +100,7 @@ class ArtworkTests(unittest.TestCase):
         self.plan = {"projectId": "p", "environment": "test", "groups": [
             {"assetIds": ["B", "A"]}, {"assetIds": ["C"]}]}
         self.png = Path(tmp.name) / "reviewed.png"
-        self.png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"test image bytes")
+        Image.new("RGB", (32, 24), "blue").save(self.png)
         self.cast = {"projectId": "p", "environment": "test", "assetPersonIds": {"A": "one", "B": "one", "C": "two"},
                      "portraits": {"one": "one.png", "two": "two.png"}}
         faces = self.folder / "faces"
@@ -207,11 +207,11 @@ class ArtworkTests(unittest.TestCase):
         group = items[0]
         self.assertEqual(group["memberIds"], ["A", "B"])
         prompt = artwork.artwork_prompt(self.q, "p", group["inputId"], "新脸和剪裁", "B",
-                                       costume_review=self.costume(group, "B"))
+                                       costume_review=self.costume(group, "B"), preview=True)
         for text in ("校园至职场", "成长", "新脸和剪裁", "本项名称：B"):
             self.assertIn(text, prompt)
         self.assertNotIn("本项名称：A", prompt)
-        combined = artwork.artwork_prompt(self.q, "p", group["inputId"], "新脸和剪裁", costume_review=self.costume(group))
+        combined = artwork.artwork_prompt(self.q, "p", group["inputId"], "新脸和剪裁", costume_review=self.costume(group), preview=True)
         for asset in group["memberIds"]:
             self.assertIn("本项名称：" + asset, combined)
         self.assertEqual(artwork.group_inputs(self.q, "p")["items"][0]["inputId"], group["inputId"])
@@ -537,6 +537,7 @@ class ArtworkTests(unittest.TestCase):
         self.q.task["status"] = 1
         self.assertEqual(len(self.start_command()["delivery"]["skipped"]), 2)
         self.assertEqual(self.q.uploads, [])
+        Image.new("RGB", (32, 24), "green").save(self.png)
         self.assertTrue(self.accept(c)["delivery"]["delivered"][0]["done"])
         self.assertEqual(self.q.uploads, ["C"])
 

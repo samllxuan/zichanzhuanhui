@@ -59,8 +59,16 @@ def _review_source(queue, project, run, asset):
     if task.get("runId") != run:
         raise ValueError("平台轮次已变更")
     item = next((row for row in task["items"] if row["assetId"] == asset), None)
+    info = None
     if not item:
-        raise ValueError("本轮未找到该资产")
+        from_member = [row for row in task["items"] if any(
+            (m.get("assetId") if isinstance(m, dict) else m) == asset for m in row.get("memberIds", []))]
+        if len(from_member) != 1:
+            raise ValueError("本轮未找到唯一匹配的资产成员")
+        info = queue.request(root + "/assets/" + quote(asset, safe=""))
+        if info.get("assetId") != asset:
+            raise ValueError("视频取材详情与所选成员不匹配")
+        item = {**info, "inputUrl": (info.get("sourceImage") or {}).get("url")}
     episode, timestamp = frame_context(item)
     url = video_url(item)
     number = item.get("episodeNumber")
@@ -75,7 +83,8 @@ def _review_source(queue, project, run, asset):
                 episode = row.get("episodeId") or episode
                 break
     if not url:
-        info = queue.request(root + "/assets/" + quote(asset, safe=""))
+        if info is None:
+            info = queue.request(root + "/assets/" + quote(asset, safe=""))
         if (info.get("assetId", asset) != asset
                 or (episode and info.get("episodeId") and info["episodeId"] != episode)
                 or (number is not None and info.get("episodeNumber", number) != number)):

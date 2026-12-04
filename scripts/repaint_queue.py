@@ -16,7 +16,7 @@ if __package__:
     from . import repaint_artwork as artwork
     from . import repaint_approval
     from .repaint_assignment import Assignment, dispatch_context, dispatch_settings, members as assigned_members
-    from . import repaint_dispatch, repaint_pending
+    from . import repaint_claim, repaint_dispatch, repaint_pending
     from .repaint_settings import review_receipt_url, settings
     from .repaint_delivery import PlatformError, check_scope, reconcile, resume_uploads, verify_uploads, write_record
     from .repaint_cleanup import clean_cache, awaiting_upload_check, read_record
@@ -28,6 +28,7 @@ else:
     import repaint_artwork as artwork
     import repaint_approval
     from repaint_assignment import Assignment, dispatch_context, dispatch_settings, members as assigned_members
+    import repaint_claim
     import repaint_dispatch
     import repaint_pending
     from repaint_settings import review_receipt_url, settings
@@ -103,28 +104,47 @@ def configuration(environment="prod"):
 class Queue:
     environment = "prod"
     review_ticket = None
+    claim_protocol = False
 
     def __init__(self, config):
         self.base = config["REPAINT_API_BASE_URL"].rstrip("/")
-        if urlsplit(self.base).scheme != "https":
-            raise ValueError("需要 HTTPS 平台地址")
         self.org = config["REPAINT_API_KEY"]
         self.environment = config.get("REPAINT_ENVIRONMENT", "prod")
+        if (self.environment not in ("test", "prod") or urlsplit(self.base).scheme != "https"
+                or self.base != settings[self.environment]["assigned_api_base"].rstrip("/")
+                or settings["test"]["assigned_api_base"].rstrip("/") == settings["prod"]["assigned_api_base"].rstrip("/")):
+            raise ValueError("平台 API 地址与所选环境不匹配，请核对该部署的环境配置")
         self.runs_dir = ROOT / settings[self.environment]["runs_directory"]
         self.operator = settings[self.environment]["operator"]
+        self.claim_protocol = self.environment == "test"
 
-    def request(self, path, method="GET", *, content_type="image/png", **kwargs):
+    def request(self, path, method="GET", *, content_type="image/png", protocol_headers=None, **kwargs):
+        headers = {"Authorization": f"Bearer {self.org}"}
+        if protocol_headers:
+            headers.update(protocol_headers)
         if method in ("POST", "PATCH"):
             target = re.fullmatch(r"/repaint/projects/([^/]+)/runs/([^/]+)/assets/[^/]+/candidates", path)
             project_path = re.fullmatch(r"/projects/([^/]+)(?:/asset-links)?", path)
             if target:
                 self.check_write_hold(*target.groups())
+                if self.claim_protocol:
+                    _, record = repaint_claim.saved(self, *target.groups())
+                    headers.update(repaint_claim.proof(record))
             elif project_path and (kwargs.get("json") or {}).get("runId"):
-                self.check_write_hold(project_path[1], kwargs["json"]["runId"])
-        headers = {"Authorization": f"Bearer {self.org}"}
+                body = kwargs["json"]
+                self.check_write_hold(project_path[1], body["runId"], starting=(
+                    method == "PATCH" and path == "/projects/" + project_path[1]
+                    and body.get("repaintStatus") == 3))
+                if self.claim_protocol:
+                    _, record = repaint_claim.saved(self, project_path[1], body["runId"])
+                    if not record.get("claimToken"):
+                        raise ValueError("本轮须先由项目执行窗口领取")
+                    headers.update(repaint_claim.proof(record))
         if method in {"PATCH", "POST", "DELETE"}:
             headers["X-Operator"] = quote(self.operator)
-        if method == "POST":
+        if "json" in kwargs:
+            headers["Content-Type"] = "application/json"
+        elif method == "POST":
             headers["Content-Type"] = content_type
         timeout = (12, 120)
         if method == "POST" and path.endswith("/candidates") and isinstance(kwargs.get("data"), bytes):
@@ -196,10 +216,11 @@ class Queue:
         waiting, inventory, ready = [], [], []
         unavailable = []
         waiting_admin = []
+        waiting_start = []
 
-        def lookup(entry):
+        def lookup(entry, read=None):
             try:
-                return self.detail(entry["projectId"])
+                return read() if read else self.detail(entry["projectId"])
             except PlatformError as exc:
                 if exc.status != 408 and not 500 <= exc.status < 600:
                     raise
@@ -213,7 +234,7 @@ class Queue:
             project = row["projectId"]
             entry = {"projectId": project, "name": row.get("name")}
             task = None
-            if row["repaintStatus"] in (1, 3):
+            if row["repaintStatus"] in (1, 3, 4):
                 auto = self.workdir(project)
                 held = {}
                 for directory in auto.glob("*"):
@@ -241,6 +262,31 @@ class Queue:
                             unavailable.append({**entry, "runId": run, **held[run]})
                         continue
             pending_links = artwork.unfinished_regroup(self, project)
+            if self.claim_protocol and row["repaintStatus"] == 1:
+                pending.append(entry)
+                continue
+            if self.claim_protocol and row["repaintStatus"] == 4:
+                task = task or lookup(entry)
+                if not task or task.get("status") != 4:
+                    continue
+                run = task["runId"]
+                _, record = repaint_claim.saved(self, project, run)
+                seed = pending_links["seed"] if pending_links else record.get("seed")
+                if not seed:
+                    continue
+                _, record = repaint_claim.saved(self, project, seed)
+                if not record or record.get("conflict"):
+                    continue
+                if record.get("claimToken"):
+                    owner = lookup(entry, lambda: repaint_claim.inspect(self, project, run, record))
+                    if not owner or owner.get("owned") is not True or owner.get("status") != 4:
+                        continue
+                    if not artwork.dispatch_problem(self, project, task, require_verified=True):
+                        resume.append({**entry, "runId": run, "claimed": True, "readyToStart": True})
+                        continue
+                prepare.append({**entry, "runId": seed, "effectiveRunId": run, "claimed": bool(record.get("claimToken")),
+                                **({"planPath": pending_links["planPath"], "repaint": pending_links["repaint"]} if pending_links else {})})
+                continue
             if pending_links and row["repaintStatus"] == 1:
                 prepare.append({**entry, "planPath": pending_links["planPath"], "runId": pending_links["seed"],
                                 "repaint": pending_links["repaint"]})
@@ -272,7 +318,9 @@ class Queue:
             elif row["repaintStatus"] in (2, 3):
                 # Only resume runs this installation actually started.
                 folder = self.workdir(project)
-                marked = [p.parent for p in folder.glob("*/started")]
+                marked = {p.parent for p in folder.glob("*/started")}
+                if row["repaintStatus"] == 3:
+                    marked.update(p.parent for p in folder.glob("*/start-intent.json"))
                 if row["repaintStatus"] == 2:
                     marked = [p for p in marked if awaiting_upload_check(p)]
                 if marked:
@@ -282,6 +330,16 @@ class Queue:
                     run = task.get("runId")
                     if run and self.workdir(project, run) in marked:
                         if task.get("status") == 3:
+                            work = self.workdir(project, run)
+                            intent = work / "start-intent.json"
+                            if intent.is_file() and not self.confirmed_start(project, run):
+                                if read_record(intent).get("outcome") != "conflict":
+                                    entry = {**entry, "runId": run}
+                                    if (work / "start-receipt.json").exists():
+                                        waiting_start.append(entry)
+                                    else:
+                                        resume.append({**entry, "startReadbackOnly": True})
+                                continue
                             resuming = {**entry, "runId": run}
                             if self.environment == "prod":
                                 try:
@@ -316,6 +374,8 @@ class Queue:
             result["unavailableProjects"] = unavailable
         if waiting_admin:
             result["waitingForAdmin"] = waiting_admin
+        if waiting_start:
+            result["waitingForStartOwner"] = waiting_start
         return result
 
     def workdir(self, project, run=None):
@@ -449,10 +509,26 @@ class Queue:
         write_record(path, result)
         return result
 
-    def check_write_hold(self, project, run):
+    def check_write_hold(self, project, run, *, starting=False):
         hold = repaint_approval.admin_hold(self.workdir(project, run), self.environment, project, run)
         if hold:
             raise ValueError(f"本轮正在等待管理员处理审批：{hold['record']}")
+        if not starting:
+            self.check_start_owner(project, run)
+
+    def check_start_owner(self, project, run):
+        folder = self.workdir(project, run)
+        if (folder / "start-intent.json").exists() and not self.confirmed_start(project, run):
+            if self.claim_protocol and repaint_claim.owned(self, project, run)["status"] == 4:
+                return  # The platform still permits this owner to reconcile the manifest.
+            raise ValueError("本轮领取归属待核，请先用 start 核对平台回执")
+
+    def confirmed_start(self, project, run):
+        path = self.workdir(project, run) / "start-receipt.json"
+        receipt = read_record(path) if path.is_file() else {}
+        return ((receipt.get("environment"), receipt.get("projectId"), receipt.get("runId"),
+                 receipt.get("status")) == (self.environment, project, run, 3)
+                and receipt.get("ownershipConfirmed", True) is True)
 
     def dispatch_link_check(self, project, task):
         return prepared_dispatch(self, project, task, validate=artwork.require_dispatch)
@@ -488,12 +564,13 @@ class Queue:
         return result
 
     def group_prompt(self, project, run, asset, design, *, costume_review=None, structured=False):
+        self.check_start_owner(project, run)
         if artwork.drawing_paused(self, project):
             raise ValueError("该项目的按组转绘已暂停")
         prepared = artwork.preparing_dispatch(self, project)
         if prepared:
             task = self.detail(project)
-            if task.get("runId") != run or task.get("status") not in (1, 3):
+            if task.get("runId") != run or task.get("status") not in (1, 3, 4):
                 raise ValueError("本轮任务已变更，请重新取单")
             artwork.require_dispatch(self, project, task)
             plan, _ = artwork.verified_plan(self, project)
@@ -515,6 +592,11 @@ class Queue:
         archive = path.parent / "pre-dispatch-links.json"
         bound = read_record(archive) if archive.is_file() else {}
         artwork.check_production_workflow(self, bound)
+        if not human and bound.get("verified"):
+            ids = artwork.member_ids(item["memberIds"])
+            approval = artwork.artwork_folder(self, project) / "approvals" / (artwork.digest_record(ids) + ".json")
+            if approval.is_file():
+                artwork.redraw_group(self, project, read_record(approval)["inputId"], "已按派单开始重绘")
         if human and (artwork.artwork_version(bound) == 2 or (self.environment == "test" and prepared)):
             folder = artwork.artwork_folder(self, project)
             groups = read_record(folder / "worklist.json")["items"]
@@ -557,7 +639,7 @@ class Queue:
                     and awaiting_upload_check(folder)):
                 yield {"working": True, "runId": run, "status": 2, "readbackOnly": True}
                 return
-            if task.get("runId") != run or task.get("status") not in (1, 3):
+            if task.get("runId") != run or task.get("status") not in (1, 3, 4):
                 yield {"working": False, "reason": "stale-run"}
                 return
             scope_path = folder / "scope.json"
@@ -566,29 +648,90 @@ class Queue:
                     or (scope.get("projectId", project), scope.get("runId", run)) != (project, run)):
                 yield {"working": False, "reason": "project-paused-or-out-of-scope"}
                 return
-            if task["status"] == 3 and not marker.exists():
-                yield {"working": False, "reason": "started-elsewhere"}
+            intent = folder / "start-intent.json"
+            receipt_path = folder / "start-receipt.json"
+            identity = {"environment": self.environment, "projectId": project, "runId": run}
+            manifest = None
+            if self.claim_protocol and task["status"] in (1, 4):
+                repaint_claim.claim(self, project, run)
+                ownership = repaint_claim.owned(self, project, run)
+                manifest = ownership.get("manifestToken")
+                task = self.detail(project)
+                if (ownership["status"] != 4 or not manifest or (task.get("runId"), task.get("status")) != (run, 4)):
+                    raise ValueError("须从已领取的当前清单重新核验开工")
+                repaint_pending.dispatch_items(task)
+            if task["status"] == 1 and self.confirmed_start(project, run):
+                yield {"working": False, "reason": "awaiting-start-readback", "runId": run}
                 return
+            if task["status"] == 3:
+                if self.claim_protocol and repaint_claim.saved(self, project, run)[1].get("claimToken"):
+                    ownership = repaint_claim.owned(self, project, run)
+                    if ownership["status"] != 3:
+                        raise ValueError("本轮开工归属或状态已变化")
+                    if not self.confirmed_start(project, run):
+                        write_record(receipt_path, {**identity, "status": 3, "source": "claim-readback",
+                                                    "ownershipConfirmed": True, "claimId": ownership["claimId"]})
+                    marker.touch(exist_ok=True)
+                elif self.confirmed_start(project, run):
+                    marker.touch(exist_ok=True)
+                elif intent.exists() or marker.exists():
+                    # A competing installation may have won the same PATCH. Status alone
+                    # proves that the round started, never which installation started it.
+                    if not intent.exists():
+                        write_record(intent, identity)
+                    write_record(receipt_path, {**identity, "status": 3, "source": "platform-readback",
+                                                "ownershipConfirmed": False})
+                    yield {"working": False, "reason": "start-owner-unconfirmed", "runId": run}
+                    return
+                else:
+                    yield {"working": False, "reason": "started-elsewhere"}
+                    return
             first_prod_start = self.environment == "prod" and task["status"] == 1
-            if first_prod_start or artwork.preparing_dispatch(self, project):
-                problem = artwork.dispatch_problem(self, project, task, require_verified=first_prod_start)
+            if first_prod_start or manifest or artwork.preparing_dispatch(self, project):
+                problem = artwork.dispatch_problem(self, project, task, require_verified=first_prod_start or bool(manifest))
                 if problem:
                     yield {"working": False, "runId": run, **problem}
                     return
+                if manifest:
+                    folder_pre = artwork.artwork_folder(self, project).parent
+                    scope = read_record(folder_pre / "intake-scope.json")
+                    live_assets = {row["assetId"]: row for row in self.assets(project, repaint_inputs=True)["items"]}
+                    for asset, version in scope["sourceVersions"].items():
+                        if asset not in live_assets or artwork.source_version(live_assets[asset]["sourceImage"]) != version:
+                            raise ValueError("领取后原图版本发生变化，请重新核验清单")
+                    state = read_record(folder_pre / "pending-links.json") if (folder_pre / "pending-links.json").is_file() else {}
+                    if state.get("runId") == run:
+                        repaint_pending.check_versions(state["snapshots"], live_assets)
+                    if any(not (row.get("inputUrl") or "").strip() for row in task["items"]):
+                        raise ValueError("当前清单有代表项缺少原图，请先核实")
                 if repaint_dispatch.requested(self, project):
                     receipt, _ = artwork.verified_plan(self, project)
                     if receipt.get("boundRunId") in (None, run):
                         repaint_dispatch.dispatch_prepared(self, project, existing_run=run)
                 self.dispatch_link_check(project, task)  # Bind the verified plan to this run before starting.
-            if task["status"] == 1:
+            if task["status"] in (1, 4):
                 # Persist intent before PATCH so a lost response can be reconciled.
-                marker.touch()
-                result = self.request("/projects/" + quote(project, safe=""), "PATCH",
-                                      json={"repaintStatus": 3, "runId": run})
+                write_record(intent, identity)
+                try:
+                    result = self.request("/projects/" + quote(project, safe=""), "PATCH",
+                                          json={"repaintStatus": 3, "runId": run, **({"manifestToken": manifest} if manifest else {})})
+                except PlatformError as exc:
+                    if exc.status != 409:
+                        raise
+                    if manifest:
+                        yield {"working": False, "reason": "recheck-claim-and-manifest", "runId": run}
+                        return
+                    write_record(intent, {**identity, "outcome": "conflict"})
+                    yield {"working": False, "reason": "start-conflict", "runId": run}
+                    return
                 if result.get("status") != 3 or result.get("runId") != run:
                     raise RuntimeError("开工回执未匹配当前轮次，请回读项目详情")
-                write_record(folder / "start-receipt.json", {"environment": self.environment,
-                             "projectId": project, "runId": result["runId"], "status": result["status"]})
+                write_record(receipt_path, {**identity, "status": 3, "source": "patch-response", "ownershipConfirmed": True})
+                live = self.detail(project)
+                if (live.get("runId"), live.get("status")) != (run, 3):
+                    yield {"working": False, "reason": "awaiting-start-readback", "runId": run}
+                    return
+                marker.touch()
             lease = {"working": True, "runId": run, "status": 3}
             delivery = artwork.auto_deliver(self, project, run) if deliver_ready else None
             if delivery is not None:
@@ -667,6 +810,10 @@ def main():
     parser.add_argument("--assigned-run", help="限定正式服执行窗口的原始派单及经核验的后续轮次")
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("poll")
+    for name in ("claim", "claim-status"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("project")
+        cmd.add_argument("run")
     commands.add_parser("dispatch-settings", help="只读查询本部署的队列授权出处、交接路径和并发配置")
     reviewer = commands.add_parser("window-review", help="读取指定执行窗口最近实际生效的审批人")
     reviewer.add_argument("thread_id")
@@ -705,6 +852,11 @@ def main():
     staged_prompt.add_argument("input_id")
     staged_prompt.add_argument("design", type=Path)
     staged_prompt.add_argument("--reference-asset", help="选用同组中已核实的参考成员")
+    staged_prompt.add_argument("--preview", action="store_true", help="仅查看提示词，保留现有验收版本")
+    redraw = commands.add_parser("redraw-group", help="退回本组待传图，暂停旧版发送")
+    redraw.add_argument("project")
+    redraw.add_argument("input_id")
+    redraw.add_argument("--reason", required=True)
     generation = commands.add_parser("record-generation", help="把本次生成编号绑定到实际输出的 PNG")
     generation.add_argument("project")
     generation.add_argument("input_id")
@@ -798,7 +950,7 @@ def main():
         elif args.cmd == "resume-uploads":
             args.pending_only = True
     scoped_commands = {"prepare-links", "start", "task-inputs", "review-video", "candidate-frames", "record-identity-review", "group-inputs",
-                       "group-prompt", "accept-group", "deliver-groups", "resume-uploads", "verify-uploads"} | casting_commands
+                       "group-prompt", "redraw-group", "accept-group", "deliver-groups", "resume-uploads", "verify-uploads"} | casting_commands
     if args.assigned_run or args.cmd in {"capture-dispatch", "assigned-task"}:
         if args.env != "prod" or (args.assigned_run and args.cmd not in scoped_commands):
             parser.error("该命令不在正式服已派单执行范围内")
@@ -857,6 +1009,14 @@ def main():
         queue.review_ticket = ticket
     if args.cmd == "poll":
         result = queue.pending()
+    elif args.cmd in ("claim", "claim-status"):
+        if not queue.claim_protocol:
+            parser.error("领取协议仅在对应测试部署启用")
+        if args.cmd == "claim":
+            result = repaint_claim.claim(queue, args.project, args.run)
+        else:
+            _, record = repaint_claim.saved(queue, args.project, args.run)
+            result = repaint_claim.public(repaint_claim.inspect(queue, args.project, args.run, record))
     elif args.cmd == "begin-preparation":
         result = artwork.begin_preparation(queue, args.project)
     elif args.cmd == "prepare-links":
@@ -890,10 +1050,12 @@ def main():
     elif args.cmd == "face-choice":
         result = artwork.casting.choose(queue, args.project, args.input_id, key=args.key,
                                         categories=args.category, reason=args.reason, catalog_id=args.catalog_id)
+    elif args.cmd == "redraw-group":
+        result = artwork.redraw_group(queue, args.project, args.input_id, args.reason)
     elif args.cmd == "group-prompt":
         result = artwork.artwork_prompt(queue, args.project, args.input_id, args.design.read_text(encoding="utf-8-sig"),
                                         args.reference_asset, costume_review=read_record(args.costume_review) if args.costume_review else None,
-                                        structured=args.json)
+                                        structured=args.json, preview=args.preview)
         if not args.json:
             print(result)
             return

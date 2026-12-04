@@ -4,12 +4,13 @@
 
 | 请求（相对 API 根路径） | 用途 |
 | --- | --- |
-| GET /projects | 按游标遍历平台 Key 可见的各组织项目。repaintStatus 0 为未发起，1 为待领取，3 为处理中，2 为已转绘。 |
+| GET /projects | 按游标遍历平台 Key 可见的各组织项目。repaintStatus 0 为未发起，1 为待领取，测试服 4 为已领取，3 为处理中，2 为已转绘。 |
 | GET /projects/{projectId} | 核对项目、创作目标和 repaintTask 的 runId、status、交付信息。runId 由平台提供。派单原图为未完成任务项的 inputUrl。通过同一项的 assetId 回传，用项目详情该项的 done、variantId 和 currentVariantId 核验。 |
 | GET /repaint/projects/{projectId} | 直接取本轮清单。关联组使用清单中的代表 assetId 交付一次。 |
 | GET、POST /repaint/projects/{projectId}/runs | 测试服状态 0 时先 GET 预览，核对每个 linkGroupId、assetId、memberIds 和单项。向同一路径 POST 刚核验的 token，保存 runId 并回读项目详情。 |
 | GET /projects/{projectId}/episodes | 按 episodeId 或 episodeNumber 匹配分集。sourceVideo.url 是原片，sourceVideo.previewUrl 是转码预览。 |
-| PATCH /projects/{projectId} | 开工时提交 repaintStatus 为 3 和本轮 runId；核验响应中的 status 和 runId。 |
+| POST、GET /repaint/projects/{projectId}/runs/{runId}/claim | 测试服 POST 携带已持久保存的 UUID v4 作为 Idempotency-Key，GET 携带 X-Repaint-Claim-Token 核对 owned、status。状态 4 的持证回读同时返回 manifestToken。 |
+| PATCH /projects/{projectId} | 提交 repaintStatus 为 3 和当前 runId。测试服同时携带领取凭证和刚核验清单的 manifestToken，回读状态、轮次和归属。首次交付携带该轮的领取凭证。 |
 | GET /projects/{projectId}/assets?types=character,scene,prop | 每页 limit=200，传回 nextCursor 直至为空。按 assetId 去重，读取 sourceImage、primaryImage。重复记录内容有变化时重新读取。 |
 | GET /projects/{projectId}/assets/{assetId} | 取角色详情、候选帧或原片视频等核对信息，上传前核对原片版本、当前主图和关联成员。 |
 | POST /repaint/projects/{projectId}/runs/{runId}/assets/{assetId}/candidates?setAsPrimary=true | 平台派单使用平台 Key，携带 X-Operator，按同一任务项上传 PNG。核对 done 为 true，variantId、currentVariantId 与回执一致。接口支持 PNG、JPEG、WebP、GIF，Content-Type 与实际内容匹配，单图上限 10 MiB。工作区定妆成品使用验收通过的无额外标注 PNG。映射文件的 imagePath、成品包和平台主图指向同一份图片内容。 |
@@ -49,7 +50,7 @@
 | 建组 | `POST /projects/{projectId}/asset-links`，正文为 `{"groups":[{"assetIds":["A","B"]}],"dryRun":true}`。预检通过后将 `dryRun` 改为 `false`。 | 核对 `linked`、`skipped`、`movedFrom` 和 `propagatedAssetIds`，再从各成员详情回读组号、成员和主图。 |
 | 移出成员 | `DELETE /projects/{projectId}/asset-links/{assetId}` | 回读该成员及原组其他成员。原组只剩一个成员时，对外显示为未关联。 |
 
-平台根据分组生成交付清单，同组向代表资产交付一次。测试服平台 Key 文档第 5 节支持在状态 1、零交付时调用 `POST /projects/{projectId}/asset-links`，正文含当前 `runId`、`groups` 和 `dryRun`。每批最多 50 组，每组 2–200 个成员。先预检预计数量和成员，正式提交后从回执读取有效的 `runId`，供下一批或开工使用。响应丢失时用原 `runId` 和原批次重试。各成员保留既有主图。状态 3 的待交付成员仍冻结，结轮后可按授权补关联。见[派单前准备](schedule.md#派单前准备)。
+平台根据分组生成交付清单，同组向代表资产交付一次。测试服平台 Key 文档第 5 节支持在领取后的状态 4、零交付时持 X-Repaint-Claim-Token 调用 `POST /projects/{projectId}/asset-links`，正文含当前 `runId`、`groups` 和 `dryRun`。每批最多 50 组，每组 2–200 个成员。先预检预计数量和成员，正式提交后从回执读取有效的 `runId`，供下一批或开工使用。响应丢失时用原 `runId` 和原批次重试。拆组用 DELETE 和成员自己的 ID，请求头同时携带领取凭证和 X-Repaint-Run-Id。改组后的轮次继承该凭证。各成员保留既有主图。状态 3 的待交付成员仍冻结，结轮后可按授权补关联。见[派单前准备](schedule.md#派单前准备)。
 
 测试服全流程在关联回读后核对派单预览并自动创建轮次。`readyForDispatch` 表示关联已核验，`dispatch.runId` 对应已在平台回读的派单。组号、成员集合、单项或实际清单不符时暂停该项目的派单或开工。关联、派单和结轮修图的接口约定见[测试服文档](https://local.zhihuixing.cc:14553/api/open/guide/video?scope=repaint)。
 

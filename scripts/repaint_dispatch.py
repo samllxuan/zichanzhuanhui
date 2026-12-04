@@ -112,7 +112,7 @@ def dispatch_prepared(queue, project, plan=None, *, existing_run=None):
                     raise
                 break
             known_run = reply.get("runId")
-            if not isinstance(known_run, str) or not known_run or reply.get("status") not in (1, 2, 3):
+            if not isinstance(known_run, str) or not known_run or reply.get("status") not in (1, 2, 3, 4):
                 raise ValueError("派单回执缺少有效轮次，保留原 token 待核")
             state["runId"] = known_run
             write_record(path, state)
@@ -123,7 +123,7 @@ def dispatch_prepared(queue, project, plan=None, *, existing_run=None):
                 or detail.get("repaintStatus") != task.get("status")
                 or (known_run and known_run != task["runId"])):
             raise ValueError("创建回执与当前轮次不一致")
-        if task.get("status") not in (1, 3) and not (known_run and task.get("status") == 2):
+        if task.get("status") not in (1, 3, 4) and not (known_run and task.get("status") == 2):
             raise ValueError("当前轮次不属于这次派单请求")
         real = {i["assetId"]: member_ids(i["memberIds"]) for i in task["items"]}
         if (len(real) != len(expected) or len(task["items"]) != len(real)

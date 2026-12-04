@@ -171,6 +171,8 @@ class LinkTests(unittest.TestCase):
 
     @patch("scripts.repaint_queue.requests.request")
     def test_delete_carries_operator(self, request):
+        from scripts.repaint_settings import settings
+        self.enterContext(patch.dict(settings["prod"], assigned_api_base="https://invalid.example"))
         request.return_value.status_code = 200
         q = Queue({"REPAINT_API_BASE_URL": "https://invalid.example", "REPAINT_API_KEY": "test"})
         q.request("/projects/p/asset-links/A", "DELETE")

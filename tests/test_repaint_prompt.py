@@ -16,6 +16,7 @@ class PromptTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.enterContext(patch.dict(repaint_queue.settings["test"], assigned_api_base="https://example.invalid"))
         self.queue = repaint_queue.Queue({"REPAINT_API_BASE_URL": "https://example.invalid",
                                           "REPAINT_API_KEY": "test", "REPAINT_ENVIRONMENT": "test"})
         self.queue.runs_dir = Path(tmp.name)

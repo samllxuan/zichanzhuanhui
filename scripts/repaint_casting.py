@@ -139,17 +139,30 @@ def casting_state(faces, snapshot):
 
 def prompt_reference(faces, snapshot):
     _, choice, portrait = casting_state(faces, snapshot)
+    return selected_reference(faces, choice, portrait)
+
+
+def selected_reference(faces, choice, portrait):
     if choice and choice["source"] == "library" and not choice.get("portraitSha256"):
         return reference(faces, choice)
     return portrait if not choice or choice.get("portraitSha256") else None
 
 
-def check_review(faces, snapshot, review, *, pin=False):
+def selection(person, choice):
+    result = {"personId": person, "source": choice["source"] if choice else "project"}
+    if choice and choice["source"] == "library":
+        result.update({k: choice[k] for k in ("bucket", "key", "sourceSha256")})
+    return result
+
+
+def check_review(faces, snapshot, review, *, pin=False, generation=None):
     # Share the decision lock with candidate selection and concurrent first acceptance.
     with ((faces / "casting.lock").open("a+") if pin else nullcontext()) as lock:
         if pin:
             art.acquire(lock)
         person, choice, portrait = casting_state(faces, snapshot)
+        if generation is not None and generation.get("castingSelection") != selection(person, choice):
+            raise ValueError("本次生成与当前选角决定不一致，请使用当前选角重新出图")
         if person != review["personId"] or not portrait or hashlib.sha256(portrait.read_bytes()).hexdigest() != review["portraitSha256"]:
             raise ValueError("人物或已验收正脸发生变化")
         if not choice:

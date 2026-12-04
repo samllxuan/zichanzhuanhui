@@ -1,0 +1,121 @@
+"""Persistent, run-bound credentials for the test platform's exclusive claim API."""
+from urllib.parse import quote
+from uuid import uuid4
+
+if __package__:
+    from .repaint_cleanup import read_record
+    from .repaint_delivery import PlatformError, write_record
+    from .repaint_lock import acquire
+else:
+    from repaint_cleanup import read_record
+    from repaint_delivery import PlatformError, write_record
+    from repaint_lock import acquire
+
+
+def route(project, run):
+    return "/repaint/projects/{}/runs/{}/claim".format(quote(project, safe=""), quote(run, safe=""))
+
+
+def saved(queue, project, run):
+    folder = queue.workdir(project, run)
+    paths = [folder / "claim.json", *folder.parent.glob("*/claim.json")]
+    for path in dict.fromkeys(paths):
+        if path.is_file():
+            record = read_record(path)
+            if ((record["environment"], record["projectId"], record["seed"]) !=
+                    (queue.environment, project, path.parent.name)):
+                raise ValueError("本地领取记录归属不符")
+            if run in record["runs"] and not record.get("released"):
+                return path, record
+    return folder / "claim.json", {}
+
+
+def proof(record):
+    return {"X-Repaint-Claim-Token": record["claimToken"]} if record.get("claimToken") else {}
+
+
+def inspect(queue, project, run, record):
+    reply = queue.request(route(project, run), protocol_headers=proof(record))
+    if reply.get("runId") != run or reply.get("status") not in (1, 2, 3, 4):
+        raise ValueError("领取归属回读的轮次或状态不符")
+    return reply
+
+
+def public(reply):
+    return {k: reply.get(k) for k in ("runId", "status", "claimId", "operator", "owned")}
+
+
+def owned(queue, project, run):
+    _, record = saved(queue, project, run)
+    reply = inspect(queue, project, run, record)
+    if not record.get("claimToken") or reply.get("owned") is not True or not reply.get("claimId"):
+        raise ValueError("本机未持有当前轮次的有效领取凭证")
+    return reply
+
+
+def check_access(queue, project, run):
+    if not queue.claim_protocol:
+        raise ValueError("当前部署未启用独占领取接口")
+    problem = queue.assignment_problem(project, run)
+    if problem:
+        raise ValueError(f"领取须由本项目执行窗口处理 {problem}")
+    folder = queue.workdir(project, run)
+    for path in (folder / "scope.json", folder / "dispatch.json",
+                 folder.parents[1] / "pre-dispatch" / "artwork" / "scope.json"):
+        if path.is_file() and read_record(path).get("hold"):
+            raise ValueError("本项目或轮次已暂停")
+    queue.check_write_hold(project, run, starting=True)
+
+
+def claim(queue, project, run):
+    check_access(queue, project, run)
+    folder = queue.workdir(project)
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "claim.lock").open("a+b") as lock:
+        acquire(lock)
+        path, record = saved(queue, project, run)
+        task = queue.detail(project)
+        current = task.get("runId")
+        if record and record["operator"] != queue.operator:
+            raise ValueError("恢复领取须使用原操作员和平台 Key")
+        if record.get("claimToken") and current in record["runs"]:
+            ownership = inspect(queue, project, current, record)
+            if ownership.get("owned") is True and ownership.get("claimId"):
+                return public(ownership)
+            if current != run or (task.get("status"), ownership["status"]) != (1, 1):
+                raise ValueError("本机未持有当前轮次的有效领取凭证")
+            # A released seed can be claimed again only as a new logical request.
+            write_record(path, {**record, "released": True})
+            record = {}
+        if not record or (record.get("conflict") and task.get("status") == 1):
+            if task.get("runId") != run or task.get("status") != 1:
+                raise ValueError("仅可竞争领取当前待领取轮次")
+            path = queue.workdir(project, run) / "claim.json"
+            record = {"environment": queue.environment, "projectId": project, "seed": run, "runs": [run],
+                      "operator": queue.operator, "requestId": str(uuid4())}
+            write_record(path, record)
+        try:
+            reply = queue.request(route(project, record["seed"]), "POST", json={},
+                                  protocol_headers={"Idempotency-Key": record["requestId"]}, content_type="application/json")
+        except PlatformError as exc:
+            if exc.status == 409:
+                write_record(path, {**record, "conflict": True})
+            raise
+        actual = reply.get("runId")
+        if not actual or not reply.get("claimToken") or reply.get("status") not in (2, 3, 4):
+            raise ValueError("领取响应不完整，保留原请求号供续跑")
+        queue.workdir(project, actual)
+        record.update(claimToken=reply["claimToken"], runs=list(dict.fromkeys([*record["runs"], actual])))
+        write_record(path, record)
+        return public(owned(queue, project, actual))
+
+
+def successor(queue, project, previous, run):
+    with (queue.workdir(project) / "claim.lock").open("a+b") as lock:
+        acquire(lock)
+        path, record = saved(queue, project, previous)
+        reply = inspect(queue, project, run, record)
+        if reply.get("owned") is not True or reply.get("status") != 4:
+            raise ValueError("改组后未能确认新轮次继承原领取凭证")
+        if run not in record["runs"]:
+            write_record(path, {**record, "runs": [*record["runs"], run]})

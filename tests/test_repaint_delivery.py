@@ -17,12 +17,15 @@ from scripts import repaint_queue
 from scripts.repaint_cleanup import local_hold, read_record
 
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"local test payload"
+with io.BytesIO() as sample:
+    Image.new("RGB", (32, 24), "navy").save(sample, "PNG")
+    PNG = sample.getvalue()
 DIGEST = hashlib.sha256(PNG).hexdigest()
 
 
 class UploadTransportTests(unittest.TestCase):
     def test_candidate_post_streams_from_byte_zero_on_each_attempt(self):
+        self.enterContext(patch.dict(repaint_queue.settings["prod"], assigned_api_base="https://example.invalid"))
         queue = repaint_queue.Queue({"REPAINT_API_BASE_URL": "https://example.invalid",
                                      "REPAINT_API_KEY": "test"})
         route = "/repaint/projects/p/runs/r/assets/A/candidates"
@@ -524,7 +527,7 @@ class DeliveryTests(unittest.TestCase):
 
     def test_older_raw_receipt_verified_against_opening_evidence(self):
         self.queue.item.update(done=True, variantId="v9", currentVariantId="v9")
-        self.queue.info["primaryImage"] = {"variantId": "v9"}
+        self.queue.info["primaryImage"] = {"variantId": "v9", "url": "https://media.invalid/v9"}
         delivery.write_record(self.ack, {"assetId": "A", "sha256": DIGEST, "receipt": {
             "assetId": "A", "runId": "r", "done": True, "variantId": "v9"}})
         delivery.write_record(self.folder / "input-versions.json", {"A": {"linkGroupId": None}})

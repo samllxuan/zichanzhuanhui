@@ -61,7 +61,9 @@ def digest_record(value):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def check_face_review(folder, snapshot, approval):
+def check_face_review(folder, snapshot, approval, *, for_delivery=False):
+    if approval.get("redrawPending"):
+        raise ValueError("该组成图已退回重绘，等待新版验收")
     if not casting.human(snapshot):
         return
     review = approval.get("faceReview")
@@ -86,7 +88,7 @@ def check_face_review(folder, snapshot, approval):
             or hashlib.sha256(portrait.read_bytes()).hexdigest() != review.get("portraitSha256")):
         raise ValueError("验收使用的正脸与该人物当前定脸不一致")
     if artwork_version(snapshot) == 2:
-        check_generation(folder, approval)
+        check_generation(folder, approval, current=for_delivery)
     if snapshot["environment"] == "test" or artwork_version(snapshot) == 2:
         casting.check_review(faces, snapshot, review)
 
@@ -196,7 +198,7 @@ def unfinished_regroup(queue, project):
 
 
 def dispatch_problem(queue, project, task, *, require_verified=False):
-    if task.get("status") not in (1, 3) or (not require_verified and not preparing_dispatch(queue, project)):
+    if task.get("status") not in (1, 3, 4) or (not require_verified and not preparing_dispatch(queue, project)):
         return None
     if unfinished_regroup(queue, project):
         return {"reason": "awaiting-verified-links", "detail": "待接单轮次正在改组，完成平台清单回读后再开工"}
@@ -220,6 +222,10 @@ def dispatch_problem(queue, project, task, *, require_verified=False):
             coverage = {"expectedAssets": len(required), "receivedAssets": len(seen),
                         "missingMembers": sorted(required - seen)}
         receipt, groups = verified_plan(queue, project)
+        if receipt.get("boundRunId") == run and receipt.get("dispatchedItems") is not None:
+            current = {row["assetId"]: member_ids(row["memberIds"]) for row in task["items"]}
+            if current != receipt["dispatchedItems"]:
+                raise ValueError("平台代表项或成员与已核验的派单清单不符")
         if require_verified and receipt.get("afterRunId") == run:
             raise ValueError("关联方案适用于本轮结束后，请先核对当前派单分组")
         previous = receipt.get("boundRunId")
@@ -379,7 +385,7 @@ def group_snapshot(queue, project, ids, brief, *, retry_reads=False, plan=None):
 def preparation_brief(queue, project, detail, plan):
     task = detail.get("repaintTask") or {}
     run = task.get("runId")
-    if (run and task.get("status") in (1, 3) and run != plan.get("afterRunId")
+    if (run and task.get("status") in (1, 3, 4) and run != plan.get("afterRunId")
             and plan.get("boundRunId") in (None, run) and not dispatch_problem(queue, project, task)):
         return project_brief(detail)
     return project_brief(dict(detail, repaintTask=None))
@@ -433,6 +439,9 @@ def load_input(queue, project, key):
 def validate_input(queue, project, snapshot, detail, *, brief=None):
     if detail.get("projectId") != project:
         raise ValueError("平台返回了其他项目")
+    task = detail.get("repaintTask") or {}
+    if task.get("status") == 3:
+        queue.check_start_owner(project, task["runId"])
     if hasattr(queue, "check_group_scope"):
         queue.check_group_scope(snapshot)
     ids = member_ids(snapshot["members"])
@@ -451,13 +460,58 @@ def check_production_workflow(queue, record):
         raise ValueError("新版正式转绘须由本轮 --assigned-run 执行窗口操作")
 
 
-def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume_review=None, structured=False):
+def redraw_group(queue, project, key, reason):
+    check_access(queue, project)
+    plan, _ = verified_plan(queue, project)
+    check_production_workflow(queue, plan)
+    snapshot = load_input(queue, project, key)
+    if hasattr(queue, "check_group_scope"):
+        queue.check_group_scope(snapshot)
+    ids = member_ids(snapshot["members"])
+    folder = artwork_folder(queue, project)
+    path = folder / "approvals" / (digest_record(ids) + ".json")
+    if not reason.strip():
+        raise ValueError("请记录该组重绘原因")
+
+    def withdraw(work=None, asset=None):
+        if work and any((work / log / record_name(asset)).exists() for log in ("upload-acks", "upload-verified")):
+            return {"pending": False, "alreadyDelivered": True}
+        pointer = folder / "prompts" / key / "current-generation.json"
+        if pointer.is_file():
+            with (pointer.parent / "generation.lock").open("a+b") as lock:
+                acquire(lock)
+                write_record(pointer, {"generationId": None, "redrawPending": reason.strip()})
+        approval = read_record(path) if path.is_file() else {}
+        if approval.get("inputId") != key:
+            return {"pending": pointer.is_file()}
+        if not approval.get("redrawPending"):
+            write_record(path, {**approval, "redrawPending": reason.strip()})
+        return {"pending": True, "sha256": approval["sha256"]}
+
+    with (folder.parent / "links.lock").open("a+") as lock:
+        acquire(lock)
+        plan, _ = verified_plan(queue, project)
+        run = plan.get("boundRunId")
+        work = queue.workdir(project, run)
+        archive = work / "pre-dispatch-links.json"
+        assigned = read_record(archive).get("dispatchedItems", {}) if run and archive.is_file() else {}
+        asset = next((rep for rep, members in assigned.items() if members == ids), None)
+        if asset is None:
+            return withdraw()
+    with upload_lock(work, asset):
+        return withdraw(work, asset)
+
+
+def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume_review=None, structured=False, preview=False):
     check_access(queue, project)
     plan, _ = verified_plan(queue, project)
     check_production_workflow(queue, plan)
     snapshot = load_input(queue, project, key)
     detail = queue.request("/projects/" + quote(project, safe=""))
     validate_input(queue, project, snapshot, detail, brief=preparation_brief(queue, project, detail, plan))
+    folder = artwork_folder(queue, project)
+    if not preview and (folder / "approvals" / (digest_record(member_ids(snapshot["members"])) + ".json")).exists():
+        redraw_group(queue, project, key, "已开始生成新版提示词")
     members = snapshot["members"]
     selected = [m for m in members if m["assetId"] == reference_asset] if reference_asset is not None else members
     if not selected:
@@ -468,7 +522,11 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
         direction, review = check_costume(costume_review, queue.workdir(project).parent, key, selected, snapshot["projectBrief"])
         prompt += "\n" + direction
         extra["costumeReview"] = review
-        face = casting.prompt_reference(artwork_folder(queue, project) / "faces", snapshot)
+        faces = artwork_folder(queue, project) / "faces"
+        person, choice, portrait = casting.casting_state(faces, snapshot)
+        face = casting.selected_reference(faces, choice, portrait)
+        if artwork_version(snapshot) == 2:
+            extra["castingSelection"] = casting.selection(person, choice)
         if face:
             extra["faceReference"] = str(face)
             if artwork_version(snapshot) == 2:
@@ -476,11 +534,12 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
             prompt += f"\n人物面部参考图（作为图像输入附上）：{face}\n沿用参考图的面孔，按本组剧情设计妆发服饰。"
     record = {"inputId": key, "referenceAssetId": selected[0]["assetId"] if len(selected) == 1 else None,
               "referenceAssetIds": member_ids(selected), **extra, "prompt": prompt}
+    if preview:
+        return {"prompt": prompt, "generationId": None} if structured else prompt
     traced = artwork_version(snapshot) == 2 and casting.human(snapshot)
     if traced:
         record["attemptId"] = uuid.uuid4().hex
     digest = digest_record(record if extra.get("costumeReview") else prompt)
-    folder = artwork_folder(queue, project)
     path = folder / "prompts" / key / (digest + ".json")
     write_record(path, record)
     if traced:
@@ -545,6 +604,7 @@ def check_generation(folder, approval, *, current=False):
     expected = {"inputId": key, "generationId": generation, "sha256": approval["sha256"]}
     if not path.is_file() or read_record(path) != expected:
         raise ValueError("PNG 未与本次生成绑定或摘要已变化")
+    return record
 
 
 def save_approval(queue, project, approval, snapshot):
@@ -553,14 +613,20 @@ def save_approval(queue, project, approval, snapshot):
     path = folder / "approvals" / (digest_record(ids) + ".json")
 
     def record_approval():
+        prior = read_record(path) if path.is_file() else {}
+        if prior.get("redrawPending") and prior["inputId"] == approval["inputId"] and prior["sha256"] == approval["sha256"]:
+            raise ValueError("该 PNG 已退回重绘，请验收新版成图")
         human = casting.human(snapshot)
         traced = human and artwork_version(snapshot) == 2
         with ((folder / "prompts" / approval["inputId"] / "generation.lock").open("a+b") if traced else nullcontext()) as lock:
+            generation = None
             if traced:
                 acquire(lock)
-                check_generation(folder, approval, current=True)
+                generation = check_generation(folder, approval, current=True)
+                if "castingSelection" not in generation and path.is_file() and read_record(path) == approval:
+                    generation = None  # Idempotent readmission of an already accepted legacy output.
             if human and (queue.environment == "test" or traced):
-                casting.check_review(folder / "faces", snapshot, approval["faceReview"], pin=True)
+                casting.check_review(folder / "faces", snapshot, approval["faceReview"], pin=True, generation=generation)
             write_record(path, approval)
 
     # Order the local acceptance against start binding the dispatch. Release the
@@ -697,7 +763,7 @@ def check_artwork_upload(queue, project, task, item, file, digest):
             or not re.fullmatch("[0-9a-f]{64}", key)
             or (accepted_file and file != (folder / "accepted" / key / (digest + ".png")).resolve())):
         raise ValueError("成图与当前分组的验收记录不一致")
-    check_face_review(folder, load_input(queue, project, key), approval)
+    check_face_review(folder, load_input(queue, project, key), approval, for_delivery=True)
     detail = queue.request("/projects/" + quote(project, safe=""))
     active = detail.get("repaintTask") or {}
     if active.get("runId") != task["runId"] or active.get("status") != 3:

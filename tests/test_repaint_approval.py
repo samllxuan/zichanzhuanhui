@@ -35,6 +35,7 @@ class ApprovalHoldTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.enterContext(patch.object(repaint_queue, "ROOT", self.root))
+        self.enterContext(patch.dict(repaint_queue.settings["prod"], assigned_api_base="https://example.invalid"))
         self.queue = repaint_queue.Queue({"REPAINT_API_BASE_URL": "https://example.invalid",
                                         "REPAINT_API_KEY": "dummy", "REPAINT_ENVIRONMENT": "prod"})
         self.folder = self.queue.workdir("p", "r")
