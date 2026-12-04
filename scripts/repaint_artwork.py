@@ -15,6 +15,7 @@ import requests
 if __package__:
     from .repaint_settings import artwork_version
     from . import repaint_casting as casting
+    from . import repaint_costume as costume
     from .repaint_costume import check_costume
     from .check_scene_ratio import check_scene_header
     from .repaint_cleanup import read_record
@@ -26,6 +27,7 @@ if __package__:
 else:
     from repaint_settings import artwork_version
     import repaint_casting as casting
+    import repaint_costume as costume
     from repaint_costume import check_costume
     from check_scene_ratio import check_scene_header
     from repaint_cleanup import read_record
@@ -71,6 +73,10 @@ def check_face_review(folder, snapshot, approval, *, for_delivery=False):
             or review.get("inputId") != approval["inputId"] or review.get("sha256") != approval["sha256"]
             or not isinstance(review.get("observation"), str) or not review["observation"].strip()):
         raise ValueError("缺少对应最终 PNG 的人物正脸目视验收记录")
+    if snapshot.get("costumeRequirement"):
+        generation = check_generation(folder, approval, current=for_delivery)
+        if generation.get("costumeRequirement") != snapshot["costumeRequirement"]:
+            raise ValueError("生成记录与本套已核验服饰约束不一致")
     faces = folder / "faces"
     cast = read_record(faces / "cast.json")
     person = review.get("personId")
@@ -87,7 +93,7 @@ def check_face_review(folder, snapshot, approval, *, for_delivery=False):
     if (Path(ref).is_absolute() or not portrait.is_relative_to(faces.resolve()) or not portrait.is_file()
             or hashlib.sha256(portrait.read_bytes()).hexdigest() != review.get("portraitSha256")):
         raise ValueError("验收使用的正脸与该人物当前定脸不一致")
-    if artwork_version(snapshot) == 2:
+    if artwork_version(snapshot) == 2 and not snapshot.get("costumeRequirement"):
         check_generation(folder, approval, current=for_delivery)
     if snapshot["environment"] == "test" or artwork_version(snapshot) == 2:
         casting.check_review(faces, snapshot, review)
@@ -103,7 +109,8 @@ def approved_image(folder, ids, key):
             or not re.fullmatch("[0-9a-f]{64}", digest)):
         return None
     try:
-        check_face_review(folder, read_record(folder / "inputs" / (key + ".json")), approval)
+        snapshot = read_record(folder / "inputs" / (key + ".json"))
+        check_face_review(folder, snapshot, approval, for_delivery=bool(snapshot.get("costumeRequirement")))
     except (KeyError, OSError, ValueError):
         return None
     file = folder / "accepted" / key / (digest + ".png")
@@ -132,6 +139,7 @@ def verified_plan(queue, project):
     if (folder / "plan.json").is_file():
         staged = read_record(folder / "plan.json")
         if (sorted(plan_groups(staged, project, queue.environment)) != sorted(groups)
+                or costume.requirements(staged) != costume.requirements(record)
                 or staged.get("afterRunId") != record.get("afterRunId")):
             raise ValueError("当前分组方案尚未核验")
     return record, groups
@@ -139,7 +147,9 @@ def verified_plan(queue, project):
 
 def plan_key(plan, project, environment):
     groups = sorted(plan_groups(plan, project, environment))
-    return digest_record([environment, project, plan.get("afterRunId"), groups])
+    rules = costume.requirements(plan)
+    identity = [environment, project, plan.get("afterRunId"), groups]
+    return digest_record(identity + [rules] if rules else identity)
 
 
 def begin_preparation(queue, project):
@@ -379,6 +389,12 @@ def group_snapshot(queue, project, ids, brief, *, retry_reads=False, plan=None):
         raise ValueError("分组规则版本与原始派单不一致")
     if version == 2:
         snapshot.update(artworkVersion=version, artworkScope=plan.get("preparationId") or plan.get("afterRunId") or "initial")
+    if queue.environment == "test" and casting.human(snapshot):
+        rule = next((r for group, r in costume.requirements(plan) if group == sorted(ids)), None)
+        if rule:
+            if version != 2:
+                raise ValueError("服饰品类检查需要启用逐稿登记的新测试样本")
+            snapshot["costumeRequirement"] = rule
     return snapshot, sources
 
 
@@ -480,6 +496,10 @@ def redraw_group(queue, project, key, reason):
         if pointer.is_file():
             with (pointer.parent / "generation.lock").open("a+b") as lock:
                 acquire(lock)
+                prior_generation = read_record(pointer).get("generationId")
+                if snapshot.get("costumeRequirement") and prior_generation:
+                    write_record(pointer.parent / (prior_generation + ".rejection.json"),
+                                 {"generationId": prior_generation, "reason": reason.strip()})
                 write_record(pointer, {"generationId": None, "redrawPending": reason.strip()})
         approval = read_record(path) if path.is_file() else {}
         if approval.get("inputId") != key:
@@ -516,10 +536,21 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
     selected = [m for m in members if m["assetId"] == reference_asset] if reference_asset is not None else members
     if not selected:
         raise ValueError("选用的参考资产不在该组")
-    prompt = render_group_prompt(snapshot["projectBrief"], selected, design)
     extra = {}
+    rule = snapshot.get("costumeRequirement")
+    if rule:
+        design, history = costume.current_design(design, costume_review, rule)
+        extra.update(costumeRequirement=rule, costumeHistory=history,
+                     keepCostume=snapshot["projectBrief"].get("costumeLocalization") == "keep")
+    prompt = render_group_prompt(snapshot["projectBrief"], selected, design)
     if (queue.environment == "test" or artwork_version(snapshot) == 2) and casting.human(snapshot):
         direction, review = check_costume(costume_review, queue.workdir(project).parent, key, selected, snapshot["projectBrief"])
+        if rule and rule["category"] == "free" and review["source"] == "frame" and review.get("visibleDifference"):
+            comparison = review["visibleDifference"]
+            if comparison.startswith(("原帧", "原片", "旧款")):
+                # Source facts remain attached to this generation. The image service
+                # receives only the chosen garment and its new structural axis.
+                direction = direction.replace("\n同一景别可见的设计：" + comparison, "")
         prompt += "\n" + direction
         extra["costumeReview"] = review
         faces = artwork_folder(queue, project) / "faces"
@@ -532,6 +563,9 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
             if artwork_version(snapshot) == 2:
                 extra["faceReferenceSha256"] = hashlib.sha256(face.read_bytes()).hexdigest()
             prompt += f"\n人物面部参考图（作为图像输入附上）：{face}\n沿用参考图的面孔，按本组剧情设计妆发服饰。"
+    if rule:
+        prompt += "\n本场用途与必留特征：" + "、".join([rule["purpose"], *rule["mustKeep"]])
+        costume.validate_sent(prompt, rule, review)
     record = {"inputId": key, "referenceAssetId": selected[0]["assetId"] if len(selected) == 1 else None,
               "referenceAssetIds": member_ids(selected), **extra, "prompt": prompt}
     if preview:
@@ -604,6 +638,11 @@ def check_generation(folder, approval, *, current=False):
     expected = {"inputId": key, "generationId": generation, "sha256": approval["sha256"]}
     if not path.is_file() or read_record(path) != expected:
         raise ValueError("PNG 未与本次生成绑定或摘要已变化")
+    if record.get("costumeRequirement"):
+        rejection = folder / "rejected-costumes" / key / (approval["sha256"] + ".json")
+        if rejection.is_file():
+            raise ValueError("这份 PNG 已因服饰不符退回，请重绘后重新验收")
+        costume.check_visible(record["costumeRequirement"], review, record["costumeReview"], record["keepCostume"])
     return record
 
 
@@ -683,7 +722,16 @@ def accept_artwork(queue, project, key, file, face_review=None, *, deliver_ready
     approval = {"inputId": key, "memberIds": ids, "sha256": digest}
     if face_review is not None:
         approval["faceReview"] = read_record(face_review)
-    check_face_review(folder, snapshot, approval)
+    try:
+        check_face_review(folder, snapshot, approval)
+    except costume.CostumeMismatch as exc:
+        # check_generation already cross-checked this exact output hash. Persist
+        # the negative observation so a resumed worker cannot clear it by relabelling.
+        with (folder / "prompts" / key / "generation.lock").open("a+b") as lock:
+            acquire(lock)
+            write_record(folder / "rejected-costumes" / key / (digest + ".json"),
+                         {**approval, "reason": str(exc)})
+        raise
     directory = folder / "accepted" / key
     directory.mkdir(parents=True, exist_ok=True)
     out = directory / (digest + ".png")

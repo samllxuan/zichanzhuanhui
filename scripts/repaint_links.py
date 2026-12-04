@@ -3,10 +3,12 @@ from urllib.parse import quote
 from typing import NamedTuple, Optional
 
 if __package__:
+    from . import repaint_costume as costume
     from .repaint_cleanup import read_record
     from .repaint_delivery import member_ids, source_version, write_record
     from .repaint_lock import acquire
 else:
+    import repaint_costume as costume
     from repaint_cleanup import read_record
     from repaint_delivery import member_ids, source_version, write_record
     from repaint_lock import acquire
@@ -158,6 +160,10 @@ def prepare_links(queue, project, plan):
             reviewed = {"assetIds": ids}
             if len({before[asset].kind for asset in ids}) != 1:
                 raise ValueError("不同类型的资产不能使用同一关联组")
+            if queue.environment == "test" and "costumeRequirement" in row:
+                if before[ids[0]].kind != "character":
+                    raise ValueError("服饰约束仅用于人物造型组")
+                reviewed["costumeRequirement"] = costume.requirement_for(row, ids)
             if before[ids[0]].kind == "scene":
                 reported = (before[asset].time_of_day for asset in ids)
                 times = {value.strip() for value in reported if isinstance(value, str) and value.strip()}
@@ -182,6 +188,12 @@ def prepare_links(queue, project, plan):
             intent["preparationId"] = scope["preparationId"]
         path = folder / "latest.json"
         previous = read_record(path) if path.exists() else {}
+        if (queue.environment == "test" and previous.get("afterRunId") == after_run
+                and previous.get("preparationId") == intent.get("preparationId")):
+            known = dict((tuple(ids), rule) for ids, rule in costume.requirements(previous))
+            for row in reviewed_groups:
+                if tuple(row["assetIds"]) in known and "costumeRequirement" not in row:
+                    raise ValueError("续跑的造型方案遗漏了已登记的服饰约束")
         if scope.get("preparationId") and scope.get("afterRunId") == after_run:
             intent["artworkVersion"] = scope.get("artworkVersion", 1)
         elif previous and previous.get("afterRunId") == after_run:

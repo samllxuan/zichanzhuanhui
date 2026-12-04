@@ -122,7 +122,9 @@ def regroup(queue, project, plan, repaint):
     with (folder / "links.lock").open("a+") as lock:
         acquire(lock)
         artwork.check_access(queue, project)
-        key = artwork.digest_record([queue.environment, project, seed, sorted(groups)])
+        identity = [queue.environment, project, seed, sorted(groups)]
+        rules = artwork.costume.requirements(plan)
+        key = artwork.digest_record(identity + [rules] if rules else identity)
         state = read_record(journal) if journal.is_file() else {}
         if state and state["key"] != key:
             if not state.get("complete") or state["seed"] == seed:

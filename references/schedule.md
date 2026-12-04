@@ -250,3 +250,13 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 > 在当前工作区读取 AGENTS.md、SKILL.md 和 references/schedule.md。这个心跳由正式服专用调度对话执行，每次用项目虚拟环境运行 `scripts/repaint_queue.py --env prod dispatch-settings` 和 `scripts/repaint_queue.py --env prod poll`。按本文“每次唤起”处理各项返回，核对部署的授权出处、跨机器交接、并发名额、项目限制和预留。项目按完整 ID 绑定一个执行对话。新派单登记原始快照，用 `scripts/repaint_worker.py PROJECT_ID SEED_RUN_ID` 进入已绑定或首次创建的受管窗口。已有桌面窗口按原绑定接续。遇到 `resume-in-desktop` 或 `check-desktop-resume`，执行“原对话由桌面端持有时的自动续跑”，用续跑编号和实际新 turn 对账。由项目窗口依次归组、写回、开工、验收、回传并核对主图。保留用户暂停和系统审批决定。调度器按本环境查询结果清理已核销项目的下载缓存，并记录无人值守验收结果。
 
 安装包提供这段任务内容和执行脚本。实际周期、工作区和启停状态保存在调度器中；凭据、项目例外和过往回执由各部署保管。
+
+### 测试服造型品类验收
+
+命令使用 `--env test`。在新样本方案的具体人物组保存 `costumeRequirement`，对照该组所有成员，勿把它写进人物身份表。新样本使用已有的逐稿登记版本 2。以下字段由看过原图、同装邻镜及剧情的执行窗口填写。
+
+- `category` 是这一套要求的主衣件，如 `dress`、`trousers`、`robe`。其他有证据的品类可登记自己的稳定名称。剧情允许更换品类时填 `free`。即使采用自由设计，每次仍记录实际选择的品类。
+- `purpose` 写本场用途，`mustKeep` 是有证据支持的保留项列表，`editable` 说明可改的部分。`memberEvidence` 以本组每个真实资产 ID 为键，说明该成员的原帧可见内容或查证后的文字依据。发现互斥要求时先复核归组。场景、道具沿用其原流程。
+- 每次 `group-prompt` 或本轮的 `render-prompt` 都使用当前 `--costume-review`。在 `designedCategory` 登记本稿品类，`outfit` 写唯一的完整穿搭。设计文本写人物、风格和构图。收到退回先用 `redraw-group` 保存理由，起草新的服饰设计。已退回的图和提示词保留在本地历史。使用 `--json` 返回的最终文本和本次编号实际生成。
+- 用 `record-generation` 绑定本次 PNG。打开全身三面，在 `--face-review` 中增补 `costumeVisual`。填写 `category`、`front`、`side`、`back`，用可见结构描述品类。`retained` 以每项必留特征为键，记下画面依据。按原帧改款时再填 `axis`、`observedShape`、`difference`，记录在同一景别能看清的真实变化。颜色或装饰变化不足以认定结构已改。`keep` 另填 `sourceCostumePreserved: true` 并从画面确认穿戴状态。按文字设计时记录查证结果，验收实际品类及剧情要求。
+- 续跑使用当前组的取材快照、生成编号、绑定的 PNG 摘要与原正脸，重新读待传项。对已有线上回执使用原轮次核验。此规则只对测试服显式登记该约束的新造型生效。

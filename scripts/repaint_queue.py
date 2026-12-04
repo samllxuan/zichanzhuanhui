@@ -597,7 +597,15 @@ class Queue:
             approval = artwork.artwork_folder(self, project) / "approvals" / (artwork.digest_record(ids) + ".json")
             if approval.is_file():
                 artwork.redraw_group(self, project, read_record(approval)["inputId"], "已按派单开始重绘")
-        if human and (artwork.artwork_version(bound) == 2 or (self.environment == "test" and prepared)):
+        category_review = False
+        if human and self.environment == "test" and not bound:
+            latest = artwork.artwork_folder(self, project).parent / "latest.json"
+            if latest.is_file():
+                plan = read_record(latest)
+                if plan.get("boundRunId") in (None, run) and plan.get("afterRunId") != run:
+                    ids = artwork.member_ids(item["memberIds"])
+                    category_review = any(group == ids for group, _ in artwork.costume.requirements(plan))
+        if human and (artwork.artwork_version(bound) == 2 or (self.environment == "test" and prepared) or category_review):
             folder = artwork.artwork_folder(self, project)
             groups = read_record(folder / "worklist.json")["items"]
             ids = artwork.member_ids(item["memberIds"])
