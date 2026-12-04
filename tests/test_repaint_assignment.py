@@ -145,8 +145,13 @@ class AssignedWorkerTests(unittest.TestCase):
         library.fetch.return_value = image
         with patch.object(repaint_queue.artwork.casting, "FaceLibrary", return_value=library):
             page = self.run_command("face-options", self.project, key, "--category", "people")
+            with Image.open(page["sheet"]) as sheet:
+                sheet.load()
+                self.assertGreater(sheet.width, 0)
             choice = self.run_command("face-choice", self.project, key, "--catalog-id", page["catalogId"],
                                       "--reason", "已比对该角色的气质与原帧", "--key", "people/actor.png")
+            restored = self.run_command("face-options", self.project, key)
+            self.assertEqual(Path(restored["referenceImage"]).read_bytes(), original)
         self.assertEqual(choice["sourceSha256"], hashlib.sha256(original).hexdigest())
         costume, design, review = (work / name for name in ("costume.json", "design.txt", "review.json"))
         design.write_text("初稿", encoding="utf8")

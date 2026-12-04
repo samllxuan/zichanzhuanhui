@@ -8,11 +8,11 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from .repaint_cleanup import casting_cache_root
+    from .repaint_cleanup import casting_cache_root, legacy_casting_cache_root
     from . import repaint_artwork as art
     from .repaint_face_library import FaceLibrary
 else:
-    from repaint_cleanup import casting_cache_root
+    from repaint_cleanup import casting_cache_root, legacy_casting_cache_root
     import repaint_artwork as art
     from repaint_face_library import FaceLibrary
 
@@ -196,6 +196,14 @@ def context(queue, project, input_id):
     return faces, snapshot, person
 
 
+def catalog_file(cache, person):
+    return cache / "indexes" / (art.digest_record(person) + ".json")
+
+
+def page_file(cache, person, version, category, number):
+    return cache / "pages" / (art.digest_record([person, version, category, number]) + ".json")
+
+
 def options(queue, project, input_id, *, category=None, page=1, refresh=False):
     faces, snapshot, person = context(queue, project, input_id)
     bound = decisions(faces).get(person)
@@ -207,8 +215,7 @@ def options(queue, project, input_id, *, category=None, page=1, refresh=False):
         return {"personId": person, "choice": bound, "referenceImage": str(selected) if selected else None}
     lib = FaceLibrary(queue.runs_dir / "七牛素材库配置.env")
     cache_root = casting_cache_root(faces, snapshot.get("artworkScope"))
-    directory = cache_root / "searches" / art.digest_record(person)
-    index = directory / "index.json"
+    index = catalog_file(cache_root, person)
     if refresh or not index.exists():
         catalog = lib.catalog()
         art.write_record(index, catalog)
@@ -244,9 +251,10 @@ def options(queue, project, input_id, *, category=None, page=1, refresh=False):
             x, y = (i % 4) * 192, (i // 4) * 212
             sheet.paste(tile, (x + (192 - tile.width) // 2, y))
             draw.text((x + 5, y + 189), str(i + 1), fill="black")
-    dest = directory / version / art.digest_record(category)
+    page_record = page_file(cache_root, person, version, category, page)
+    dest = page_record.parent
     dest.mkdir(parents=True, exist_ok=True)
-    sheet_path = dest / f"{page}.jpg"
+    sheet_path = page_record.with_suffix(".jpg")
     with tempfile.NamedTemporaryFile(dir=dest, delete=False) as f:
         tmp = Path(f.name)
     try:
@@ -254,7 +262,7 @@ def options(queue, project, input_id, *, category=None, page=1, refresh=False):
         tmp.replace(sheet_path)
     finally:
         tmp.unlink(missing_ok=True)
-    art.write_record(dest / f"{page}.json", {"keys": keys})
+    art.write_record(page_record, {"keys": keys})
     return {**result, "pages": pages, "page": page, "sheet": str(sheet_path),
             "candidates": [{"number": i, "key": k, "file": str(f)} for i, (k, f) in enumerate(zip(keys, files), 1)]}
 
@@ -264,21 +272,34 @@ def choose(queue, project, input_id, *, key, categories, reason, catalog_id):
     if not reason.strip():
         raise ValueError("请记录基于候选原图和剧情的选角依据")
     cache_root = casting_cache_root(faces, snapshot.get("artworkScope"))
-    directory = cache_root / "searches" / art.digest_record(person)
-    catalog = art.read_record(directory / "index.json")
+    index = catalog_file(cache_root, person)
+    legacy = legacy_casting_cache_root(faces, snapshot.get("artworkScope")) / "searches" / art.digest_record(person)
+    if not index.is_file():
+        index = legacy / "index.json"
+    catalog = art.read_record(index)
     if catalog_id != art.digest_record(catalog):
         raise ValueError("候选目录版本已变化，请重新查看")
     lib = FaceLibrary(queue.runs_dir / "七牛素材库配置.env")
     if (catalog["bucket"], catalog["prefix"]) != (lib.bucket, lib.prefix):
         raise ValueError("素材库配置已变，请刷新候选")
     objects = catalog["objects"]
-    viewed = directory / catalog_id
+    def reviewed_keys(category):
+        keys = sorted(k for k, obj in objects.items() if obj["category"] == category)
+        seen = set()
+        for offset in range(0, len(keys), PAGE_SIZE):
+            number = offset // PAGE_SIZE + 1
+            path = page_file(cache_root, person, catalog_id, category, number)
+            if not path.is_file():
+                path = legacy / catalog_id / art.digest_record(category) / f"{number}.json"
+            if path.is_file() and art.read_record(path)["keys"] == keys[offset:offset + PAGE_SIZE]:
+                seen.update(keys[offset:offset + PAGE_SIZE])
+        return seen
+
     choice = {"source": "generated", "catalogId": catalog_id, "reason": reason.strip(),
               "firstMembers": art.member_ids(snapshot["members"])}
     if key is not None:
         entry = objects.get(key)
-        if not entry or not any(key in art.read_record(p)["keys"] for p in
-                                (viewed / art.digest_record(entry["category"])).glob("*.json")):
+        if not entry or key not in reviewed_keys(entry["category"]):
             raise ValueError("先查看包含该库图的候选页")
         data = lib.fetch(key, entry, cache_root / "library-cache").read_bytes()
         digest = hashlib.sha256(data).hexdigest()
@@ -291,7 +312,7 @@ def choose(queue, project, input_id, *, key, categories, reason, catalog_id):
             raise ValueError("未找到合适库图时须列明已目视核对的适用目录")
         for category in categories:
             keys = {k for k, v in objects.items() if v["category"] == category}
-            seen = {k for f in (viewed / art.digest_record(category)).glob("*.json") for k in art.read_record(f)["keys"]}
+            seen = reviewed_keys(category)
             if not keys or keys != seen:
                 raise ValueError("适用目录尚未完整查看，请补看候选页")
         choice["reviewedCategories"] = sorted(set(categories))

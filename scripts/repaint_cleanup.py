@@ -34,10 +34,16 @@ def children(directory, root):
         yield from (p for p in directory.iterdir() if local_path(p, root))
 
 
-def casting_cache_root(faces, scope):
+def legacy_casting_cache_root(faces, scope):
     if scope is None:
         return faces
     return faces / "round-cache" / hashlib.sha256(scope.encode()).hexdigest()
+
+
+def casting_cache_root(faces, scope):
+    # Keep disposable files close to the project root. Durable portraits stay in faces.
+    scope_key = hashlib.sha256(scope.encode()).hexdigest()[:32] if scope is not None else "legacy"
+    return faces.parents[2] / "face-cache" / scope_key
 
 
 def casting_cache_files(folder):
@@ -60,6 +66,13 @@ def casting_cache_files(folder):
         if intake.exists() and (not local_path(intake, project) or read_record(intake).get("preparationId") != plan.get("preparationId")):
             return
     cache = casting_cache_root(prep / "artwork" / "faces", scope)
+    for path in children(cache / "library-cache", project):
+        if re.fullmatch(r"[0-9a-f]{64}", path.name) and path.is_file():
+            yield path
+    for page in children(cache / "pages", project):
+        if re.fullmatch(r"[0-9a-f]{64}\.jpg", page.name) and page.is_file():
+            yield page
+    cache = legacy_casting_cache_root(prep / "artwork" / "faces", scope)
     for path in children(cache / "library-cache", project):
         if re.fullmatch(r"[0-9a-f]{64}", path.name) and path.is_file():
             yield path
