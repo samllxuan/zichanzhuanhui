@@ -17,6 +17,24 @@ OTHER_FORMATION = re.compile(
 NEGATED = re.compile(r"(?:禁止|不要|不得|避免|无需|不需要|不使用|不设|不加|无|没有|未出现|no|without)\s*$", re.I)
 
 
+def subject(members, review=None):
+    """Return a checked decision, or None if any member still needs a source review."""
+    kinds = [(member.get("character") or {}).get("subjectKind") for member in members]
+    declared = {kind for kind in kinds if kind in ("individual", "group")}
+    review = review or {}
+    choice = review.get("subjectKind")
+    if len(declared) > 1 or (choice and declared and choice not in declared):
+        raise ValueError("平台成员主体不一致，请核对取材与分组")
+    if kinds and all(kind in declared for kind in kinds):
+        return {"subjectKind": next(iter(declared))}
+    if choice is None:
+        return None
+    evidence = review.get("subjectEvidence")
+    if choice not in ("individual", "group") or not isinstance(evidence, str) or not evidence.strip():
+        raise ValueError("请按本组原帧、邻镜或已查证的文字记录 subjectKind 和 subjectEvidence")
+    return {"subjectKind": choice, "subjectEvidence": evidence.strip()}
+
+
 def applies(members, review=None):
     if not all(m.get("type") == "character" for m in members):
         return False

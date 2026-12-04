@@ -95,6 +95,7 @@ def claim(queue, project, run):
                       "operator": queue.operator, "requestId": str(uuid4())}
             if queue.environment == "test":
                 record["automaticCostume"] = True
+                record["lookReviewVersion"] = 2
             write_record(path, record)
         try:
             reply = queue.request(route(project, record["seed"]), "POST", json={},

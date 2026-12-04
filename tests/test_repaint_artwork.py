@@ -26,7 +26,7 @@ class Studio(Queue):
         for asset in "ABC":
             self.items[asset] = {
                 "assetId": asset, "name": asset, "type": "character", "description": "校园同学",
-                "episodeGenres": ["成长"], "character": {"age": "20"},
+                "episodeGenres": ["成长"], "character": {"age": "20", "subjectKind": "individual"},
                 "primaryImage": {"variantId": "v0", "url": "https://media.invalid/v0"},
                 "sourceImage": {"variantId": asset, "url": "https://media.invalid/" + asset},
                 "linkGroupId": None, "linkGroupMembers": [], "candidates": [],
@@ -112,7 +112,7 @@ class ArtworkTests(unittest.TestCase):
         member = asset or group["memberIds"][0]
         frame = self.q.workdir("p").parent / (member + ".png")
         Image.new("RGB", (20, 20)).save(frame)
-        return {"projectId": "p", "scopeId": group["inputId"], "assetId": member, "frameFile": frame.name,
+        return {"projectId": "p", "scopeId": group["inputId"], "assetId": member, "storyColors": {}, "frameFile": frame.name,
                 "source": "frame", "evidence": "对应成员正面校门镜头，上半身清楚", "originalOutfit": "单层套头毛衣",
                 "constraints": "在校期间穿着便于活动", "designedCategory": "分层穿搭", "outfit": "衬衣上叠穿短夹克",
                 "axis": "叠穿", "before": "单层", "after": "内外两层", "visibleDifference": "夹克敞开露出衬衣前襟"}

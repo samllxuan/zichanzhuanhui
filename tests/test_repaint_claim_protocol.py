@@ -7,7 +7,7 @@ from uuid import UUID
 
 import requests
 
-from scripts import repaint_claim as claim, repaint_pending as pending
+from scripts import repaint_artwork as artwork, repaint_claim as claim, repaint_pending as pending
 from scripts.repaint_cleanup import read_record
 from scripts.repaint_delivery import PlatformError
 from scripts.repaint_queue import Queue
@@ -149,6 +149,8 @@ class ClaimProtocolTests(unittest.TestCase):
         result = pending.regroup(self.queue, "p", self.plan("r", ("A", "B", "C")), False)
         self.assertEqual(result["dispatch"], {"runId": "next", "total": 3, "done": 0, "status": 4})
         self.assertTrue(claim.owned(self.queue, "p", "next")["owned"])
+        self.assertEqual(claim.saved(self.queue, "p", "next")[1]["lookReviewVersion"], 2)
+        self.assertEqual(read_record(artwork.artwork_folder(self.queue, "p").parent / "latest.json")["lookReviewVersion"], 2)
         with self.queue.start("p", "next", deliver_ready=False) as lease:
             self.assertTrue(lease["working"])
 

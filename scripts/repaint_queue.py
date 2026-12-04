@@ -615,6 +615,8 @@ class Queue:
                 raise ValueError("请先用 group-inputs 回读本轮造型组，再编写人物提示词")
             return artwork.artwork_prompt(self, project, group["inputId"], design, asset,
                                           costume_review=costume_review, structured=structured)
+        if human:
+            artwork.check_claimed_look_scope(self, project, run, bound)
         collective = self.environment == "test" and human and artwork.ensemble.applies([item], costume_review)
         prompt = render_prompt(inputs["projectBrief"], item, design, group_portrait=collective)
         if human and self.environment == "test":

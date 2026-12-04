@@ -308,7 +308,7 @@ LAYER_ITEMS = {"白大褂": "outer", "反光背心": "outer", "防弹背心": "o
                "雨衣": "outer", "防护服": "onePiece", "连体工装": "onePiece"}
 
 
-def assess_members(members):
+def assess_members(members, *, story_colors=False):
     evidence, families, colors, occasions, uncertain = {}, set(), set(), set(), []
     layers = {}
     for m in members:
@@ -343,7 +343,7 @@ def assess_members(members):
                     and not re.search(r"正装|礼服|正式|formal attire", text, re.I))):
             uncertain.append(m["assetId"])
         families.update(garment)
-        if not scope_only:
+        if not scope_only and not story_colors:
             colors.update(COLORS.findall(text))
         occasions.update(p for p, pattern in PURPOSE.items() if re.search(pattern, name + "。" + desc, re.I))
         evidence[m["assetId"]] = "；".join(filter(None, [name, desc, *[s for s in clothing if nonempty(s)]])) or "须查本成员原帧"
@@ -435,3 +435,127 @@ def check_pieces(rule, text, pieces):
                    for m in re.finditer(re.escape(item), text, re.I))
         if not seen or (pieces is not None and pieces.get(slot) != item):
             raise CostumeMismatch(f"{GARMENT_SLOT[slot]}须保留{item}，请核对穿搭及可见结构")
+
+
+# Extract only literal, mandatory colour phrases. The executor supplies the
+# open-vocabulary decision for idioms, other languages, and visual continuity.
+EXPLICIT_COLOR = re.compile(
+    r"(?:必须|须|务必|规定|剧情要求|要求)(?:始终|继续)?(?:身穿|穿着|穿|身着|保留|使用|采用)"
+    r"(?:一件|一袭|同一件)?((?:(?!色|并|搭配|佩戴|换|可以|或者|以及|与|的)[\u4e00-\u9fffA-Za-z]){1,12}色)(?!彩|调)")
+COLOR_NEGATION = re.compile(r"(?:取消|不能|不得|无需|不必|未|非|不|没有|并非|禁止|without\s+|not\s+|no\s+|instead of\s+)(?:穿|用|是|为)?\s*$", re.I)
+
+
+def story_colors(members, review, *, keep=False):
+    entries = review.get("storyColors")
+    if not isinstance(entries, dict):
+        raise ValueError("请按本组剧情在服饰预检 storyColors 记录必留的衣件、颜色及依据，自由配色填空对象")
+    for garment, entry in entries.items():
+        if (not nonempty(garment) or not isinstance(entry, dict) or not nonempty(entry.get("color"))
+                or entry["color"].strip() in ("色", "颜色", "色系") or not nonempty(entry.get("evidence"))
+                or any(not part.strip() for part in garment.split("/"))):
+            raise ValueError("storyColors 需逐衣件记录 color 和 evidence")
+    original = review.get("originalOutfit") or ""
+    if keep and review.get("source") == "frame" and re.search(r"色(?:的|系)?[^，。；]{0,8}(?:衫|裙|裤|袍|衣|服|褂|套)", original) and not entries:
+        raise ValueError("项目指定保留原服，请登记原帧可确认的衣件颜色")
+    # Do not turn the source frame's incidental colours into obligations.
+    sources = [review.get("constraints") or ""]
+    for member in members:
+        character = member.get("character") or {}
+        sources.extend(value for value in (member.get("name"), member.get("description"),
+                       *(character.get(k) for k in ("outfit", "costume", "clothing", "wardrobe"))) if nonempty(value))
+    for text in sources:
+        for clause in re.split(r"[。；;，,\n]", text):
+            if OTHER_PERSON.search(clause) or AMBIGUOUS.search(clause) or OPTIONS.search(clause):
+                continue
+            for match in EXPLICIT_COLOR.finditer(clause):
+                if COLOR_NEGATION.search(clause[:match.start()]):
+                    continue
+                color = match[1]
+                tail = clause[match.end():].strip()
+                if not any(color.removesuffix("色").endswith(entry["color"].removesuffix("系").removesuffix("色"))
+                           and (not tail or garment.split("/")[-1] in clause)
+                           for garment, entry in entries.items()):
+                    raise ValueError("请在 storyColors 按原文登记剧情指定的衣件和颜色：" + match.group())
+    return entries
+
+
+def check_required_palette(rule, entries):
+    for feature in rule.get("mustKeep", []):
+        if re.fullmatch(r"[\u4e00-\u9fff]{1,6}色系", feature) and not feature.startswith(("同一", "同", "统一")):
+            color = feature.removesuffix("系")
+            if not any(entry["color"].removesuffix("系") == color or
+                       (color.endswith("色") and entry["color"] == color[:-1]) for entry in entries.values()):
+                raise ValueError(f"已核定的{feature}须在 storyColors 对应到具体衣件")
+
+
+def check_story_colors(entries, text, *, observed=None, cohorts=None):
+    if not entries:
+        return
+    if observed is not None and (not isinstance(observed, dict) or set(observed) != set(entries)):
+        raise ValueError("请从本次 PNG 按必留衣件填写 costumeVisual.colors")
+    for label, entry in entries.items():
+        color = entry["color"]
+        garment = label.split("/")[-1]
+        evidence = text
+        if "/" in label:
+            cohort = (cohorts or {}).get(label.rsplit("/", 1)[0])
+            if not isinstance(cohort, dict) or not nonempty(cohort.get("outfit")):
+                raise ValueError("请按已登记的群像分工分别描述各自的服装颜色")
+            evidence = cohort["outfit"]
+        if observed is not None and observed[label] != color:
+            raise CostumeMismatch(f"{label}的实际颜色与剧情要求的{color}不符")
+        if "/" in label:
+            check_color_directions({garment: entry}, evidence)
+        visible = False
+        for phrase in re.split(r"[，,。；;：:\n]|搭配|配以|配上|配有|\bwith\b", evidence, flags=re.I):
+            if garment.casefold() not in phrase.casefold():
+                continue
+            for m in re.finditer(re.escape(color), phrase, re.I):
+                if COLOR_NEGATION.search(phrase[:m.start()]):
+                    continue
+                # A differently coloured garment or accessory in this clause
+                # cannot provide colour evidence for the required garment.
+                for g in re.finditer(re.escape(garment), phrase, re.I):
+                    gap = phrase[min(g.end(), m.end()):max(g.start(), m.start())]
+                    if not re.search(r"色|搭|配|和|以及|而非|改为|换成|instead|\band\b", gap, re.I):
+                        visible = True
+        if not visible and observed is not None:
+            raise ValueError(f"请在目视记录说明{label}的实际颜色与所见部位")
+        if not visible:
+            raise CostumeMismatch(f"请核对{label}本身的颜色，剧情要求{color}，当前穿搭或可见画面缺少对应依据")
+
+
+def check_color_directions(entries, *texts):
+    """Reject a conflicting garment colour elsewhere in the actual directions or observations."""
+    for phrase in re.split(r"[，,。.;；：:\n]", "\n".join(texts)):
+        for label, entry in entries.items():
+            cohort, _, garment = label.rpartition("/")
+            if cohort and cohort not in phrase:
+                continue  # The complete cohort outfit is checked in check_story_colors.
+            color = entry["color"].casefold()
+            for garment_match in re.finditer(re.escape(garment), phrase, re.I):
+                before = phrase[:garment_match.start()]
+                # Look from the nearest colour marker to this garment, regardless of cut or style.
+                last_marker = before.rfind("色")
+                if last_marker >= 0:
+                    gap = before[last_marker + 1:]
+                    if not re.search(r"搭|配|和|及|衬|而非|[、。；]", gap):
+                        wording = before[:last_marker + 1]
+                        nearest = wording[wording.rfind("色", 0, last_marker) + 1:]
+                        if color not in nearest.casefold():
+                            if not re.search(r"不要|禁止|不穿|避免|而非|并非|不是", nearest):
+                                raise CostumeMismatch(f"{label}的配色与剧情要求的{entry['color']}不符")
+                tail = phrase[garment_match.end():]
+                english = re.match(r"(?:'s)?\s+(?:(?:body |main )?colou?r (?:must be|is)|(?:must be|is) (?:colou?red|dyed))\s+(.+)", tail, re.I)
+                if english and color not in english[1].casefold():
+                    raise CostumeMismatch(f"{label}的配色与剧情要求的{entry['color']}不符")
+                attribute = re.match(r"(?:的)?(?:本身|整体|主体|主色|颜色)?(?:呈现|呈|为|是|使用|采用|应为|实际为|仍为)\s*(.+)", tail)
+                if attribute and "色" in attribute[1] and color not in attribute[1].casefold():
+                    raise CostumeMismatch(f"{label}的实际配色与剧情要求的{entry['color']}不符")
+            change = re.search(r"改成|改为|换成|换穿|重新着色|recolou?r|change (?:it |the colou?r )?to", phrase, re.I)
+            if change:
+                subject = phrase[:change.start()].strip()
+                target = phrase[change.end():]
+                generic = re.fullmatch(r"(?:请|把|将|再|全部|整体|衣服|衣着|服装|主色|颜色|本稿|本次|统一|\s)*", subject)
+                if (garment in subject or generic) and ("色" in target or change[0][0].isascii()) and color not in target.casefold():
+                    raise CostumeMismatch(f"{label}另有相冲突的改色要求，剧情要求{entry['color']}")

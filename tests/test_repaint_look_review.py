@@ -1,0 +1,152 @@
+import hashlib
+import json
+import unittest
+
+from PIL import Image
+
+from scripts import repaint_artwork as art, repaint_costume as costume
+from scripts.repaint_delivery import write_record
+import test_repaint_artwork as studio
+
+
+class LookReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.studio = studio.ArtworkTests()
+        self.studio.setUp()
+        self.addCleanup(self.studio.doCleanups)
+        self.q = self.studio.q
+
+    def prompt(self, group, review, design="保持本场构图", **options):
+        return art.artwork_prompt(self.q, "p", group["inputId"], design, costume_review=review,
+                                  structured=True, **options)
+
+    def test_unknown_subjects_require_evidence_then_resume_both_prompt_paths(self):
+        for asset in "ABC":
+            self.q.items[asset]["character"].pop("subjectKind")
+            self.q.items[asset].update(name="新娘", description="一群记者采访新娘，镜头聚焦新娘本人。")
+        self.q.items["C"].update(name="Wedding guests", description="The wedding guests stand together.")
+        solo, group = self.studio.prepare()
+        for item in (solo, group):
+            self.assertTrue(item["subjectReviewNeeded"])
+            with self.assertRaisesRegex(ValueError, "subjectKind"):
+                self.prompt(item, self.studio.costume(item))
+        sr = dict(self.studio.costume(solo), subjectKind="individual", subjectEvidence="婚礼近镜只有新娘是本资产主体")
+        self.assertIn("四视图", self.prompt(solo, sr)["prompt"])
+        gr = dict(self.studio.costume(group), subjectKind="group", subjectEvidence="对照相邻镜头，宾客整体是主体")
+        self.assertIn("每人只出现一次", self.prompt(group, gr)["prompt"])
+        restored = art.group_inputs(self.q, "p")["items"]
+        self.assertEqual([r["confirmedLook"]["subjectKind"] for r in restored], ["individual", "group"])
+        self.assertIn("casting", restored[0])
+        self.assertNotIn("casting", restored[1])
+        self.q.dispatch("BA", "C")
+        self.q.dispatch_link_check("p", self.q.task)
+        art.redraw_group(self.q, "p", group["inputId"], "重新取景")
+        retry = self.studio.costume(group)
+        del retry["storyColors"]
+        self.assertIn("每人只出现一次", self.q.group_prompt("p", "r", "C", "本轮重绘", costume_review=retry))
+        with self.assertRaisesRegex(ValueError, "已核定"):
+            self.prompt(group, dict(gr, subjectKind="individual"))
+
+    def test_partial_subject_metadata_requires_review_and_platform_disagreement_blocks(self):
+        self.q.items["A"]["character"].pop("subjectKind")
+        mixed, _ = self.studio.prepare()
+        self.assertTrue(mixed["subjectReviewNeeded"])
+        with self.assertRaisesRegex(ValueError, "平台成员主体"):
+            self.prompt(mixed, dict(self.studio.costume(mixed), subjectKind="group", subjectEvidence="原帧"))
+        with self.assertRaisesRegex(ValueError, "subjectEvidence"):
+            self.prompt(mixed, dict(self.studio.costume(mixed), subjectKind="individual"))
+
+    def test_required_colour_design_wrong_png_and_corrected_delivery(self):
+        c = self.studio
+        for asset in "AB":
+            self.q.items[asset]["description"] = "剧情要求穿橙色礼裙出席晚宴。"
+        locked, free = c.prepare()
+        review = dict(c.costume(locked), designedCategory="dress", outfit="蓝色单肩礼裙",
+                      originalOutfit="宴会双肩礼裙", axis="肩部", before="双肩覆盖", after="单肩搭落",
+                      visibleDifference="肩部改为单肩斜线")
+        with self.assertRaisesRegex(ValueError, "登记剧情指定"):
+            self.prompt(locked, review)
+        review["storyColors"] = {"礼裙": {"color": "橙色", "evidence": "宴会入场剧情指定，两个成员要求一致"}}
+        for bad in ("蓝色单肩礼裙", "蓝色礼裙搭配橙色腰带", "不穿橙色礼裙，改穿蓝色礼裙", "橙色礼裙，礼裙改为蓝色"):
+            with self.subTest(bad=bad), self.assertRaises(costume.CostumeMismatch):
+                self.prompt(locked, dict(review, outfit=bad))
+        review["outfit"] = "橙色单肩礼裙"
+        with self.assertRaises(costume.CostumeMismatch):
+            self.prompt(locked, review, "把整体改为蓝色")
+        key = locked["inputId"]
+        self.assertFalse((c.folder / "prompts" / key / "current-generation.json").exists())
+        self.q.dispatch("BA", "C")
+        self.q.dispatch_link_check("p", self.q.task)
+        generated = self.q.group_prompt("p", "r", "B", "棚拍", costume_review=dict(review, assetId="B"), structured=True)
+        proof_path = c.png.parent / "actual.json"
+        def inspect(generated, colour, visible):
+            output = art.record_generation(self.q, "p", key, generated["generationId"], c.png)
+            visual = {"category":"dress", "front":visible, "side":"连衣裙侧腰斜裁", "back":"后裙摆连续",
+                      "colors":{"礼裙":colour}, "retained":{"正式场合":"正式宴会款"},
+                      "axis":"肩部", "observedShape":"单肩搭落", "difference":"斜裁线露出单肩"}
+            write_record(proof_path, {**output, "decision":"approved", "personId":"one",
+                         "portraitSha256":hashlib.sha256((c.folder / "faces/one.png").read_bytes()).hexdigest(),
+                         "observation":"与定脸一致", "costumeObservation":visible, "costumeVisual":visual})
+            return art.accept_artwork(self.q, "p", key, c.png, proof_path, deliver_ready=False)
+        with self.assertRaises(costume.CostumeMismatch):
+            inspect(generated, "蓝色", "蓝色礼裙的连续裙摆")
+        self.assertIsNone(art.approved_image(c.folder, locked["memberIds"], key))
+        self.assertEqual(self.q.uploads, [])
+        with self.assertRaisesRegex(ValueError, "已因服饰不符退回"):
+            inspect(generated, "橙色", "橙色礼裙的连续裙摆")
+        art.redraw_group(self.q, "p", key, "按实际颜色退回")
+        review.pop("storyColors")
+        newer = self.prompt(locked, review)
+        Image.new("RGB", (32, 24), "orange").save(c.png)
+        result = inspect(newer, "橙色", "橙色礼裙的连续裙摆")
+        second = c.accept(free)
+        art.deliver_groups(self.q, "p", "r", images={"B":result["sha256"], "C":second["sha256"]})
+        self.assertTrue(json.loads(c.command("verify-uploads", "p", "r"))["complete"])
+        self.assertCountEqual(self.q.uploads, ["B", "C"])
+
+    def test_incidental_colour_free_and_foreign_or_cohort_colours(self):
+        for asset in "AB":
+            self.q.items[asset]["description"] = "原帧穿橙色礼裙，剧情只要求礼裙。"
+        item, _ = self.studio.prepare()
+        self.assertEqual(item["costumeAssessment"]["mustKeep"], [])
+        r = dict(self.studio.costume(item), outfit="蓝色单肩礼裙", designedCategory="dress")
+        self.assertTrue(self.prompt(item, r)["generationId"])
+        scoped = {"A/gown":{"color":"saffron", "evidence":"required in the procession"},
+                  "B/gown":{"color":"ivory", "evidence":"her wedding colours"}}
+        variants = {"A":{"outfit":"saffron gown"}, "B":{"outfit":"ivory gown"}}
+        costume.check_story_colors(scoped, "", cohorts=variants)
+        with self.assertRaises(costume.CostumeMismatch):
+            costume.check_story_colors(scoped, "", cohorts={"A":variants["B"], "B":variants["A"]})
+
+    def test_legacy_assessment_reproduces_original_snapshot(self):
+        row = {"assetId":"sample", "name":"女宾", "description":"身穿粉色礼裙"}
+        self.assertIn("粉色系", costume.assess_members([row])["mustKeep"])
+        self.assertNotIn("粉色系", costume.assess_members([row], story_colors=True)["mustKeep"])
+
+    def test_new_claim_without_bound_groups_cannot_use_old_delivery_path(self):
+        c = self.studio
+        self.q.claim_protocol = True
+        path = self.q.workdir("p", "r") / "claim.json"
+        claim = {"environment":"test", "projectId":"p", "seed":"r", "runs":["r"], "lookReviewVersion":2}
+        write_record(path, claim)
+        with self.assertRaisesRegex(ValueError, "先核验"):
+            art.check_artwork_upload(self.q, "p", {"runId":"r"}, self.q.items["A"], c.png, "0" * 64)
+
+    def test_colour_constraints_belong_to_garment_and_new_round(self):
+        entries = {"礼裙": {"color":"橙色", "evidence":"本场穿戴连续"}}
+        self.assertEqual(costume.story_colors([{"description":"必须穿单肩橙色礼裙"}], {"storyColors":entries}), entries)
+        costume.check_story_colors(entries, "橙色丝缎礼裙，蓝色丝带装饰")
+        costume.check_color_directions(entries, "橙色礼裙，腰带改为银色，背景改为蓝色")
+        with self.assertRaises(costume.CostumeMismatch):
+            costume.check_color_directions(entries, "礼裙实际为蓝色")
+        with self.assertRaisesRegex(ValueError, "保留原服"):
+            costume.story_colors([], {"storyColors":{}, "source":"frame", "originalOutfit":"橙色礼裙"}, keep=True)
+        self.assertEqual(costume.story_colors([{"description":"不要求穿橙色礼裙"}], {"storyColors":{}}), {})
+
+    def test_cohort_colour_and_explicit_plan_colour_cannot_be_lost(self):
+        with self.assertRaisesRegex(ValueError, "对应到具体衣件"):
+            costume.check_required_palette({"mustKeep":["粉色系"]}, {})
+        costume.check_required_palette({"mustKeep":["保持角色"]}, {})
+        amber = {"gown":{"color":"amber","evidence":"procession"}}
+        with self.assertRaises(costume.CostumeMismatch):
+            costume.check_color_directions(amber, "An amber gown. The gown's colour must be blue.")

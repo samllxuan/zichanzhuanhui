@@ -137,7 +137,7 @@ class CostumeCategoryTests(unittest.TestCase):
 
     def test_text_basis_needs_no_unseen_original_shape(self):
         group = self.dress
-        pre = {"projectId": "p", "scopeId": group["inputId"], "assetId": group["memberIds"][0],
+        pre = {"projectId": "p", "scopeId": group["inputId"], "storyColors": {}, "assetId": group["memberIds"][0],
                "source": "description", "lookupResult": "邻镜仍被遮挡，按本组服饰描述",
                "evidence": "同场各成员文字都写明礼裙", "constraints": "正式感",
                "designedCategory": "dress", "outfit": "单肩晚礼裙"}

@@ -36,7 +36,7 @@ class AutomaticCostumeTests(unittest.TestCase):
         a, b = self.groups("她身穿粉色晚礼裙来到宴会。", "通勤，身穿阔腿裤。")
         self.assertNotIn("costumeRequirement", c.plan["groups"][0])
         self.assertEqual((a["costumeAssessment"]["category"], b["costumeAssessment"]["category"]), ("dress", "trousers"))
-        self.assertEqual(set(a["costumeAssessment"]["mustKeep"]), {"正式场合", "粉色系"})
+        self.assertEqual(set(a["costumeAssessment"]["mustKeep"]), {"正式场合"})
         with self.assertRaisesRegex(ValueError, "品类"):
             self.prompt(a, self.review(a, "直筒西裤"))
         self.assertFalse((c.folder / "prompts" / a["inputId"] / "current-generation.json").exists())

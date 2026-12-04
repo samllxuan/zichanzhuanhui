@@ -257,7 +257,9 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 1. 运行 `--env test group-inputs PROJECT_ID`。每个人形组返回 `costumeAssessment`，含候选品类、用途、必留特征、逐成员的依据和需要复查的成员。场景、道具和非人形沿用现有流程。规则与成员、原图版本和本次准备绑定。
 2. 执行窗口对照真实原帧、简介、造型状态和当场剧情。用途为正式或通勤且品类可选时保留 `free`；项目指定保留原服时按可见衣件核对。组内证据冲突、图文错位、未识别衣件时，先查同装邻镜。若衣件确实不同，应重新归组。只有来源材料需补充或修正时，在已有 `--costume-review` 内加 `sourceAssessment`，填 `category`、`purpose`、`mustKeep`、`editable` 和按全组成员 ID 记录的 `memberEvidence`。推翻已有依据或裁定冲突时加 `resolution` 写具体镜头与理由。只限定外搭或其他部位时，用 `requiredPieces` 按 `outer/upper/lower/onePiece` 填必须保留的衣件，下装等其他部位可独立设计。材料不足时沿用查证后的文字路径，记录可证实的范围。
-3. 从常规 `group-prompt` 或 `render-prompt` 获取有效提示词。首次成功发号同时保存 `source-requirement.json`。后续 `group-inputs` 的 `confirmedCostume` 显示同一输入的实际裁定。重新打开专窗无需重复归档。按本轮派单及同一编号验收。
+3. 新测试轮次的 `lookReviewVersion=2` 在首次准备或领取时固定。首次生成在服饰预检填 `storyColors`，由窗口根据本剧材料判断。按衣件记录，例如 `{"礼裙":{"color":"橙色","evidence":"宴会入场时剧情明确指定礼裙颜色"}}`。群像可按 `分工/衣件` 登记并对照同名 `cohorts`。任意语言的色名均可按剧中含义登记，当前穿搭及目视记录用同一色名明确说明对应衣件。只在原帧偶然出现的颜色可自由改款，此时填 `{}`。首次发号后，`group-inputs.confirmedLook` 可回读主体、颜色及依据，重绘可省略已登记字段。
+4. 有必留色时，打开本稿 PNG，在 `costumeVisual.colors` 按相同衣件填**实际看见**的颜色；在视图或同框穿搭观察中写明哪个衣件呈什么颜色。与剧情不符交回重绘。取材不清楚时查同装邻镜，其他通过的组可继续交付。
+5. 从常规 `group-prompt` 或 `render-prompt` 获取有效提示词。首次成功发号同时保存 `source-requirement.json`。后续 `group-inputs` 的 `confirmedCostume` 显示同一输入的实际裁定。重新打开专窗无需重复归档。按本轮派单及同一编号验收。
 
 - 每次 `group-prompt` 或本轮的 `render-prompt` 都使用当前 `--costume-review`。常见衣件会从实际穿搭推定。遇到剧情特有的服装，由执行窗口按来源定名，在当前穿搭与成图观察中用同一品类名说明可见结构。也可在 `designedCategory` 登记本稿品类，`outfit` 写唯一的完整穿搭。设计文本写人物、风格和构图。收到退回先用 `redraw-group` 保存理由，起草新的服饰设计。已退回的图和提示词保留在本地历史。使用 `--json` 返回的最终文本和本次编号实际生成。
 - 用 `record-generation` 绑定本次 PNG。单人打开全身三面，在 `--face-review` 中增补 `costumeVisual`。填写 `category`、`front`、`side`、`back`，用可见结构描述品类。`retained` 以每项必留特征为键，记下画面依据。按原帧改款时再填 `axis`、`observedShape`、`difference`，记录在同一景别能看清的真实变化。颜色或装饰变化不足以认定结构已改。`keep` 另填 `sourceCostumePreserved: true` 并从画面确认穿戴状态。按文字设计时记录查证结果，验收实际品类及剧情要求。
@@ -266,7 +268,7 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 ### 测试服群像出图与验收
 
-- `group-inputs` 对已识别的群像显示 `layout=groupPortrait`。平台的角色子字段 `character.subjectKind` 区分 group 和 individual。同一演员跨集关联的多个资产仍可交付单人设定图。缺字段时查名称、简介和原帧；若从原帧判明群体是资产主体，在已有服饰预检填 `subjectKind: "group"`、`subjectEvidence`。主体矛盾时核对分组。
+- `group-inputs` 对已识别的群像显示 `layout=groupPortrait`。平台的角色子字段 `character.subjectKind` 区分 group 和 individual。同一演员跨集关联的多个资产仍可交付单人设定图。新轮次只要有成员缺字段，清单就显示 `subjectReviewNeeded`。执行窗口核对全组名称、简介和原帧，必要时查邻镜，在服饰预检填 `subjectKind`（`individual` 或 `group`）及 `subjectEvidence`。文字取材路径记下视频查证结果。已标明的成员若与结论矛盾，重新核对分组。首次发号后按该组已核定主体恢复版式。
 - 设计文件写众人如何在浅色背景前横向站成近似一排，留出每张脸；全员正脸、平视镜头、双臂自然下垂。撤掉设计或附加指令里的转头、手势和剧情互动。原片的坐席、通道和主角用于辨认身份，取景改用站立群像。参考图仅提供构图，成员数量、性别、时代和服装采用本组证据。执行窗口将队列生成的完整提示词原样发给图像服务。群像的设计和服饰预检都不能沿用单人模板中的头像区、分栏或旋转展示。群像不套用单人正脸；若有剧情指定的成员，由窗口核对其辨识特征。
 - 启用服饰品类的轮次保留来源裁定。群体穿搭不同且须分别核对时，在 `--costume-review` 的 `cohorts` 中以角色分工为键，为每项填 `category`、`outfit`；总 `outfit` 按相同顺序写成「分工：穿搭；分工：穿搭」。原帧同时包含不同衣件时，用逐成员的 `sourceAssessment` 说明哪些限定适用于整体，哪些只属于其中一类人。
 - 打开本次 PNG，在原有 `--face-review` 中填写 `groupVisual` 的 `peopleCount`、`singleFrame`、`eachPersonOnce`、`composition`、`standingRow`、`allFacingCamera` 和 `atRest`，在 `composition` 记录实际人数、每人的正脸朝向和静立姿态。任何成员侧目、鞠躬或做手势都要退回。多视图、独立头像区或重复人像须重绘。服饰品类验收在 `costumeVisual.ensemble` 记录同框可见结构；若设计使用 `cohorts`，在 `costumeVisual.cohorts` 中用同样的分工逐项记录实际品类和可见穿搭。沿用本稿的生成编号、PNG 摘要和派单回读。

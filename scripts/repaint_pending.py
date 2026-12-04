@@ -162,9 +162,11 @@ def regroup(queue, project, plan, repaint):
             if not claimed and any(not any(set(ids) <= set(target) for target in groups) for ids in actual):
                 raise ValueError("当前派单需要拆开已有组，请先取得平台对待接单拆组的清单预览")
             automatic = queue.environment == "test" and version == 2
+            look_version = 2 if automatic else 1
             if claimed:
                 _, owner = repaint_claim.saved(queue, project, seed)
                 automatic = owner.get("automaticCostume") is True
+                look_version = owner.get("lookReviewVersion", 1)
             previous = folder / "intake-scope.json"
             if previous.exists():
                 intake = read_record(previous)
@@ -181,6 +183,7 @@ def regroup(queue, project, plan, repaint):
                 elif queue.environment == "test" and intake.get("preparationId"):
                     version = artwork.artwork_version(intake)
                     automatic = intake.get("automaticCostume", False)
+                    look_version = intake.get("lookReviewVersion", 1)
             original = {r["assetId"]: r for r in queue.assets(project, repaint_inputs=True)["items"]}
             if not members.issubset(original):
                 raise ValueError("当前派单中有缺少可用原图或主图的成员")
@@ -207,6 +210,8 @@ def regroup(queue, project, plan, repaint):
             state = {"key": key, "seed": seed, "projectId": project, "environment": queue.environment,
                      "artworkVersion": version,
                      "runId": seed, "planPath": str(path), "repaint": repaint, "snapshots": snapshots}
+            if automatic and look_version == 2:
+                state["lookReviewVersion"] = 2
             if automatic:
                 state["automaticCostume"] = True
             write_record(journal, state)
@@ -318,6 +323,9 @@ def regroup(queue, project, plan, repaint):
         # The client's journal, rather than user-supplied plan metadata, pins rollout.
         receipt.pop("automaticCostume", None)
         mode = {"automaticCostume": True} if state.get("automaticCostume") is True else {}
+        receipt.pop("lookReviewVersion", None)
+        if state.get("lookReviewVersion") == 2:
+            mode["lookReviewVersion"] = 2
         receipt.update(mode)
         write_record(folder / "intake-scope.json", {**mode, "projectId": project, "environment": queue.environment,
                      "preparationId": key, "artworkVersion": receipt["artworkVersion"], "assetIds": sorted(members),
