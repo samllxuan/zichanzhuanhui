@@ -220,6 +220,7 @@ def prepare_links(queue, project, plan):
             if any(opening[a]["primaryVariantId"] != state.primary for a, state in before.items()):
                 raise ValueError("已有操作的资产主图已变化，请核对")
         intent["opening"] = opening
+        costume.project_palette(queue, project, initialize=True)
         write_record(path, intent)
         for batch in batches:
             post_groups(queue, route, batch, True)

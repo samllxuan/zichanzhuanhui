@@ -139,6 +139,7 @@ class ClaimProtocolTests(unittest.TestCase):
                 claim.claim(q2, "p", "r")
         result = claim.claim(self.queue, "p", "r")
         self.assertTrue(result["owned"])
+        self.assertEqual(artwork.costume.project_palette(self.queue, "p"), "redesign")
         self.assertEqual(result["status"], 4)
         self.assertFalse({"claimToken", "requestId", "manifestToken"} & result.keys())
         self.assertEqual(self.attempts[0], self.attempts[2])

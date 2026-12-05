@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shutil
 import unittest
 
 from PIL import Image
@@ -24,6 +25,66 @@ class LookReviewTests(unittest.TestCase):
     def prompt(self, group, review, design="保持本场构图", **options):
         return art.artwork_prompt(self.q, "p", group["inputId"], design, costume_review=review,
                                   structured=True, **options)
+
+    def test_new_project_can_redesign_observed_colours_through_redraw_and_acceptance(self):
+        c = self.studio
+        old_faces = c.folder / "faces"
+        self.q = c.q = studio.Studio(self.q.runs_dir / "fresh")
+        c.folder = art.artwork_folder(self.q, "p")
+        for asset in "AB":
+            self.q.items[asset].update(name="Mira", description="Mira enters in a blue gown.")
+        art.begin_preparation(self.q, "p")
+        shutil.copytree(old_faces, c.folder / "faces")
+        group = c.prepare()[0]
+        self.assertEqual(group["palettePolicy"], "redesign")
+        outfit = "铜棕色单肩斜裁礼裙，象牙白侧腰拼接，大块素面取代满幅碎花"
+        review = dict(c.costume(group), originalOutfit="双肩蓝色碎花礼裙", outfit=outfit,
+                      designedCategory="dress", axis="肩部", before="双肩覆盖", after="单肩搭落",
+                      visibleDifference="单肩斜裁露出另一侧肩部")
+        first = self.prompt(group, review)
+        self.q.dispatch("BA", "C")
+        self.q.dispatch_link_check("p", self.q.task)
+        art.redraw_group(self.q, "p", group["inputId"], "调整裙腰拼接")
+        review["assetId"] = "B"
+        review["frameFile"] = c.costume(group, "B")["frameFile"]
+        second = self.q.group_prompt("p", "r", "B", "正脸", costume_review=review, structured=True)
+        self.assertNotEqual(first["generationId"], second["generationId"])
+        self.assertIn(outfit, second["prompt"])
+        self.assertEqual(art.group_inputs(self.q, "p")["items"][0]["confirmedLook"]["storyColors"], {})
+        swatch = Image.new("RGB", (32, 24), "#ae713e")
+        swatch.paste("ivory", (21, 8, 29, 23))
+        swatch.save(c.png)
+        bound = art.record_generation(self.q, "p", group["inputId"], second["generationId"], c.png)
+        visual = dict(category="dress", front="连续裙摆", side="斜裁裙身", back="完整后裙摆", retained={},
+                      axis="肩部", observedShape="单肩搭落", difference="双肩袖改为斜裁单肩")
+        proof = c.png.with_suffix(".json")
+        write_record(proof, dict(bound, decision="approved", personId="one", observation="本组正脸一致",
+                                 portraitSha256=hashlib.sha256((c.folder / "faces/one.png").read_bytes()).hexdigest(),
+                                 costumeVisual=visual, costumeObservation="铜棕色素面裙身，腰侧象牙白拼接"))
+        accepted = art.accept_artwork(self.q, "p", group["inputId"], c.png, proof, deliver_ready=False)
+        self.assertEqual(accepted["sha256"], bound["sha256"])
+
+    def test_project_palette_survives_later_runs_without_upgrading_legacy_projects(self):
+        for project, prior, expected in (("fresh", False, "redesign"), ("existing", True, "original")):
+            with self.subTest(project=project):
+                work = self.q.workdir(project, "earlier")
+                write_record(work / "dispatch.json", {"projectId": project})
+                if prior:
+                    write_record(work / "claim.json", {"projectId": project})
+                self.assertEqual(costume.project_palette(self.q, project, initialize=True), expected)
+                write_record(self.q.workdir(project, "later") / "claim.json", {"projectId": project})
+                reopened = studio.Studio(self.q.runs_dir)
+                self.assertEqual(costume.project_palette(reopened, project, initialize=True), expected)
+        self.assertNotIn("palettePolicy", self.studio.prepare()[0])
+        observed = [{"name": "Mira", "description": "Mira enters in a blue gown."}]
+        required = [{"name": "Mira", "description": "Mira must wear a blue gown."}]
+        for members, keep, expected in ((observed, False, {}), (observed, True, {"礼裙": "蓝色"}),
+                                         (required, False, {"礼裙": "蓝色"})):
+            colors = costume.story_colors(members, {"storyColors": {}}, redesign=True, keep=keep)
+            self.assertEqual({k: v["color"] for k, v in colors.items()}, expected)
+        self.q.environment = "prod"
+        self.assertIsNone(costume.project_palette(self.q, "untouched", initialize=True))
+        self.assertFalse(self.q.workdir("untouched").parent.exists())
 
     def test_unknown_subjects_require_evidence_then_resume_both_prompt_paths(self):
         for asset in "ABC":

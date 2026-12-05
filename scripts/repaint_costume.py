@@ -6,9 +6,11 @@ import re
 if __package__:
     from .repaint_cleanup import io_path, read_record
     from .repaint_delivery import media_digest, source_version, write_record
+    from .repaint_lock import acquire
 else:
     from repaint_cleanup import io_path, read_record
     from repaint_delivery import media_digest, source_version, write_record
+    from repaint_lock import acquire
 
 # Compare shape and construction at the same framing, independently of colour or trim.
 STRUCTURE = {
@@ -20,6 +22,36 @@ STRUCTURE = {
     "领型": "无领 立领 翻领 驳领 披领 连帽",
     "衣长": "腰上 齐腰 及胯 及膝 过膝 及踝",
 }
+
+
+def project_palette(queue, project, *, initialize=False):
+    """Pin the test project's first wardrobe policy across preparations and runs."""
+    if queue.environment != "test":
+        return None
+    rounds = queue.workdir(project)
+    prep = rounds.parent / "pre-dispatch"
+    path = prep / "palette-policy.json"
+    if not path.is_file():
+        if not initialize:
+            return None  # Old snapshots remain byte-for-byte reproducible.
+        prep.mkdir(parents=True, exist_ok=True)
+        with (prep / "palette-policy.lock").open("a+b") as lock:
+            acquire(lock)
+            if not path.is_file():
+                # The scheduler can reserve a window before the first claim. Count
+                # actual preparation or execution, independently of the run ID.
+                previous = any((prep / name).exists() for name in (
+                    "intake-scope.json", "latest.json", "pending-links.json", "artwork/worklist.json", "artwork/faces/cast.json"))
+                if not previous:
+                    previous = any(next(rounds.glob("*/" + name), None) is not None for name in (
+                        "claim.json", "started", "start-receipt.json", "pre-dispatch-links.json", "upload-acks"))
+                policy = "original" if previous else "redesign"
+                write_record(path, {"environment": "test", "projectId": project, "policy": policy})
+    record = read_record(path)
+    if (record.get("projectId") != project or record.get("environment") != "test"
+            or record.get("policy") not in ("original", "redesign")):
+        raise ValueError("配色规则与测试项目档案不符")
+    return record["policy"]
 
 
 def check_frame_source(queue, project, run, member, url, frame, fingerprint, candidate_id):
@@ -760,15 +792,16 @@ def wardrobe_text(text):
     return SHORT_COLOR.sub(lambda m: m[0] + "色", text)
 
 
-def source_color_pairs(text, entries):
+def source_color_pairs(text, entries, *, include_observed=True):
     from PIL.ImageColor import colormap
     colors = set(colormap) | {entry["color"].casefold() for entry in entries.values()}
-    for match in NARRATIVE_OUTFIT.finditer(text):
-        if match["possessive"]:
-            continue
-        for word in match["modifiers"].casefold().split():
-            if word in colors:
-                yield wardrobe_text(match["garment"]), wardrobe_text(word)
+    if include_observed:
+        for match in NARRATIVE_OUTFIT.finditer(text):
+            if match["possessive"]:
+                continue
+            for word in match["modifiers"].casefold().split():
+                if word in colors:
+                    yield wardrobe_text(match["garment"]), wardrobe_text(word)
     for required in ENGLISH_REQUIRED.finditer(text):
         subject = re.split(r"[.;!?。；\n]", text[:required.start()])[-1]
         if OTHER_PERSON.search(subject):
@@ -831,7 +864,7 @@ def source_garment_colors(members):
     return result
 
 
-def story_colors(members, review, *, keep=False):
+def story_colors(members, review, *, keep=False, redesign=False):
     entries = review.get("storyColors")
     if not isinstance(entries, dict):
         raise ValueError("请按本组剧情在服饰预检 storyColors 记录必留的衣件、颜色及依据，自由配色填空对象")
@@ -849,7 +882,7 @@ def story_colors(members, review, *, keep=False):
     for member in members:
         sources.extend(member_wardrobe_text(member))
     for text in sources:
-        for garment, color in source_color_pairs(text, entries):
+        for garment, color in source_color_pairs(text, entries, include_observed=keep or not redesign):
             matching = [entry for label, entry in entries.items()
                         if wardrobe_text(label.split("/")[-1]) == garment]
             if matching and not any(wardrobe_text(entry["color"]).casefold() == color.casefold() for entry in matching):

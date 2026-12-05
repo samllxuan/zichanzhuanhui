@@ -279,11 +279,15 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 测试服新准备与新领取轮次在首次登记时固定服饰判断模式。使用普通的项目、轮次和分组参数，无需在方案中逐组填写 `costumeRequirement`。已存在的准备回执、领取记录和待交轮次按原模式恢复。
 
+测试服按**项目**固定配色规则。首次领取或准备分组时，程序在项目的 `pre-dispatch/palette-policy.json` 登记选择。已有领取、盘点或制作记录的项目沿用原方案。新项目的人形组在 `group-inputs` 中显示 `palettePolicy=redesign`。换轮、换窗或重绘仍读同一项目档案；迁移时连同原领取和制作记录一起带走。
+
 1. 运行 `--env test group-inputs PROJECT_ID`。每个人形组返回 `costumeAssessment`，含候选品类、用途、必留特征、逐成员的依据和需要复查的成员。场景、道具和非人形沿用现有流程。规则与成员、原图版本和本次准备绑定。
 2. 执行窗口对照真实原帧、简介、造型状态和当场剧情。用途为正式或通勤且品类可选时保留 `free`；项目指定保留原服时按可见衣件核对。组内证据冲突、图文错位、未识别衣件时，先查同装邻镜。若衣件确实不同，应重新归组。只有来源材料需补充或修正时，在已有 `--costume-review` 内加 `sourceAssessment`，填 `category`、`purpose`、`mustKeep`、`editable` 和按全组成员 ID 记录的 `memberEvidence`。推翻已有依据或裁定冲突时加 `resolution` 写具体镜头与理由。只限定外搭或其他部位时，用 `requiredPieces` 按 `outer/upper/lower/onePiece` 填必须保留的衣件，下装等其他部位可独立设计。材料不足时沿用查证后的文字路径，记录可证实的范围。
 3. 新测试轮次的 `lookReviewVersion=2` 在首次准备或领取时固定。首次生成在服饰预检填 `storyColors`，由窗口根据本剧材料判断。按衣件记录，例如 `{"礼裙":{"color":"橙色","evidence":"宴会入场时剧情明确指定礼裙颜色"}}`。群像可按 `分工/衣件` 登记并对照同名 `cohorts`。任意语言的色名均可按剧中含义登记，当前穿搭及目视记录用同一色名明确说明对应衣件。只在原帧偶然出现的颜色可自由改款，此时填 `{}`。首次发号后，`group-inputs.confirmedLook` 可回读主体、颜色及依据，重绘可省略已登记字段。
 4. 有必留色时，打开本稿 PNG，在 `costumeVisual.colors` 按相同衣件填**实际看见**的颜色；在视图或同框穿搭观察中写明哪个衣件呈什么颜色。与剧情不符交回重绘。取材不清楚时查同装邻镜，其他通过的组可继续交付。
 5. 从常规 `group-prompt` 或 `render-prompt` 获取有效提示词。首次成功发号同时保存 `source-requirement.json`。后续 `group-inputs` 的 `confirmedCostume` 显示同一输入的实际裁定。重新打开专窗无需重复归档。按本轮派单及同一编号验收。
+
+带 `palettePolicy=redesign` 的组按 [Skill 配色规则](../SKILL.md#测试服新轮次的剧情服饰品类)复核。初稿和重绘都在 `outfit` 写选定的新配色和纹样。普通服色描述及 `sourceGarmentColors` 供认识原片；在 `storyColors` 中只登记本场确须保留的部位、颜色和依据，必留纹样写进本套造型的 `mustKeep`。在 `costumeObservation` 写本稿 PNG 实际可见的色块、纹样及与原片的差异；遇到剧情保留项时写明哪一处相同、其余哪里已改。仅有文字依据时核对 PNG 与文字设计，注明原帧无法比较。结构差异仍按原有 `costumeVisual` 验收。
 
 - 每次 `group-prompt` 或本轮的 `render-prompt` 都使用当前 `--costume-review`。常见衣件会从实际穿搭推定。遇到剧情特有的服装，由执行窗口按来源定名，在当前穿搭与成图观察中用同一品类名说明可见结构。也可在 `designedCategory` 登记本稿品类，`outfit` 写唯一的完整穿搭。设计文本写人物、风格和构图。收到退回先用 `redraw-group` 保存理由，起草新的服饰设计。已退回的图和提示词保留在本地历史。使用 `--json` 返回的最终文本和本次编号实际生成。
 - 用 `record-generation` 绑定本次 PNG。单人打开全身三面，在 `--face-review` 中增补 `costumeVisual`。填写 `category`、`front`、`side`、`back`，用可见结构描述品类。`retained` 以每项必留特征为键，记下画面依据。按原帧改款时再填 `axis`、`observedShape`、`difference`，记录在同一景别能看清的真实变化。颜色或装饰变化不足以认定结构已改。`keep` 另填 `sourceCostumePreserved: true` 并从画面确认穿戴状态。按文字设计时记录查证结果，验收实际品类及剧情要求。

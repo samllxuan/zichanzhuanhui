@@ -4,10 +4,12 @@ from urllib.parse import quote
 from uuid import uuid4
 
 if __package__:
+    from .repaint_costume import project_palette
     from .repaint_cleanup import read_record
     from .repaint_delivery import PlatformError, write_record
     from .repaint_lock import acquire
 else:
+    from repaint_costume import project_palette
     from repaint_cleanup import read_record
     from repaint_delivery import PlatformError, write_record
     from repaint_lock import acquire
@@ -95,6 +97,7 @@ def claim(queue, project, run):
             record = {"environment": queue.environment, "projectId": project, "seed": run, "runs": [run],
                       "operator": queue.operator, "requestId": str(uuid4())}
             if queue.environment == "test":
+                project_palette(queue, project, initialize=True)
                 record["automaticCostume"] = True
                 record["lookReviewVersion"] = 2
             write_record(path, record)

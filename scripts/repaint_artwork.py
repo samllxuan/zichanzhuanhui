@@ -182,6 +182,7 @@ def begin_preparation(queue, project):
         acquire(lock)
         prior = read_record(path) if path.is_file() else {}
         if not path.exists():
+            costume.project_palette(queue, project, initialize=True)
             write_record(path, {"projectId": project, "environment": queue.environment})
         detail = queue.request(route)
         after = (detail.get("repaintTask") or {}).get("runId") if detail.get("repaintStatus") == 2 else None
@@ -415,6 +416,8 @@ def group_snapshot(queue, project, ids, brief, *, retry_reads=False, plan=None):
     if queue.environment == "test" and casting.human(snapshot):
         if plan.get("lookReviewVersion") == 2 and version == 2:
             snapshot["lookReviewVersion"] = 2
+            if costume.project_palette(queue, project) == "redesign":
+                snapshot["palettePolicy"] = "redesign"
             ensemble.subject(members)
             colors = costume.source_garment_colors(members)
             if colors:
@@ -608,7 +611,8 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
             raise ValueError("请先查看原帧或邻镜，填写 subjectKind、subjectEvidence 确定单人或群像")
         if subject["subjectKind"] == "individual":
             costume_review = {**costume_review, "constraints": costume.scoped_constraints(members, review_data)}
-        colors = costume.story_colors(members, review_data, keep=snapshot["projectBrief"].get("costumeLocalization") == "keep")
+        colors = costume.story_colors(members, review_data, keep=snapshot["projectBrief"].get("costumeLocalization") == "keep",
+                                      redesign=snapshot.get("palettePolicy") == "redesign")
         look = {**subject, "storyColors": colors}
         if pinned and pinned != look:
             raise ValueError("本组已核定的主体或剧情颜色发生变化，请核对本组来源")
@@ -634,6 +638,8 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
                      keepCostume=snapshot["projectBrief"].get("costumeLocalization") == "keep")
     prompt_members = [costume.wardrobe_member(m)[0] for m in selected] if look and not group_portrait else selected
     prompt = render_group_prompt(snapshot["projectBrief"], prompt_members, design, group_portrait=group_portrait)
+    if snapshot.get("palettePolicy") == "redesign" and snapshot["projectBrief"].get("costumeLocalization") != "keep":
+        prompt += "\n服装按本组确定的新配色和纹样绘制。原片用于识别角色与场合；仅复现剧情明确要求保留的部位，其余在正常景别应与原片一眼可辨。"
     if (queue.environment == "test" or artwork_version(snapshot) == 2) and casting.human(snapshot):
         direction, review = check_costume(costume_review, queue, project, key, selected, snapshot["projectBrief"],
                                           sources, (detail.get("repaintTask") or {}).get("runId"))

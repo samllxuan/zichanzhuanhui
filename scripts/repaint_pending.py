@@ -206,6 +206,7 @@ def regroup(queue, project, plan, repaint):
                 if "sourceVariantId" in saved and snapshots[a]["source"] != saved["sourceVariantId"]:
                     raise ValueError("分组复核后资产的原图版本发生变化")
             path = run_folder / "pending-link-plan.json"
+            artwork.costume.project_palette(queue, project, initialize=True)
             write_record(path, plan)
             state = {"key": key, "seed": seed, "projectId": project, "environment": queue.environment,
                      "artworkVersion": version,
