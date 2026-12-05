@@ -2,7 +2,7 @@
 /.review-data/
 /.env.test
 /runs/
-/runs-test/
+/runs-test
 /平台项目列表.md
 /models/yunet.onnx
 /.venv/

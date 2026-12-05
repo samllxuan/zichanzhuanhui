@@ -2,6 +2,23 @@
 
 这个仓库包含 Codex 转绘 Skill、平台队列客户端和资产审核站。调度对话发现派单，一个项目固定由一个执行对话负责归组、出图、验收和回传。平台按交付项计数，同组多个资产只上传一张图。
 
+## 正式窗口接手测试分支
+
+收到 `codex/test-costume-category` 的交接消息后，可以在正式机上用本机 Git SSH 身份取回分支，直接阅读该版本。下面的命令保留当前检出分支和工作文件。
+
+```powershell
+git status --short --branch
+git fetch git@github.com:samllxuan/zichanzhuanhui.git refs/heads/codex/test-costume-category
+git rev-parse FETCH_HEAD
+git show FETCH_HEAD:AGENTS.md
+git show FETCH_HEAD:SKILL.md
+git show FETCH_HEAD:references/schedule.md
+```
+
+1. 将 `FETCH_HEAD` 与交接消息里的完整提交号比对。Git 提供代码、Skill 和调度说明。实际心跳绑定的对话、工作目录、启停状态和凭据由各机保存。正式调度和新建专窗都应从各自的实际工作目录核对 Git 根目录、提交号和本地改动；已有项目按原窗口、原派单、定脸和回执续跑。
+2. 正式服已采用制作流程版本 2 的派单，以原始派单快照中的 `artworkVersion` 为准。主角和高频角色按项目定脸与选角记录处理，七牛使用正式机私有的 `runs/七牛素材库配置.env`。服饰预检由执行窗口结合原帧、文字与剧情完成，初稿和重绘均要核对。具体命令见[生成前服饰检查](references/schedule.md#生成前服饰检查)和[素材库选角](references/schedule.md#素材库选角)。
+3. **新项目主动换配色和花纹目前只在测试服启用。** 14553 给新项目的人形组登记 `palettePolicy=redesign`，保留剧情限定的衣件品类、必留色和识别纹样。正式服的 `artworkVersion=2` 只启用该版本已有的制作流程。若要把配色规则推广到正式服，需另行授权、接入正式项目的策略选择，并用新项目核对组输入、实际提示词和成图。当前交接只需回报核对的提交、正式机本地差异及适用规则。
+
 ## 新机器的第一次检查
 
 1. 从仓库根目录打开 Codex。先读 [项目约定](AGENTS.md)、[出图与验收标准](SKILL.md) 和 [调度与续跑](references/schedule.md)。以下命令在仓库根目录运行，示例使用 Windows PowerShell。
@@ -46,7 +63,8 @@ codex --version
 | 平台状态 | 接手人或项目执行对话该做什么 |
 | --- | --- |
 | 0 · 尚无轮次 | 收到明确的项目转绘需求后，运行 `begin-preparation PROJECT_ID`。看原图、核对剧情、完成本地分组。用 `prepare-links PROJECT_ID PLAN.json --repaint` 写回并回读。启用自动派单的部署会核对预览并创建轮次。 |
-| 1 · 待接单、零交付 | 在支持接单前改组的部署，从本轮清单和原图片段归组，方案写入原始 `runId`。使用同一条 `prepare-links` 命令。每批最多 50 组，先预检再提交；窗口中断后使用原方案续跑。全部核验通过后，以返回的 `dispatch.runId` 开工。 |
+| 1 · 待领取 | 14553 由项目专窗运行 `claim PROJECT_ID SEED_RUN_ID`。应答丢失时原窗口用同一命令恢复。 |
+| 4 · 已领取 | `claim-status PROJECT_ID RUN_ID` 确认本机 `owned=true` 后，从本轮清单和原图归组，用 `prepare-links PROJECT_ID PLAN.json --repaint` 写回关联。逐批回读代表和成员，再用生效轮次开工。 |
 | 3 · 进行中 | 先核对本机的派单归属、执行范围和实际持锁进程。由已绑定的专窗保持 `start PROJECT_ID RUN_ID` 会话，执行 `resume-uploads PROJECT_ID RUN_ID` 核对未决上传，按组继续出图和验收。 |
 | 2 · 已交付 | 用 `verify-uploads PROJECT_ID RUN_ID` 检查回执和生效主图。另做跨集角色验收。已结轮项目需要更换主图时，先核对授权范围，再使用平台的结轮修图快照。 |
 
