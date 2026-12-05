@@ -639,7 +639,8 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
     prompt_members = [costume.wardrobe_member(m)[0] for m in selected] if look and not group_portrait else selected
     prompt = render_group_prompt(snapshot["projectBrief"], prompt_members, design, group_portrait=group_portrait)
     if snapshot.get("palettePolicy") == "redesign" and snapshot["projectBrief"].get("costumeLocalization") != "keep":
-        prompt += "\n服装按本组确定的新配色和纹样绘制。原片用于识别角色与场合；仅复现剧情明确要求保留的部位，其余在正常景别应与原片一眼可辨。"
+        prompt += ("\n服装按本组已结合原片取材、资产简介、人物设定和本场剧情选定的配色与纹样绘制。"
+                   "保留项目或剧情指定的局部特征，其余在正常景别应与原片一眼可辨。")
     if (queue.environment == "test" or artwork_version(snapshot) == 2) and casting.human(snapshot):
         direction, review = check_costume(costume_review, queue, project, key, selected, snapshot["projectBrief"],
                                           sources, (detail.get("repaintTask") or {}).get("runId"))

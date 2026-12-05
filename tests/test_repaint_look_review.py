@@ -31,14 +31,17 @@ class LookReviewTests(unittest.TestCase):
         old_faces = c.folder / "faces"
         self.q = c.q = studio.Studio(self.q.runs_dir / "fresh")
         c.folder = art.artwork_folder(self.q, "p")
+        clue = "宾客凭腰间的银杏叶刺绣相认"
         for asset in "AB":
-            self.q.items[asset].update(name="Mira", description="Mira enters in a blue gown.")
+            self.q.items[asset].update(name="Mira", description="Mira enters in a blue gown. " + clue + "。")
         art.begin_preparation(self.q, "p")
         shutil.copytree(old_faces, c.folder / "faces")
         group = c.prepare()[0]
         self.assertEqual(group["palettePolicy"], "redesign")
-        outfit = "铜棕色单肩斜裁礼裙，象牙白侧腰拼接，大块素面取代满幅碎花"
+        motif = "腰间银杏叶刺绣"
+        outfit = "铜棕色单肩斜裁礼裙，象牙白侧腰拼接，素面裙身留有腰间银杏叶刺绣"
         review = dict(c.costume(group), originalOutfit="双肩蓝色碎花礼裙", outfit=outfit,
+                      sourceAssessment=dict(group["costumeAssessment"], mustKeep=[motif]), constraints=clue,
                       designedCategory="dress", axis="肩部", before="双肩覆盖", after="单肩搭落",
                       visibleDifference="单肩斜裁露出另一侧肩部")
         first = self.prompt(group, review)
@@ -49,13 +52,17 @@ class LookReviewTests(unittest.TestCase):
         review["frameFile"] = c.costume(group, "B")["frameFile"]
         second = self.q.group_prompt("p", "r", "B", "正脸", costume_review=review, structured=True)
         self.assertNotEqual(first["generationId"], second["generationId"])
-        self.assertIn(outfit, second["prompt"])
+        for issued in (first, second):
+            directions = issued["prompt"].split("\n本组转绘设计\n")[1]
+            self.assertIn(clue, directions)
+            self.assertIn(outfit, directions)
         self.assertEqual(art.group_inputs(self.q, "p")["items"][0]["confirmedLook"]["storyColors"], {})
         swatch = Image.new("RGB", (32, 24), "#ae713e")
         swatch.paste("ivory", (21, 8, 29, 23))
         swatch.save(c.png)
         bound = art.record_generation(self.q, "p", group["inputId"], second["generationId"], c.png)
-        visual = dict(category="dress", front="连续裙摆", side="斜裁裙身", back="完整后裙摆", retained={},
+        visual = dict(category="dress", front="连续裙摆", side="斜裁裙身", back="完整后裙摆",
+                      retained={motif: "腰间拼接处可见银杏叶刺绣"},
                       axis="肩部", observedShape="单肩搭落", difference="双肩袖改为斜裁单肩")
         proof = c.png.with_suffix(".json")
         write_record(proof, dict(bound, decision="approved", personId="one", observation="本组正脸一致",
