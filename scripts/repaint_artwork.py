@@ -18,6 +18,7 @@ if __package__:
     from . import repaint_casting as casting
     from . import repaint_group_portrait as ensemble
     from . import repaint_costume as costume
+    from . import repaint_readable_text as readable_text
     from .repaint_costume import check_costume
     from .check_scene_ratio import check_scene_header
     from .repaint_cleanup import io_path, read_record
@@ -32,6 +33,7 @@ else:
     import repaint_casting as casting
     import repaint_group_portrait as ensemble
     import repaint_costume as costume
+    import repaint_readable_text as readable_text
     from repaint_costume import check_costume
     from check_scene_ratio import check_scene_header
     from repaint_cleanup import io_path, read_record
@@ -67,9 +69,34 @@ def digest_record(value):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+def text_review_applies(queue, item):
+    return (queue.environment == "prod" and getattr(queue, "readable_text_review", False)
+            and item.get("type") in {"scene", "prop"})
+
+
+def check_text_approval(folder, snapshot, approval, *, current):
+    key, digest = approval["inputId"], approval["sha256"]
+    review = approval.get("textReview")
+    if not isinstance(review, dict) or (review.get("inputId"), review.get("sha256")) != (key, digest):
+        raise ValueError("缺少对应本组最终 PNG 的文字验收 --text-review")
+    generation = review.get("generationId")
+    output, record = generation_record(folder, key, generation, current=current)
+    if not output.is_file() or read_record(output) != {"inputId": key, "generationId": generation, "sha256": digest}:
+        raise ValueError("文字验收 PNG 未绑定本次提示词或摘要已变化")
+    plan = record.get("textPlan")
+    if not isinstance(plan, dict) or readable_text.locale(plan.get("targetLanguage")) != readable_text.locale(snapshot.get("textTargetLanguage")):
+        raise ValueError("本次文案与原始派单的目标语言不符")
+    if rejection_path(folder, "rejected-text", key, digest).is_file():
+        raise ValueError("这份 PNG 已因文字不符退回，请验收重绘后的实图")
+    readable_text.check_visual(plan, review)
+
+
 def check_face_review(folder, snapshot, approval, *, for_delivery=False):
     if approval.get("redrawPending"):
         raise ValueError("该组成图已退回重绘，等待新版验收")
+    if snapshot.get("readableTextReview"):
+        check_text_approval(folder, snapshot, approval, current=for_delivery)
+        return
     if not casting.human(snapshot):
         return
     review = approval.get("faceReview")
@@ -129,7 +156,8 @@ def approved_image(folder, ids, key):
         return None
     try:
         snapshot = read_record(folder / "inputs" / (key + ".json"))
-        check_face_review(folder, snapshot, approval, for_delivery=bool(snapshot.get("costumeRequirement") or snapshot.get("costumeAssessment")))
+        check_face_review(folder, snapshot, approval, for_delivery=bool(snapshot.get("costumeRequirement") or snapshot.get("costumeAssessment")
+                                                                        or snapshot.get("readableTextReview")))
     except (KeyError, OSError, ValueError):
         return None
     file = folder / "accepted" / key / (digest + ".png")
@@ -413,6 +441,9 @@ def group_snapshot(queue, project, ids, brief, *, retry_reads=False, plan=None):
         raise ValueError("分组规则版本与原始派单不一致")
     if version == 2:
         snapshot.update(artworkVersion=version, artworkScope=plan.get("preparationId") or plan.get("afterRunId") or "initial")
+        if text_review_applies(queue, members[0]):
+            snapshot.update(readableTextReview=True, textTargetLanguage=queue.text_target_language)
+            snapshot["projectBrief"] = {**brief, "targetLanguage": queue.text_target_language}
     if queue.environment == "test" and casting.human(snapshot):
         if plan.get("lookReviewVersion") == 2 and version == 2:
             snapshot["lookReviewVersion"] = 2
@@ -585,7 +616,8 @@ def redraw_group(queue, project, key, reason):
         return withdraw(work, asset)
 
 
-def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume_review=None, structured=False, preview=False):
+def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume_review=None, text_review=None,
+                   structured=False, preview=False):
     check_access(queue, project)
     plan, _ = verified_plan(queue, project)
     check_production_workflow(queue, plan)
@@ -637,7 +669,12 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
         extra.update(costumeRequirement=rule, costumeHistory=history,
                      keepCostume=snapshot["projectBrief"].get("costumeLocalization") == "keep")
     prompt_members = [costume.wardrobe_member(m)[0] for m in selected] if look and not group_portrait else selected
-    prompt = render_group_prompt(snapshot["projectBrief"], prompt_members, design, group_portrait=group_portrait)
+    lettering = None
+    if snapshot.get("readableTextReview"):
+        extra["textPlan"] = readable_text.check_plan(snapshot["textTargetLanguage"], text_review, design, members)
+        lettering = readable_text.direction(text_review)
+    prompt = render_group_prompt(snapshot["projectBrief"], prompt_members, design, group_portrait=group_portrait,
+                                 readable_text=lettering)
     if snapshot.get("palettePolicy") == "redesign" and snapshot["projectBrief"].get("costumeLocalization") != "keep":
         prompt += ("\n服装按本组已结合原片取材、资产简介、人物设定和本场剧情选定的配色与纹样绘制。"
                    "保留项目或剧情指定的局部特征，其余在正常景别应与原片一眼可辨。")
@@ -681,10 +718,10 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
               "referenceAssetIds": member_ids(selected), **extra, "prompt": prompt}
     if preview:
         return {"prompt": prompt, "generationId": None} if structured else prompt
-    traced = artwork_version(snapshot) == 2 and casting.human(snapshot)
+    traced = artwork_version(snapshot) == 2 and (casting.human(snapshot) or snapshot.get("readableTextReview"))
     if traced:
         record["attemptId"] = uuid.uuid4().hex
-    digest = digest_record(record if extra.get("costumeReview") else prompt)
+    digest = digest_record(record if traced or extra.get("costumeReview") else prompt)
     path = folder / "prompts" / key / (digest + ".json")
     write_record(path, record)
     if traced:
@@ -710,7 +747,7 @@ def generation_record(folder, key, generation, *, current):
         raise ValueError("已生成新的提示词，请使用本次初稿或重绘的 generationId")
     record = read_record(directory / (generation + ".json"))
     if (digest_record(record) != generation or record.get("inputId") != key or
-            not record.get("costumeReview") or not record.get("attemptId")):
+            not (record.get("costumeReview") or record.get("textPlan")) or not record.get("attemptId")):
         raise ValueError("生成记录与本组提示词或服饰预检不符")
     # The generation digest already includes this input ID. A second digest
     # directory here made otherwise valid Windows archives impossible to clean.
@@ -729,8 +766,8 @@ def record_generation(queue, project, key, generation, file):
     check_production_workflow(queue, plan)
     detail = queue.request("/projects/" + quote(project, safe=""))
     validate_input(queue, project, snapshot, detail, brief=preparation_brief(queue, project, detail, plan))
-    if artwork_version(snapshot) != 2 or not casting.human(snapshot):
-        raise ValueError("本组没有逐次服饰预检")
+    if artwork_version(snapshot) != 2 or not (casting.human(snapshot) or snapshot.get("readableTextReview")):
+        raise ValueError("本组没有逐稿预检")
     folder = artwork_folder(queue, project)
     with file.open("rb") as source:
         data = source.read(MAX_BYTES + 1)
@@ -749,6 +786,12 @@ def record_generation(queue, project, key, generation, file):
             return result
         write_record(path, result)
     return result
+
+
+def rejection_path(folder, kind, key, digest):
+    # A scoped digest fits on Windows even under the full production project UUID.
+    legacy = io_path(folder / kind / key / (digest + ".json"))
+    return legacy if legacy.is_file() else folder / kind / (digest_record([key, digest]) + ".json")
 
 
 def check_generation(folder, approval, *, current=False):
@@ -795,11 +838,15 @@ def save_approval(queue, project, approval, snapshot):
         if prior.get("redrawPending") and prior["inputId"] == approval["inputId"] and prior["sha256"] == approval["sha256"]:
             raise ValueError("该 PNG 已退回重绘，请验收新版成图")
         human = casting.human(snapshot)
-        traced = human and artwork_version(snapshot) == 2
+        localized = snapshot.get("readableTextReview")
+        traced = (human or localized) and artwork_version(snapshot) == 2
         with ((folder / "prompts" / approval["inputId"] / "generation.lock").open("a+b") if traced else nullcontext()) as lock:
             generation = None
             if traced:
                 acquire(lock)
+            if localized:
+                check_text_approval(folder, snapshot, approval, current=True)
+            elif traced:
                 generation = check_generation(folder, approval, current=True)
                 if not generation.get("layout") and "castingSelection" not in generation and path.is_file() and read_record(path) == approval:
                     generation = None  # Idempotent readmission of an already accepted legacy output.
@@ -847,7 +894,7 @@ def save_approval(queue, project, approval, snapshot):
             return {"runId": run, "assetId": asset, "memberIds": ids, "sha256": approval["sha256"]}
 
 
-def accept_artwork(queue, project, key, file, face_review=None, *, deliver_ready=True):
+def accept_artwork(queue, project, key, file, face_review=None, *, text_review=None, deliver_ready=True):
     check_access(queue, project)
     plan, _ = verified_plan(queue, project)
     check_production_workflow(queue, plan)
@@ -866,18 +913,23 @@ def accept_artwork(queue, project, key, file, face_review=None, *, deliver_ready
     approval = {"inputId": key, "memberIds": ids, "sha256": digest}
     if face_review is not None:
         approval["faceReview"] = read_record(face_review)
+    if snapshot.get("readableTextReview") and text_review is not None:
+        approval["textReview"] = read_record(text_review)
     try:
         check_face_review(folder, snapshot, approval)
-    except (costume.CostumeMismatch, ensemble.RepeatedLayout) as exc:
+    except (costume.CostumeMismatch, ensemble.RepeatedLayout, readable_text.TextMismatch) as exc:
         # check_generation already cross-checked this exact output hash. Persist
         # the negative observation so a resumed worker cannot clear it by relabelling.
         if artwork_version(snapshot) != 2:
             raise
         rejected = "rejected-layouts" if isinstance(exc, ensemble.RepeatedLayout) else "rejected-costumes"
+        if isinstance(exc, readable_text.TextMismatch):
+            rejected = "rejected-text"
         with (folder / "prompts" / key / "generation.lock").open("a+b") as lock:
             acquire(lock)
-            write_record(folder / rejected / key / (digest + ".json"),
-                         {**approval, "reason": str(exc)})
+            path = (rejection_path(folder, rejected, key, digest) if rejected == "rejected-text"
+                    else folder / rejected / key / (digest + ".json"))
+            write_record(path, {**approval, "reason": str(exc)})
         raise
     directory = folder / "accepted" / key
     directory.mkdir(parents=True, exist_ok=True)
@@ -948,6 +1000,8 @@ def check_artwork_upload(queue, project, task, item, file, digest):
     accepted_file = file.is_relative_to((folder / "accepted").resolve())
     bound = read_record(archived) if archived.is_file() else {}
     check_production_workflow(queue, bound)
+    if text_review_applies(queue, item) and not bound.get("verified"):
+        raise ValueError("正式服道具和场景须先绑定本轮已核验的归组和文字验收")
     if casting.human({"members": [item]}):
         check_claimed_look_scope(queue, project, task["runId"], bound)
     if not accepted_file and not ((preparing_dispatch(queue, project) or artwork_version(bound) == 2) and bound):
@@ -969,7 +1023,10 @@ def check_artwork_upload(queue, project, task, item, file, digest):
             or not re.fullmatch("[0-9a-f]{64}", key)
             or (accepted_file and file != (folder / "accepted" / key / (digest + ".png")).resolve())):
         raise ValueError("成图与当前分组的验收记录不一致")
-    check_face_review(folder, load_input(queue, project, key), approval, for_delivery=True)
+    snapshot = load_input(queue, project, key)
+    if text_review_applies(queue, item) and not snapshot.get("readableTextReview"):
+        raise ValueError("道具或场景缺少本轮的目标语言验收")
+    check_face_review(folder, snapshot, approval, for_delivery=True)
     detail = queue.request("/projects/" + quote(project, safe=""))
     active = detail.get("repaintTask") or {}
     if active.get("runId") != task["runId"] or active.get("status") != 3:

@@ -294,6 +294,14 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 - 续跑使用当前组的取材快照、生成编号、绑定的 PNG 摘要与原正脸，重新读待传项。对已有线上回执使用原轮次核验。已有测试样本显式登记的约束继续适用。正式服轮次沿用既有版本。
 
 
+### 道具与场景的可读文字
+
+正式机的 `runs/.dispatch/scheduler.json` 启用 `readableTextReview` 后，首次登记的版本 2 正式派单把开关和目标语言写入原始快照。改组和续跑读同一份快照。以下步骤用于带该标记的 scene 和 prop。
+
+1. 查原帧、描述和上下文，逐处识别有剧情意义的可读文字。译文沿用本剧已确定的译名，核对金额、单位、否定、称呼和语气。标牌与纸面都用目标语言；剧情没有题字的场景保留空间与材质。把物件、构图、年代、光线等写入设计文件，逐字文案单独填写。
+2. 初稿和每次重绘用 `group-prompt PROJECT_ID INPUT_ID design.txt --text-review plan.json --json`。plan 包含原始派单的 `targetLanguage`、实际查过的镜头及依据 `sourceReview`、译文的语言和剧情核对依据 `languageReview`、以及 `texts` 数组。每处填写唯一 `placement`、`sourceLanguage`、`sourceText`、`targetText`。原样保留且写法适合目标语言的专名或编号可填写 `invariantReason`。同一文字系统的不同语言也须按语义核对。无剧情文字时填 `texts: []`；若来源引文完全出自画外，按原文在 `offscreenQuotes` 逐处填写依据。有字但派单缺语言时，回查派单资料，保留这一组的待核原因。
+3. 用完整提示词出图，再执行 `record-generation PROJECT_ID INPUT_ID GENERATION_ID image.png`。放大打开这份 PNG，独立抄录所有要读的字。用返回的 `inputId`、`generationId`、`sha256` 填写实图验收文件，包含 `targetLanguage`、位置到实图文字的映射 `observedTexts`、其他多出的可读文字数组 `extraReadableText`、语言核对布尔值 `matchesLanguage`、清晰可读布尔值 `legible`、实际所见的 `observation` 和 `decision`。通过填 `approved`，发现错漏填 `rejected` 并如实抄录。无字的实图填空映射和空数组。执行 `accept-group PROJECT_ID INPUT_ID image.png --text-review visual.json --no-deliver`。失败的实图重新走步骤 2；合格图按原派单回传流程核对回执。命令均使用本轮正式派单限定前缀。
+
 ### 测试服群像出图与验收
 
 - `group-inputs` 对已识别的群像显示 `layout=groupPortrait`。平台的角色子字段 `character.subjectKind` 区分 group 和 individual。同一演员跨集关联的多个资产仍可交付单人设定图。新轮次只要有成员缺字段，清单就显示 `subjectReviewNeeded`。执行窗口核对全组名称、简介和原帧，必要时查邻镜，在服饰预检填 `subjectKind`（`individual` 或 `group`）及 `subjectEvidence`。文字取材路径记下视频查证结果。已标明的成员若与结论矛盾，重新核对分组。首次发号后按该组已核定主体恢复版式。

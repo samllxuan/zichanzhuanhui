@@ -313,7 +313,7 @@ def owners_for(assignment):
     return owner
 
 
-def dispatch_message(assignment, record, task, rules, source, pending_plan=None):
+def dispatch_message(assignment, record, task, rules, source, pending_plan=None, *, readable_text_review=False):
     project, seed = assignment.project, assignment.seed
     run = task["runId"]
     name = record.get("projectName") or project
@@ -339,6 +339,10 @@ def dispatch_message(assignment, record, task, rules, source, pending_plan=None)
         "续跑先用 resume-uploads 核对已交回执和成员主图，再交缺项。命令审批被拒且进程未启动时，"
         "按 schedule.md 的 record-denial 登记实际决定出处、范围和摘要。独立组按原授权发起自己的正常审批。",
     ]
+    if readable_text_review:
+        parts.append("本轮启用 readableTextReview。道具与场景的初稿和重绘按原始 textTargetLanguage 翻译所有剧情文字，"
+                     "按 schedule.md「道具与场景的可读文字」用 --text-review 出提示词并登记生成编号。"
+                     "放大最终 PNG，逐处抄录核对后用 --text-review 验收，文字不符则重绘。")
     if pending_plan:
         parts.insert(3, f'继续本窗口未完成的改组。核对原始授权与 assigned-task 后执行 '
                      f'{cli} --assigned-run {seed} prepare-links {project} "{pending_plan}" --repaint。'
@@ -558,7 +562,8 @@ def run_worker(queue, assignment, root, rpc):
         return {"status": "no-eligible-items", "threadId": owner}
     source = original_message(rpc, record)
     context = platform.dispatch_context(assignment.runs, "prod", project, seed, task["runId"])
-    text = dispatch_message(assignment, record, task, context["projectInstructions"], source, pending_plan)
+    text = dispatch_message(assignment, record, task, context["projectInstructions"], source, pending_plan,
+                            readable_text_review=captured.get("readableTextReview") is True)
     if work_plan.get("heldUploads"):
         text += ("\n按逐项记录处理本轮暂缓原因，独立代表项按原授权申请正常命令审批。"
                  "保留原拒绝决定，上传结果不明先核对回执和全部成员主图。\n" +

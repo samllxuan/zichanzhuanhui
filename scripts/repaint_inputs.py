@@ -69,7 +69,7 @@ def render_prompt(brief, item, design, *, group_portrait=False):
     return render_group_prompt(brief, [item], design, group_portrait=group_portrait)
 
 
-def render_group_prompt(brief, members, design, *, group_portrait=False):
+def render_group_prompt(brief, members, design, *, group_portrait=False, readable_text=None):
     if not design.strip():
         raise ValueError("缺少本组看过原图后的具体设计")
     kinds = {m["type"] for m in members}
@@ -79,7 +79,19 @@ def render_group_prompt(brief, members, design, *, group_portrait=False):
         ("全剧题材", brief.get("sourceGenres")), ("全剧故事背景", brief.get("sourceStorySetting")),
         ("目标国家", brief.get("targetCountry")), ("目标语言", brief.get("targetLanguage")), ("画风", brief.get("repaintStyle")),
     ])
-    member_notes = dict.fromkeys(format_fields(asset_fields(brief, member)) for member in members)
+    if readable_text is not None:
+        # Keep the original wording and language directives in the source
+        # evidence only. The reviewed design supplies the local dramatic details.
+        context = format_fields([("全剧题材", brief.get("sourceGenres")), ("目标国家", brief.get("targetCountry")),
+                                 ("画风", brief.get("repaintStyle"))])
+        member_notes = []
+        for member in members:
+            era = member.get("effectiveEra") or brief.get("sourceEra")
+            member_notes.append(format_fields([("本集题材", member.get("episodeGenres")),
+                                               ("本场年代", era.get("period") if isinstance(era, dict) else era)]))
+    else:
+        member_notes = [format_fields(asset_fields(brief, member)) for member in members]
+    member_notes = dict.fromkeys(member_notes)
     lines = [text for text in (context, *member_notes) if text]
     layouts = {
         "character": "横版纯白底四视图。左侧为头顶至上胸的正面平视特写，右侧同一角色同一造型的全身正面、侧面和背面，头顶鞋底完整。各栏等比排版，人形角色空手，动物按自然体态展示。",
@@ -91,5 +103,5 @@ def render_group_prompt(brief, members, design, *, group_portrait=False):
         ensemble.check_layout(design)
         layout = ensemble.LAYOUT
     lines.extend(["全剧题材与背景用于把握气质和本地化细节，具体地点、剧情状态与造型按本项设计。",
-                  "本组转绘设计", design.strip(), layout, "画面无额外题字、姓名或编号。"])
+                  "本组转绘设计", design.strip(), layout, readable_text or "画面无额外题字、姓名或编号。"])
     return "\n".join(lines)

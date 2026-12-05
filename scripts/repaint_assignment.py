@@ -50,7 +50,9 @@ def dispatch_settings(runs, environment):
     if source:
         authorization_ids(source)
     return {"environment": environment, "standingAuthorization": source, "handoff": config.get("handoff"),
-            "artworkVersion": artwork_version(config)}
+            "artworkVersion": artwork_version(config),
+            "readableTextReview": (environment == "prod" and artwork_version(config) == 2
+                                   and config.get("readableTextReview") is True)}
 
 
 def dispatch_context(runs, environment, project, run, effective=None):
@@ -124,7 +126,11 @@ class Assignment:
                             != (ids[a]["assetId"], ids[a].get("type"), ids[a].get("currentVariantId")) for a in ids):
                     raise ValueError("本轮已登记的成员、代表、类型或主图发生变化")
             else:
-                record["artworkVersion"] = dispatch_settings(self.runs, "prod")["artworkVersion"]
+                deployment = dispatch_settings(self.runs, "prod")
+                record["artworkVersion"] = deployment["artworkVersion"]
+                if deployment["readableTextReview"]:
+                    record["readableTextReview"] = True
+                    record["textTargetLanguage"] = task.get("targetLanguage") or detail.get("targetLanguage")
                 write_record(path, record)
         return {"projectId": self.project, "runId": self.seed, "members": len(ids), "path": str(path)}
 
@@ -159,7 +165,9 @@ class Assignment:
                 source["proposalTurnId"] = ids["authorizationProposalTurnId"]
         except (KeyError, ValueError):
             source = None
-        return {**task, "authorizationSource": source, "artworkVersion": artwork_version(record)}
+        return {**task, "authorizationSource": source, "artworkVersion": artwork_version(record),
+                "readableTextReview": record.get("readableTextReview") is True,
+                "textTargetLanguage": record.get("textTargetLanguage")}
 
     def current_run(self, environment="prod"):
         journal = self.folder.parents[1] / "pre-dispatch" / "pending-links.json"

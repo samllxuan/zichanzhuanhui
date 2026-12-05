@@ -82,7 +82,7 @@ class AssignedWorkerTests(unittest.TestCase):
     def capture(self):
         self.run_command("capture-dispatch", self.project, self.seed, scoped=False)
 
-    def start_new_window(self):
+    def start_new_window(self, *, expect_text=False):
         worker, scheduler = str(uuid4()), str(uuid4())
         owner = dict(self.owner, schedulerThreadId=scheduler, slotReserved=True, reservationId="slot",
                      authorizationThreadId=str(uuid4()), authorizationTurnId=str(uuid4()),
@@ -99,6 +99,7 @@ class AssignedWorkerTests(unittest.TestCase):
                 return {}
             self.assertEqual(method, "turn/start")
             self.assertIn("record-generation", params["input"][0]["text"])
+            self.assertEqual("本轮启用 readableTextReview" in params["input"][0]["text"], expect_text)
             return {"turn": {"id": "isolated-turn"}}
         rpc.call.side_effect = call
         rpc.wait.return_value = "completed"
@@ -212,6 +213,85 @@ class AssignedWorkerTests(unittest.TestCase):
         self.assertEqual(self.assignment.snapshot()["artworkVersion"], 1)
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             self.run_command("cast-inventory", self.project)
+
+    def test_existing_dispatch_does_not_acquire_new_text_rule(self):
+        self.capture()
+        record = self.assignment.folder / "dispatch-inputs.json"
+        before = record.read_bytes()
+        write_record(self.root / "runs/.dispatch/scheduler.json",
+                     {"environment": "prod", "artworkVersion": 2, "readableTextReview": True})
+        self.capture()
+        self.assertEqual(record.read_bytes(), before)
+        self.assertFalse(self.assignment.snapshot()["readableTextReview"])
+
+    def test_readable_prop_after_regroup(self):
+        self.check_text_dispatch("prop", "en-US", "PAY UP!")
+
+    def test_readable_scene_after_regroup(self):
+        self.check_text_dispatch("scene", "ko-KR", "출입 금지")
+
+    def check_text_dispatch(self, kind, language, caption):
+        config = self.root / "runs/.dispatch/scheduler.json"
+        write_record(config, {"environment": "prod", "artworkVersion": 2, "readableTextReview": True})
+        for item in self.api.task["items"]:
+            item["type"] = kind
+        original = "欠债还钱！" if kind == "prop" else "禁止入内"
+        for row in self.api.items.values():
+            row.update(type=kind, description=f'白牌上写着“{original}”')
+        # The original dispatch often carries country and language on the project itself.
+        describe = self.api.request
+        def detail(*args, **kwargs):
+            data = describe(*args, **kwargs)
+            if args[0] == "/projects/p":
+                data.update(targetCountry="CN", targetLanguage=language)
+            return data
+        self.enterContext(patch.object(self.api, "request", side_effect=detail))
+        self.capture()
+        self.assertEqual(self.assignment.snapshot()["textTargetLanguage"], language)
+        self.start_new_window(expect_text=True)
+        work = self.assignment.folder
+        links, design, plan, visual, png = (work / name for name in ("links.json","design.txt","plan.json","visual.json","out.png"))
+        write_record(links, {"environment":"prod", "projectId":self.project, "runId":self.seed,
+                             "groups":[{"assetIds":["A","B"]}]})
+        self.run_command("prepare-links", self.project, links, "--repaint")
+        with patch("sys.stdin") as stdin, patch("scripts.repaint_approval.wait_for_release", return_value="terminal-closed"):
+            stdin.isatty.return_value = True
+            self.run_command("start", self.project, self.next_run, "--no-deliver")
+        group, = self.run_command("group-inputs", self.project)["items"]
+        self.assertTrue(group["readableTextReview"])
+        self.assertEqual(group["textTargetLanguage"], language)
+        key = group["inputId"]
+        design.write_text("正面白纸，黑色手写笔，边缘有折痕", encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "text-review"):
+            self.run_command("group-prompt", self.project, key, design, "--json")
+        write_record(plan, {"sourceReview":"核对第1集纸牌正面", "languageReview":"核对标语语气和语义",
+                            "targetLanguage":language, "texts":[{"sourceLanguage":"zh-CN", "sourceText":original,
+                            "placement":"牌面", "targetText":caption}]})
+        args = ["group-prompt", self.project, key, design, "--text-review", plan, "--json"]
+        first = self.run_command(*args)
+        self.assertIn(caption, first["prompt"])
+        self.assertNotIn(original, first["prompt"])
+        Image.new("RGB", (160,90), "gray").save(png)
+        bound = self.run_command("record-generation", self.project, key, first["generationId"], png)
+        proof = dict(bound, targetLanguage=language, decision="approved", observation="放大核对黑色牌面文字",
+                     observedTexts={"牌面":original}, matchesLanguage=False, legible=True, extraReadableText=[])
+        write_record(visual, proof)
+        accept = ["accept-group", self.project, key, png, "--text-review", visual]
+        with self.assertRaisesRegex(ValueError, "重绘"):
+            self.run_command(*accept)
+        proof.update(matchesLanguage=True, observedTexts={"牌面":caption})
+        write_record(visual, proof)
+        with self.assertRaisesRegex(ValueError, "退回"):
+            self.run_command(*accept)
+        newer = self.run_command("render-prompt", self.project, self.next_run, "A", design, "--text-review", plan, "--json")
+        self.assertNotEqual(newer["generationId"], first["generationId"])
+        Image.new("RGB", (160,90), "white").save(png)
+        bound = self.run_command("record-generation", self.project, key, newer["generationId"], png)
+        write_record(visual, dict(proof, **bound))
+        passed = self.run_command(*accept)
+        self.assertEqual(passed["sha256"], bound["sha256"])
+        self.run_command("deliver-groups", self.project, self.next_run, "--image", "A=" + passed["sha256"])
+        self.assertEqual(self.api.uploads, ["A"])
 
     def test_candidate_frame_evidence_matches_assigned_asset_and_source(self):
         self.capture()
