@@ -1,7 +1,9 @@
 import hashlib
 import io
 import json
+import shutil
 from pathlib import Path
+from uuid import uuid4
 import unittest
 from unittest.mock import patch
 
@@ -92,6 +94,34 @@ class CastingTests(unittest.TestCase):
         self.assertEqual(self.q.uploads, ["B", "C"])
         (self.faces / "one.png").write_bytes(b"wrong portrait")
         self.assertIsNone(art.approved_image(self.studio.folder, self.first["memberIds"], self.first["inputId"]))
+
+    def test_resume_existing_windows_candidate_page_in_default_temp(self):
+        project, run = str(uuid4()), str(uuid4())
+        # Use the old cache layout, as it existed on disk before the shorter paths.
+        faces = self.q.runs_dir / "runs-test" / project / "pre-dispatch" / "artwork" / "faces"
+        faces.mkdir(parents=True)
+        scope = repaint_cleanup.legacy_casting_cache_root(faces, run)
+        person = "lead"
+        old = scope / "searches" / art.digest_record(person)
+        catalog = {"bucket": "fixture", "prefix": "people/", "objects": {
+            self.key: {"etag": self.rows[0]["hash"], "bytes": len(self.original), "category": "local"}}}
+        version = art.digest_record(catalog)
+        page = old / version / art.digest_record("local") / "1.json"
+        self.assertGreaterEqual(len(str(page.resolve()).encode("utf-16-le")) // 2, 400)
+        art.write_record(old / "index.json", catalog)
+        art.write_record(page, {"keys": [self.key]})
+        # rmtree on Windows must also be able to traverse this deliberately old tree.
+        self.addCleanup(shutil.rmtree, repaint_cleanup.io_path(page).parents[5])
+        snapshot = {"artworkScope": run, "members": [{"assetId": "A"}]}
+        with patch.object(art.casting, "context", return_value=(faces, snapshot, person)):
+            choice = art.casting.choose(self.q, project, "input", key=self.key, categories=[],
+                                        reason="按已看过的旧页续选", catalog_id=version)
+            self.assertEqual(choice["sourceSha256"], hashlib.sha256(self.original).hexdigest())
+            self.assertEqual(art.casting.reference(faces, choice).read_bytes(), self.original)
+            reopened = art.casting.options(self.q, project, "input")
+            self.assertEqual(reopened["choice"]["key"], self.key)
+            # Existing page and catalog suffice. Only downloading the selected original is expected.
+            self.assertEqual(self.net.call_count, 1)
 
     def test_collision_and_no_match_after_review(self):
         self.choose(self.first, self.browse(self.first), "--key", self.key)

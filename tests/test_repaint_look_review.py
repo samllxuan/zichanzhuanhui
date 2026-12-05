@@ -201,3 +201,31 @@ class LookReviewTests(unittest.TestCase):
         for text in ("blue evening gown with a red belt","red belt over a blue evening gown"):
             with self.assertRaises(costume.CostumeMismatch):
                 costume.check_story_colors(colors,text)
+
+    def test_mandatory_colour_scope_and_coordinated_garments(self):
+        def palette(story):
+            return costume.story_colors([{"assetId": "A", "description": story}], {"storyColors": {}})
+
+        for story, expected in (
+            ("She must wear a blue gown without a belt.", {"礼裙": "蓝色"}),
+            ("She must wear a blue gown and a red jacket.", {"礼裙": "蓝色", "夹克": "红色"}),
+            ("She must wear a blue gown, a red jacket and a white shirt.", {"礼裙": "蓝色", "夹克": "红色", "衬衫": "白色"}),
+            ("She must wear a blue gown, not a red jacket.", {"礼裙": "蓝色"}),
+            ("She must wear a blue gown or a red dress.", {}),
+            ("She must not wear a blue gown.", {}),
+            ("She must wear a blue gown. He carries a red jacket.", {"礼裙": "蓝色"}),
+            ("她必须穿蓝裙和红夹克。", {"礼裙": "蓝色", "夹克": "红色"}),
+        ):
+            with self.subTest(story=story):
+                entries = palette(story)
+                self.assertEqual({k: v["color"] for k, v in entries.items()}, expected)
+                if expected:
+                    with self.assertRaises(costume.CostumeMismatch):
+                        costume.check_story_colors(entries, "red gown with a blue jacket")
+        both = palette("She must wear a blue gown and a red jacket.")
+        costume.check_story_colors(both, "blue gown and red jacket")
+        with self.assertRaises(costume.CostumeMismatch):
+            costume.check_story_colors(both, "blue gown and white jacket with red belt")
+        with self.assertRaises(costume.CostumeMismatch):
+            costume.check_story_colors(both, "蓝色礼裙、白色夹克", observed={"礼裙": "蓝色", "夹克": "白色"})
+
