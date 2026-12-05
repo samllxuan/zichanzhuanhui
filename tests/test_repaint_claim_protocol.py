@@ -7,12 +7,14 @@ from uuid import UUID
 
 import requests
 
-from scripts import repaint_artwork as artwork, repaint_claim as claim, repaint_pending as pending
+from scripts import repaint_approval as approval, repaint_artwork as artwork, repaint_claim as claim, repaint_pending as pending
 from scripts.repaint_cleanup import read_record
 from scripts.repaint_delivery import PlatformError
 from scripts.repaint_queue import Queue
 from scripts.repaint_settings import settings
 from test_repaint_artwork import Studio
+from test_repaint_delivery import PNG
+from test_upload_decisions import denial
 
 
 class ClaimProtocolTests(unittest.TestCase):
@@ -97,12 +99,35 @@ class ClaimProtocolTests(unittest.TestCase):
             self.api.task.update(runId="next", status=4, total=3, done=0)
             result = {"previousRunId": run, "runId": "next", "assetId": path.split("/")[-1]}
         else:
+            if method == "POST" and path.endswith("/candidates"):
+                self.assertTrue(token_valid)
             result = self.api.request(path, method, **options)
         return Mock(status_code=200, **{"json.return_value": result})
 
     def plan(self, run, groups):
         return {"environment": "test", "projectId": "p", "runId": run,
                 "groups": [{"assetIds": list(g)} for g in groups]}
+
+    def test_claimed_manifest_delivers_independent_batch_with_original_proof(self):
+        claim.claim(self.queue, "p", "r")
+        pending.regroup(self.queue, "p", self.plan("r", ("A", "B", "C")), False)
+        decision = dict(denial("p", "r", members=("A",)), environment="test", destination=self.queue.base)
+        approval.record_denial(self.queue.workdir("p", "r"), "test", "p", "r", decision)
+        ready = self.queue.pending()["resume"][0]
+        self.assertTrue(ready["readyToStart"])
+        self.assertEqual(ready["approvalWork"]["eligibleRepresentatives"], ["B", "C"])
+        with self.queue.start("p", "r", deliver_ready=False) as lease:
+            self.assertTrue(lease["working"])
+            params = {"setAsPrimary": "true"}
+            route = "/repaint/projects/p/runs/r/assets/{}/candidates"
+            with self.assertRaises(approval.LocalHold):
+                self.queue.request(route.format("A"), "POST", params=params, data=PNG)
+            with self.assertRaises(approval.LocalHold) as denied:
+                self.machine("other").request(route.format("B"), "POST", params=params, data=PNG)
+            self.assertEqual(denied.exception.hold["reason"], "missing-claim-token")
+            receipt = self.queue.request(route.format("B"), "POST", params=params, data=PNG)
+            self.assertTrue(receipt["done"])
+        self.assertEqual(self.api.uploads, ["B"])
 
     def test_lost_claim_and_other_machine_with_same_operator(self):
         self.lose_claim = True

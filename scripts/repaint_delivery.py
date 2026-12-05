@@ -14,10 +14,12 @@ from urllib.parse import parse_qs, quote, urljoin, urlsplit
 import requests
 
 if __package__:
+    from . import repaint_approval
     from .check_scene_ratio import check_scene_header
     from .repaint_cleanup import io_path, read_record
     from .repaint_lock import acquire
 else:
+    import repaint_approval
     from check_scene_ratio import check_scene_header
     from repaint_cleanup import io_path, read_record
     from repaint_lock import acquire
@@ -336,7 +338,7 @@ def bind_corrected_crop(queue, project, run, asset, file, state, pending):
     state.update(updated)
 
 
-def reconcile(queue, project, run, asset, file):
+def reconcile(queue, project, run, asset, file, *, readback_only=False):
     folder = queue.workdir(project, run)
     name = record_name(asset)
     pending = folder / "upload-pending" / name
@@ -368,7 +370,7 @@ def reconcile(queue, project, run, asset, file):
                     and (folder / state["file"]).resolve().is_relative_to(accepted)):
                 state = {}
         try:
-            return deliver_locked(queue, project, run, asset, file, state, pending, verified, ack_path)
+            return deliver_locked(queue, project, run, asset, file, state, pending, verified, ack_path, readback_only=readback_only)
         except (ValueError, OSError, RuntimeError, requests.RequestException) as exc:
             if isinstance(exc, PlatformError) and exc.status == 429:
                 save_backoff(folder, exc.backoff())
@@ -386,7 +388,7 @@ def reconcile(queue, project, run, asset, file):
             raise
 
 
-def deliver_locked(queue, project, run, asset, file, state, pending, verified, ack_path):
+def deliver_locked(queue, project, run, asset, file, state, pending, verified, ack_path, *, readback_only):
     folder = pending.parent.parent
     asset_route = "/projects/{}/assets/{}".format(quote(project, safe=""), quote(asset, safe=""))
     upload_route = "/repaint/projects/{}/runs/{}/assets/{}/candidates".format(
@@ -402,6 +404,8 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
         item = next((i for i in task["items"] if i["assetId"] == asset), None)
         if not item or not isinstance(item.get("done"), bool):
             raise ValueError("资产已移出本轮或完成状态缺失")
+        if readback_only and not item["done"]:
+            raise ValueError("已交状态在对账期间发生变化，保留待核")
         if not item["done"]:
             links = queue.dispatch_link_check(project, task)
             if links and asset in links["conflicting"]:
@@ -434,6 +438,8 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
             queue.check_artwork_upload(project, task, item, file, digest)
         info = queue.request(asset_route)
         current = baseline(item, info)
+        if not item["done"]:
+            queue.check_write_hold(project, run, operation=repaint_approval.UPLOAD, members=current["memberIds"], digest=digest)
         if "baseline" not in state:
             if not item["done"]:
                 known_start = check_opening(folder, project, run, item, current)
@@ -464,7 +470,7 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
             if pending.exists():
                 state.pop("lastError", None)
                 state.pop("notBefore", None)
-                state["verifiedVariantId"] = variant
+                state.update(verifiedVariantId=variant, stage="verified")
                 write_record(pending, state)
             if queue.legacy_start(project, run):
                 checked = verify_uploads(queue, project, run, asset_ids=[asset])
@@ -495,12 +501,20 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
         check_backoff(folder)
         state["attempts"] += 1
         state["inFlightUntil"] = time.time() + INTERRUPTED_POST_GRACE
+        state["stage"] = "upload-outcome-unknown"
+        state.pop("platformStatus", None)
         state.pop("lastError", None)
         write_record(pending, state)
         try:
             receipt = queue.request(upload_route, "POST", params={"setAsPrimary": "true"},
                                     data=data, content_type=mime)
+        except repaint_approval.LocalHold:
+            state["attempts"] -= 1
+            state.pop("inFlightUntil", None)
+            state["stage"] = "local-dispatch-hold"
+            raise
         except PlatformError as exc:
+            state.update(stage="platform-error", platformStatus=exc.status)
             if exc.candidate_saved or exc.status not in (408, 429, 500, 502, 503, 504):
                 state["readOnly"] = True
                 state["holdReason"] = str(exc)
@@ -511,8 +525,9 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
                     state["attempts"] -= 1
                 raise
         except requests.RequestException:
-            pass
+            state["stage"] = "upload-outcome-unknown"
         else:
+            state["stage"] = "awaiting-receipt-verification"
             state["readOnly"] = True
             if check_receipt(receipt, asset, run):
                 ack = {"assetId": asset, "sha256": digest, "receipt": receipt}
@@ -526,13 +541,45 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
         write_record(pending, state)
 
 
+def reconcile_completed(queue, project, run, selected=None, *, verify_all=False):
+    """Recover receipts without a POST, then verify affected completed groups before any retry."""
+    task = queue.detail(project)
+    if task.get("runId") != run:
+        raise ValueError("已交回执核对时轮次已变化")
+    folder = queue.workdir(project, run)
+    done = {i["assetId"] for i in task["items"] if i.get("done") is True
+            and (selected is None or i["assetId"] in selected)}
+    confirmed, issues = 0, []
+    for asset in sorted(done):
+        path = folder / "upload-pending" / record_name(asset)
+        if path.is_file():
+            try:
+                state = read_record(path)
+                queue.deliver(project, run, asset, folder / state["file"], readback_only=True)
+                confirmed += 1
+            except (OSError, ValueError, RuntimeError, KeyError, requests.RequestException) as exc:
+                issues.append({"assetId": asset, "stage": "awaiting-receipt-verification",
+                               "reason": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)})
+    acks = folder / "upload-acks"
+    has_ack = (any((acks / record_name(a)).is_file() for a in selected)
+               if selected is not None else next(acks.glob("*.json"), None) is not None)
+    if not issues and (done or has_ack or verify_all):
+        checked = verify_uploads(queue, project, run, completed_only=True,
+                                 asset_ids=list(selected) if selected is not None else None)
+        issues = checked["issues"]
+    return {"confirmed": confirmed, "issues": issues}
+
+
 def resume_uploads(queue, project, run):
     problem = queue.assignment_problem(project, run)
     if problem:
         raise ValueError(json.dumps(problem, ensure_ascii=False))
     folder = queue.workdir(project, run)
+    recovered = reconcile_completed(queue, project, run)
+    if recovered["issues"]:
+        return {**recovered, "reconciliationBlocked": True}
     issues = []
-    confirmed = 0
+    confirmed = recovered["confirmed"]
     for path in sorted((folder / "upload-pending").glob("*.json")):
         try:
             check_backoff(folder)
@@ -568,7 +615,7 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None)
     scoped = asset_ids is not None
     if scoped:
         requested = member_ids(asset_ids)
-        if completed_only or not requested or task.get("status") not in (2, 3):
+        if not requested or task.get("status") not in (2, 3):
             raise ValueError("批次核验需要当前轮次的一组代表项")
         by_id = {item["assetId"]: item for item in items}
         if not set(requested) <= by_id.keys():
@@ -598,17 +645,23 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None)
                                or bound.get("environment") != queue.environment):
         raise ValueError("派单快照的项目、环境或轮次不符")
     issues = []
+    representatives = {i["assetId"] for i in task["items"]}
     if completed_only:
-        if task.get("status") != 3:
-            raise ValueError("旧轮续跑核验时平台状态已变化")
-        completed = [item for item in items if item.get("done") is True]
-        if (any(type(item.get("done")) is not bool for item in items)
-                or task.get("done", len(completed)) != len(completed)):
+        if task.get("status") not in (2, 3):
+            raise ValueError("续跑核验时平台状态已变化")
+        completed_count = sum(i.get("done") is True for i in task["items"])
+        if (any(type(i.get("done")) is not bool for i in task["items"])
+                or task.get("done", completed_count) != completed_count):
             issues.append({"reason": "平台已交数量与逐项状态不一致"})
-        completed_logs = {record_name(item["assetId"]) for item in completed}
-        if any(path.name not in completed_logs for path in (folder / "upload-acks").glob("*.json")):
-            issues.append({"reason": "本地已有上传回执的代表项未在平台列为已交"})
-        items = completed
+    expected_acks = {record_name(i["assetId"]) for i in items if i.get("done") is True}
+    acks = folder / "upload-acks"
+    local_acks = ({record_name(a) for a in requested if (acks / record_name(a)).is_file()} if scoped
+                  else {p.name for p in acks.glob("*.json")})
+    for name in sorted(local_acks - expected_acks):
+        ack = read_record(acks / name)
+        issues.append({"assetId": ack.get("assetId"), "reason": "本地已交代表项缺少匹配的平台回执"})
+    if completed_only:
+        items = [i for i in items if i.get("done") is True]
     image_digests = {}
     def read_asset(asset):
         row = queue.request("/projects/{}/assets/{}".format(quote(project, safe=""), quote(asset, safe="")))
@@ -622,6 +675,8 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None)
         try:
             ack = read_record(folder / "upload-acks" / name)
             row = read_asset(asset) if scoped else assets[asset]
+            if not isinstance(ack.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", ack["sha256"]):
+                raise ValueError("代表项回执缺少可核验的成图摘要")
             primary_url = (row.get("primaryImage") or {}).get("url")
             if not isinstance(primary_url, str) or not primary_url.strip():
                 raise ValueError("派单代表项缺少生效主图地址")
@@ -682,12 +737,15 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None)
         except (ValueError, TypeError, KeyError, OSError, requests.RequestException) as exc:
             issues.append({"assetId": asset, "reason": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)})
     total = len(items)
-    if scoped:
-        return {"projectId": project, "runId": run, "assetIds": requested, "verified": total - len(issues),
+    failed = {issue.get("assetId") for issue in issues}
+    verified = sum(i["assetId"] not in failed for i in items)
+    if scoped and not completed_only:
+        return {"projectId": project, "runId": run, "assetIds": requested, "verified": verified,
                 "issues": issues, "batchVerified": not issues}
     if completed_only:
-        return {"verified": total - sum("assetId" in issue for issue in issues), "issues": issues}
-    verified = total - len(issues)
+        return {"verified": verified, "issues": issues}
+    if inputs_by_id.keys() - representatives:
+        issues.append({"reason": "平台结轮清单遗漏开工取材的代表项"})
     if frozen is not None:
         for asset in sorted(frozen.keys() - {i["assetId"] for i in items}):
             issues.append({"assetId": asset, "reason": "结轮清单遗漏首次绑定的代表项"})

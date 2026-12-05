@@ -7,9 +7,10 @@ from unittest.mock import patch
 
 import requests
 
-from scripts import repaint_claim, repaint_queue
+from scripts import repaint_approval, repaint_claim, repaint_queue
 from scripts.repaint_delivery import read_record, write_record
 import test_repaint_artwork as fixture
+from test_upload_decisions import denial
 
 
 class LegacyResumeTests(unittest.TestCase):
@@ -206,6 +207,37 @@ class LegacyResumeTests(unittest.TestCase):
         self.assertFalse((self.work / "upload-verification.json").exists())
         with self.assertRaisesRegex(ValueError, "代表项"):
             repaint_queue.verify_uploads(self.q, "p", "r", asset_ids=["B"])
+
+    def test_old_owner_recovers_two_lost_receipts_and_keeps_batch_refusal(self):
+        self.q.base = "https://api.example.invalid/v1"
+        self.q.dispatch("A", "B", "C")
+        self.token()
+        self.claim.update(owned=True, claimId="owned")
+        start = self.work / "start-receipt.json"
+        write_record(start, {"environment": "prod", "projectId": "p", "runId": "r", "status": 3})
+        digest = hashlib.sha256(self.c.png.read_bytes()).hexdigest()
+        send = self.q.request
+
+        def interrupt(path, method="GET", **kwargs):
+            reply = send(path, method, **kwargs)
+            if method == "POST" and path.endswith("/candidates"):
+                raise SystemExit("platform committed before the client received the receipt")
+            return reply
+
+        with patch.object(self.q, "request", side_effect=interrupt), self.assertRaises(SystemExit):
+            self.q.deliver("p", "r", "A", self.c.png)
+        start.unlink()
+        repaint_approval.record_denial(self.work, "prod", "p", "r", denial("p", "r", ("C",), digest))
+        self.assertEqual(self.q.pending()["resume"][0]["threadId"], "original")
+        with patch("scripts.repaint_delivery.media_digest", return_value=digest):
+            with self.q.start("p", "r", deliver_ready=False) as lease:
+                self.assertTrue(lease["working"])
+                self.assertTrue(read_record(start)["completedUploadsChecked"])
+                self.assertEqual(self.q.uploads, ["A"])
+                self.q.deliver("p", "r", "B", self.c.png)
+                with self.assertRaises(repaint_approval.LocalHold):
+                    self.q.deliver("p", "r", "C", self.c.png)
+        self.assertEqual(self.q.uploads, ["A", "B"])
 
     def test_failed_second_recovery_invalidates_previous_write_check(self):
         self.token()

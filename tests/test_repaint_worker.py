@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from scripts import repaint_worker as worker
+from test_upload_decisions import denial
 
 
 class WorkerTests(unittest.TestCase):
@@ -110,6 +111,52 @@ class WorkerTests(unittest.TestCase):
         self.rpc.reset_mock()
         with self.assertRaisesRegex(ValueError, "待处理"):
             self.run_job()
+        self.rpc.call.assert_not_called()
+
+    def test_declined_native_command_then_independent_batch_wakes_original_owner(self):
+        self.task["items"].append({**self.task["items"][0], "assetId": "B", "memberIds": ["B"]})
+        self.task["total"] = 2
+        worker.platform.write_record(self.folder / "dispatch-inputs.json", {**self.dispatch, "task": self.task})
+        self.enterContext(patch.dict(worker.platform.settings["prod"], assigned_api_base="https://api.example.invalid/v1"))
+        plan = worker.platform.Queue({"REPAINT_API_BASE_URL": "https://api.example.invalid/v1",
+                                     "REPAINT_API_KEY": "dummy"})
+        plan.runs_dir = self.assignment.runs
+        self.queue.approval_work.side_effect = plan.approval_work
+        ids = {"threadId": self.thread, "turnId": "turn", "itemId": "upload-call"}
+        self.rpc.wait.side_effect = worker.ReviewRequired("item/commandExecution/requestApproval", ids)
+        with self.assertRaises(worker.ReviewRequired):
+            self.run_job()
+        self.rpc.wait.side_effect = None
+        self.task["status"] = 3
+
+        def read_item(method, params):
+            if method == "thread/items/read" and params["itemIds"] == [ids["itemId"]]:
+                return {"data": [{"turnId": ids["turnId"], "item": {
+                    "id": ids["itemId"], "type": "commandExecution", "status": "declined", "exitCode": None}}]}
+            return self.call(method, params)
+
+        self.rpc.call.side_effect = read_item
+        with self.assertRaisesRegex(ValueError, "进程未启动"):
+            self.run_job()
+        self.rpc.reset_mock()
+        self.assertEqual(self.run_job()["status"], "local-dispatch-hold")
+        self.rpc.call.assert_not_called()
+        record = denial(self.project, self.seed, members=("A",))
+        record["decisionSource"] = ids
+        worker.platform.repaint_approval.record_denial(self.folder, "prod", self.project, self.seed, record)
+        self.assertEqual(self.run_job()["status"], "completed")
+        calls = [c.args for c in self.rpc.call.call_args_list]
+        self.assertEqual([p["threadId"] for method, p in calls if method == "thread/resume"], [self.thread])
+        self.assertNotIn("thread/start", [m for m, _ in calls])
+        prompt = next(p["input"][0]["text"] for m, p in calls if m == "turn/start")
+        self.assertIn('"eligibleRepresentatives": ["B"]', prompt)
+        self.assertIn(self.dispatch["authorizationUserItemId"], prompt)
+        self.assertIn("原始业务授权", prompt)
+        worker.platform.repaint_approval.record_denial(self.folder, "prod", self.project, self.seed,
+                                                     denial(self.project, self.seed, members=("B",)))
+        self.rpc.reset_mock()
+        for _ in range(2):
+            self.assertEqual(self.run_job()["status"], "local-dispatch-hold")
         self.rpc.call.assert_not_called()
 
     def test_existing_desktop_owner_and_stale_reservation_cannot_be_adopted(self):
@@ -239,7 +286,7 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(worker.ReviewRequired):
             self.run_job()
         self.rpc.wait.side_effect = None
-        item = {"id": "op", "type": "commandExecution", "status": "completed", "exitCode": 1}
+        item = {"id": "op", "type": "commandExecution", "status": "inProgress", "exitCode": None}
         def checked(method, p):
             if method == "thread/items/read" and p["itemIds"] == ["op"]:
                 return {"data": [{"turnId": "turn", "item": item}]}
@@ -247,7 +294,7 @@ class WorkerTests(unittest.TestCase):
         self.rpc.call.side_effect = checked
         with self.assertRaisesRegex(ValueError, "待处理"):
             self.run_job()
-        item["exitCode"] = 0
+        item.update(status="completed", exitCode=1)  # Process exited; no command approval remains pending.
         self.assertEqual(self.run_job()["status"], "completed")
 
     def test_runtime_downgrade_and_platform_drift_leave_business_unstarted(self):

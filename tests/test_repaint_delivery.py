@@ -367,7 +367,9 @@ class DeliveryTests(unittest.TestCase):
             self.send()
         self.assertTrue(self.ack.exists())
         self.assertTrue(local_hold(self.folder))
-        self.assertTrue(self.cli("poll")["resume"][0]["readbackOnly"])
+        recovering = self.cli("poll")["resume"][0]
+        self.assertTrue(recovering["readbackOnly"])
+        self.assertEqual(recovering["uploadStates"], [{"assetId": "A", "stage": "awaiting-receipt-verification"}])
         with patch.object(repaint_queue, "ROOT", self.folder.parents[3]):
             with self.queue.start("p", "r") as started:
                 self.assertTrue(started["readbackOnly"])
