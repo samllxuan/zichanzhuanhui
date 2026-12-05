@@ -103,6 +103,8 @@ description: 从剧集资产平台归集角色、场景和道具，结合每项�
 
 按 assetId 记录 groupId、人物 personId、分组状态、角色定位与依据、成图路径。保存每条原片与转绘图的并排对照、最终 PNG、asset-map.json 和完整 ZIP。上传时逐条记录回执并回读实际主图。向用户区分资产数与出图组数，分别报告已核验、跳过、暂定和未交付项。
 
+命令审批拒绝时，原窗口按[轮询与派工](references/schedule.md)登记原始决定和适用范围。独立批次沿用已核实的原始业务授权，通过自身的正常命令审批。相同受限操作继续保留原决定。断线后先核对已交代表项回执和所有联动成员的主图，再续传缺项。结轮以全项回读结果为准。
+
 打包前将最终入选图的生成记录按文件摘要写入 `asset-map.json` 的 `imageGeneration`，让共用同一张成图的资产都能查到其模型。
 
 正式服由项目窗口自动分两步交付。开工后用 `accept-group` 保存本地验收图。按 `task-inputs` 的真实代表项和 `preparedSha256` 组批，通过 `deliver-groups PROJECT_ID RUN_ID --image ASSET_ID=SHA256` 申请执行回传并设置主图，每个代表项列一次。中断续跑时用 `resume-uploads` 对账已经发起的上传，再提交尚待交付的验收图。测试服在开工和按组验收时自动匹配并回传。结轮时用 `verify-uploads` 核对实际生效版本和同组成员。具体命令见[定时扫描与续跑](references/schedule.md)。

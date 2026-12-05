@@ -102,7 +102,7 @@ class ReviewRequired(RuntimeError):
                     if k in ("threadId", "turnId", "itemId") and isinstance(v, str)}
 
 
-def operation_completed(rpc, owner, previous):
+def operation_completed(rpc, owner, previous, decisions=(), *, observe_denial=None):
     ids = previous.get("reviewIds") or {}
     if not owner or ids.get("threadId") != owner or not ids.get("turnId") or not ids.get("itemId"):
         return False
@@ -110,9 +110,19 @@ def operation_completed(rpc, owner, previous):
     if len(data) != 1 or data[0]["turnId"] != ids["turnId"]:
         return False
     item = data[0]["item"]
-    if item.get("id") != ids["itemId"] or item.get("status") != "completed":
+    if item.get("id") != ids["itemId"]:
         return False
-    return item["type"] == "fileChange" or (item["type"] == "commandExecution" and item.get("exitCode") == 0)
+    if item["type"] == "commandExecution" and item.get("status") == "declined":
+        if any(platform.repaint_approval.source_id(d) == (owner, ids["turnId"], ids["itemId"])
+               for d in decisions):
+            return True  # Only the runtime request is terminal. The refusal still applies.
+        if observe_denial:
+            observe_denial({k: ids[k] for k in ("threadId", "turnId", "itemId")})
+        raise ValueError("Codex 命令审批拒绝，进程未启动，缺少对应原决定的范围记录")
+    if item.get("status") not in ("completed", "failed"):
+        return False
+    return ((item["type"] == "fileChange" and item["status"] == "completed")
+            or (item["type"] == "commandExecution" and type(item.get("exitCode")) is int))
 
 
 @contextmanager
@@ -262,7 +272,8 @@ def dispatch_message(assignment, record, task, rules, source, pending_plan=None)
         "在原窗口持锁，按已核验的组转绘。验收通过即归档，按本组真实代表和 PNG 摘要申请回传，"
         "核对回执和生效主图后再计为完成。续跑时接着已有验收、待发送清单和未决回执处理。",
         "对资料冲突自行复查候选帧、邻镜和同人定脸，记下时间点和判断依据。"
-        "上传结果不明先对账，遵守退避，独立的组继续。范围或审批有变化时保存实际依据。",
+        "续跑先用 resume-uploads 核对已交回执和成员主图，再交缺项。命令审批被拒且进程未启动时，"
+        "按 schedule.md 的 record-denial 登记实际决定出处、范围和摘要。独立组按原授权发起自己的正常审批。",
     ]
     if pending_plan:
         parts.insert(3, f'继续本窗口未完成的改组。核对原始授权与 assigned-task 后执行 '
@@ -376,15 +387,14 @@ def desktop_turn_message(owner, scheduler, sessions=None):
     return turn, message
 
 
-def accept_desktop_resume(assignment, key, *, sessions=None):
+def accept_desktop_resume(assignment, key, *, sessions=None, queue=None):
     record = assignment.check_owner()
     path = assignment.folder / "worker-turn.json"
     state = platform.read_record(path)
     owner = record["threadId"]
     if (record.get("workerTransport") != ROUTE or record.get("slotReserved") is not True
             or record.get("hostId") != "local" or not record.get("reservationId")
-            or record.get("adminReviewRequired") or record.get("hold")
-            or record.get("status") in ("blocked", "awaiting-admin-review")
+            or record.get("hold")
             or (state.get("threadId"), state.get("projectId"), state.get("runId"), state.get("resumeKey"),
                 state.get("reservationId")) != (owner, assignment.project, assignment.seed, key, record["reservationId"])):
         raise ValueError("桌面续跑请求与当前预留及原窗口不符")
@@ -392,10 +402,20 @@ def accept_desktop_resume(assignment, key, *, sessions=None):
         raise ValueError("本次派单没有待接收的桌面续跑请求")
     for run in {assignment.seed, assignment.current_run(), checked_id(state["effectiveRunId"])}:
         directory = assignment.folder.parent / run
-        if platform.repaint_approval.admin_hold(directory, "prod", assignment.project, run) or any(
+        if any(
                 p.is_file() and platform.read_record(p).get("hold")
                 for p in (directory / "scope.json", directory / "dispatch.json")):
             raise ValueError("本次派单已暂停")
+    records = platform.repaint_approval.decisions(assignment.folder.parent, "prod", assignment.project)
+    if records:
+        if queue is None:
+            queue = platform.Queue(platform.configuration("prod"))
+        task = queue.detail(assignment.project)
+        if task.get("runId") != state["effectiveRunId"]:
+            raise ValueError("桌面续跑预留的生效轮次已变")
+        hold = queue.approval_work(assignment.project, task, records).get("hold")
+        if hold:
+            raise platform.repaint_approval.LocalHold(hold)
     review = platform.repaint_approval.window_review(owner)
     if review.get("reviewer") != REVIEWER or review.get("approvalPolicy") in (None, "never"):
         raise ValueError("当前桌面执行轮次的审批设置未核实")
@@ -418,7 +438,7 @@ def run_worker(queue, assignment, root, rpc):
     record = platform.read_record(path)
     if (not os.environ.get("CODEX_THREAD_ID") or record.get("schedulerThreadId") != os.environ["CODEX_THREAD_ID"]
             or record.get("slotReserved") is not True or not record.get("reservationId")
-            or record.get("adminReviewRequired") or record.get("status") in ("blocked", "awaiting-admin-review")):
+            or record.get("hold")):
         raise ValueError("需要当前调度窗口对本轮的有效预留")
     owner = owners_for(assignment)
     confirmed = assignment.current_run()
@@ -429,7 +449,6 @@ def run_worker(queue, assignment, root, rpc):
     work = folder.parent / checked_id(task.get("runId"))
     directories = {folder, folder.parent / confirmed, work}
     for directory in directories:
-        queue.check_write_hold(project, directory.name)
         for file in (directory / "scope.json", directory / "dispatch.json"):
             if file.exists() and platform.read_record(file).get("hold"):
                 raise ValueError("该轮已暂停")
@@ -437,7 +456,20 @@ def run_worker(queue, assignment, root, rpc):
         raise ValueError("该项目已暂停")
     journal = folder / "worker-turn.json"
     previous = platform.read_record(journal) if journal.exists() else {}
-    if previous.get("reviewRequest") and not operation_completed(rpc, owner, previous):
+    decisions = platform.repaint_approval.decisions(folder.parent, "prod", project)
+    work_plan = queue.approval_work(project, task, decisions) if decisions else {}
+    if work_plan.get("hold"):
+        return {"status": "local-dispatch-hold", "threadId": owner, **work_plan}
+    def observe_denial(source):
+        # The native status confirms a refusal, but gives no authority to infer its scope.
+        origin = checked_id(previous.get("effectiveRunId") or previous["runId"])
+        platform.repaint_approval.record_denial(folder.parent / origin, "prod", project, origin, {
+            "environment": "prod", "projectId": project, "runId": origin, "decisionScope": "unknown",
+            "stage": "command-approval-denied", "processStarted": False, "decisionSource": source,
+            "denialReason": "Codex 命令审批拒绝，原决定的适用范围待核实"})
+
+    if previous.get("reviewRequest") and not operation_completed(rpc, owner, previous, decisions,
+                                                                  observe_denial=observe_denial):
         raise ValueError("原执行窗口有待处理的系统请求，保留其实际审批状态")
     if owner and platform.repaint_approval.window_review(owner).get("reviewer") == "user":
         raise ValueError("该窗口已有人工审核设置，保留该设置")
@@ -460,26 +492,34 @@ def run_worker(queue, assignment, root, rpc):
     source = original_message(rpc, record)
     context = platform.dispatch_context(assignment.runs, "prod", project, seed, task["runId"])
     text = dispatch_message(assignment, record, task, context["projectInstructions"], source, pending_plan)
+    if work_plan.get("heldUploads"):
+        text += ("\n本轮拒绝范围已回读。仅对独立代表项按原授权申请正常命令审批。"
+                 "已拒项保留，上传结果不明先核对回执和全部成员主图。\n" +
+                 json.dumps(work_plan, ensure_ascii=False))
     if owner:
         last = rpc.call("thread/turns/list", {"threadId": owner, "limit": 1, "sortDirection": "desc"})
         if any(t["status"] == "inProgress" for t in last["data"]):
             return {"status": "active", "threadId": owner}
     workspace = project_at(rpc, root)
     def bind_new(thread_id):
-        record.update(threadId=thread_id, hostId="local", workerTransport=ROUTE, status="provisioning")
+        record.update(threadId=thread_id, hostId="local", workerTransport=ROUTE)
+        if record.get("status") not in ("blocked", "awaiting-admin-review"):
+            record["status"] = "provisioning"
         platform.write_record(path, record)
 
     try:
         thread = open_worker(rpc, root, workspace, owner, bind_new=bind_new)
     except ActiveWriterConflict:
         return desktop_resume(assignment, record, owner, last["data"], task["runId"], text)
-    record.update(threadId=thread, hostId="local", workerTransport=ROUTE, status="dispatched")
+    record.update(threadId=thread, hostId="local", workerTransport=ROUTE)
+    if record.get("status") not in ("blocked", "awaiting-admin-review"):
+        record["status"] = "dispatched"
     platform.write_record(path, record)  # No model turn can begin before its owner is durably bound.
     if not owner:
         rpc.call("thread/name/set", {"threadId": thread, "name": "正式服｜" + (record.get("projectName") or project)})
     params = {"threadId": thread, "model": MODEL, "effort": "high", "approvalsReviewer": REVIEWER,
               "input": [{"type": "text", "text": text}]}
-    state = {"threadId": thread, "runId": seed, "approvalsReviewer": REVIEWER}
+    state = {"threadId": thread, "runId": seed, "effectiveRunId": task["runId"], "approvalsReviewer": REVIEWER}
     try:
         turn = rpc.call("turn/start", params)["turn"]["id"]
         state.update(turnId=turn, status="running")

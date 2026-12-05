@@ -1,6 +1,7 @@
 """Read the live repaint queue and deliver locally generated images to a specific run."""
 import argparse
 from contextlib import ExitStack, contextmanager
+import hashlib
 import io
 import json
 import os
@@ -8,7 +9,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
@@ -18,7 +19,7 @@ if __package__:
     from .repaint_assignment import Assignment, dispatch_context, dispatch_settings, members as assigned_members
     from . import repaint_dispatch, repaint_pending
     from .repaint_settings import review_receipt_url, settings
-    from .repaint_delivery import PlatformError, check_scope, reconcile, resume_uploads, verify_uploads, write_record
+    from .repaint_delivery import PlatformError, check_scope, reconcile, resume_uploads, save_backoff, verify_uploads, write_record
     from .repaint_cleanup import clean_cache, awaiting_upload_check, read_record
     from .repaint_lock import acquire
     from .repaint_video import review
@@ -31,7 +32,7 @@ else:
     import repaint_dispatch
     import repaint_pending
     from repaint_settings import review_receipt_url, settings
-    from repaint_delivery import PlatformError, check_scope, reconcile, resume_uploads, verify_uploads, write_record
+    from repaint_delivery import PlatformError, check_scope, reconcile, resume_uploads, save_backoff, verify_uploads, write_record
     from repaint_cleanup import clean_cache, awaiting_upload_check, read_record
     from repaint_lock import acquire
     from repaint_video import review
@@ -115,12 +116,39 @@ class Queue:
 
     def request(self, path, method="GET", *, content_type="image/png", **kwargs):
         if method in ("POST", "PATCH"):
-            target = re.fullmatch(r"/repaint/projects/([^/]+)/runs/([^/]+)/assets/[^/]+/candidates", path)
-            project_path = re.fullmatch(r"/projects/([^/]+)(?:/asset-links)?", path)
+            target = re.fullmatch(r"/repaint/projects/([^/]+)/runs/([^/]+)/assets/([^/]+)/candidates", path)
+            project_path = re.fullmatch(r"/projects/([^/]+)(/asset-links)?", path)
+            create_run = re.fullmatch(r"/repaint/projects/([^/]+)/runs", path)
             if target:
-                self.check_write_hold(*target.groups())
-            elif project_path and (kwargs.get("json") or {}).get("runId"):
-                self.check_write_hold(project_path[1], kwargs["json"]["runId"])
+                project, run, asset = map(unquote, target.groups())
+                records = repaint_approval.decisions(self.workdir(project), self.environment, project)
+                if records:
+                    self.check_write_hold(project, run, records=records)
+                    try:
+                        task = self.detail(project)
+                        item = next((i for i in task["items"] if i["assetId"] == asset), None)
+                        if task.get("runId") != run or not item or item.get("done") is not False:
+                            raise ValueError("当前派单无法确认此待交代表项")
+                        members = artwork.member_ids(item["memberIds"])
+                        info = self.request(f"/projects/{quote(project, safe='')}/assets/{quote(asset, safe='')}")
+                        live = set(artwork.member_ids(info.get("linkGroupMembers"))) | {asset}
+                        if info.get("assetId") != asset or live != set(members):
+                            raise ValueError("上传前的实际关联成员与派单不符")
+                    except (KeyError, TypeError, ValueError, PlatformError, requests.RequestException) as exc:
+                        if isinstance(exc, PlatformError) and exc.status == 429:
+                            save_backoff(self.workdir(project, run), exc.backoff())
+                        raise repaint_approval.LocalHold({"stage": "local-dispatch-hold",
+                            "reason": "upload-preflight-unconfirmed", "assetId": asset, "uploadSent": False,
+                            "detail": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)}) from exc
+                    data = kwargs.get("data")
+                    self.check_write_hold(project, run, operation=repaint_approval.UPLOAD,
+                                          members=members,
+                                          digest=hashlib.sha256(data).hexdigest() if isinstance(data, bytes) else None)
+            elif project_path or create_run:
+                project = unquote((project_path or create_run)[1])
+                run = (kwargs.get("json") or {}).get("runId")
+                self.check_write_hold(project, run, operation="dispatch" if create_run else
+                                      "asset-links" if project_path[2] else "start")
         headers = {"Authorization": f"Bearer {self.org}"}
         if method in {"PATCH", "POST", "DELETE"}:
             headers["X-Operator"] = quote(self.operator)
@@ -215,31 +243,28 @@ class Queue:
             task = None
             if row["repaintStatus"] in (1, 3):
                 auto = self.workdir(project)
-                held = {}
-                for directory in auto.glob("*"):
-                    if directory.is_dir():
-                        try:
-                            hold = repaint_approval.admin_hold(directory, self.environment, project, directory.name)
-                        except (OSError, ValueError):
-                            hold = {"reason": "unreadable-dispatch-or-approval-record"}
-                        if hold:
-                            held[directory.name] = hold
-                if held:
+                records = repaint_approval.decisions(auto, self.environment, project)
+                if records:
                     task = lookup(entry)
-                    if task is None:
+                    if task is None or task.get("status") != row["repaintStatus"]:
                         continue
-                    run = task.get("runId")
-                    if run in held:
-                        if held[run]["reason"] == "awaiting-admin-review":
-                            try:
-                                occupied = repaint_approval.lock_held(auto / run / "worker.lock")
-                            except OSError:
-                                occupied = None
-                            waiting_admin.append({**entry, "runId": run, **held[run], "workerLockHeld": occupied,
-                                                  "platformDone": task.get("done"), "platformTotal": task.get("total")})
-                        else:
-                            unavailable.append({**entry, "runId": run, **held[run]})
+                    run = task["runId"]
+                    try:
+                        plan = self.approval_work(project, task, records)
+                    except (KeyError, TypeError, ValueError, OSError) as exc:
+                        unavailable.append({**entry, "runId": run, "stage": "local-dispatch-hold",
+                                            "reason": "审批范围或本轮成员证据无法核对：" + type(exc).__name__})
                         continue
+                    if plan.get("hold"):
+                        try:
+                            occupied = repaint_approval.lock_held(auto / run / "worker.lock")
+                        except OSError:
+                            occupied = None
+                        waiting_admin.append({**entry, "runId": run, **plan["hold"], "workerLockHeld": occupied,
+                                              "platformDone": task.get("done"), "platformTotal": task.get("total")})
+                        continue
+                    if plan.get("heldUploads"):
+                        entry.update(approvalWork=plan, runId=run)
             pending_links = artwork.unfinished_regroup(self, project)
             if pending_links and row["repaintStatus"] == 1:
                 prepare.append({**entry, "planPath": pending_links["planPath"], "runId": pending_links["seed"],
@@ -281,6 +306,9 @@ class Queue:
                         continue
                     run = task.get("runId")
                     if run and self.workdir(project, run) in marked:
+                        stages = repaint_approval.upload_stages(self.workdir(project, run), project, run)
+                        if stages:
+                            entry["uploadStates"] = stages
                         if task.get("status") == 3:
                             resuming = {**entry, "runId": run}
                             if self.environment == "prod":
@@ -289,6 +317,8 @@ class Queue:
                                 except (KeyError, ValueError, OSError) as exc:
                                     ready_images = []
                                     resuming["localArchiveIssue"] = type(exc).__name__
+                                blocked_ids = {i["assetId"] for i in entry.get("approvalWork", {}).get("heldUploads", [])}
+                                ready_images = [i for i in ready_images if i["assetId"] not in blocked_ids]
                                 if ready_images:
                                     resuming["readyUploads"] = ready_images
                             dispatch = self.workdir(project, run) / "dispatch.json"
@@ -449,10 +479,59 @@ class Queue:
         write_record(path, result)
         return result
 
-    def check_write_hold(self, project, run):
-        hold = repaint_approval.admin_hold(self.workdir(project, run), self.environment, project, run)
+    def check_write_hold(self, project, run, *, records=None, operation=None, members=None, digest=None):
+        if records is None:
+            records = repaint_approval.decisions(self.workdir(project), self.environment, project)
+        hold = repaint_approval.restriction(records, run, getattr(self, "base", None),
+                                            operation=operation, members=members, digest=digest)
         if hold:
-            raise ValueError(f"本轮正在等待管理员处理审批：{hold['record']}")
+            raise repaint_approval.LocalHold(hold)
+
+    def approval_work(self, project, task, records):
+        run = task["runId"]
+        destination = getattr(self, "base", None)
+        broad = repaint_approval.restriction(records, run, destination,
+                                             operation="start" if task.get("status") == 1 else None)
+        if broad:
+            return {"hold": broad}
+        if not records or task.get("status") == 2:
+            return {}
+        work = self.workdir(project, run)
+        ready = {i["assetId"]: i["sha256"] for i in artwork.ready_uploads(self, project, task)}
+        eligible, held, readback, prepare = [], [], [], []
+        for item in task.get("items", []):
+            asset = item["assetId"]
+            pending = work / "upload-pending" / artwork.record_name(asset)
+            if item.get("done") is True:
+                if pending.is_file():
+                    readback.append(asset)
+                continue
+            try:
+                check_scope(work, project, run, item)
+            except ValueError:
+                continue
+            digest = ready.get(asset)
+            if not digest and pending.is_file():
+                state = read_record(pending)
+                if (state.get("projectId"), state.get("runId"), state.get("assetId")) == (project, run, asset):
+                    digest = state.get("sha256")
+            hold = repaint_approval.restriction(records, run, destination, operation=repaint_approval.UPLOAD,
+                                                members=artwork.member_ids(item["memberIds"]), digest=digest)
+            if hold:
+                held.append({"assetId": asset, **hold})
+                if (not digest and not pending.is_file() and not hold["missingEvidence"]
+                        and hold["decisionScope"] == "batch" and hold["originRunId"] != run):
+                    prepare.append(asset)  # Establish this new look before comparing the actual PNG.
+            else:
+                eligible.append(asset)
+        if not held:
+            return {}
+        result = {"heldUploads": held, "eligibleRepresentatives": eligible, "readbackRepresentatives": readback}
+        if prepare:
+            result["localPreparationRepresentatives"] = prepare
+        if not eligible and not readback and not prepare:
+            result["hold"] = held[0]
+        return result
 
     def dispatch_link_check(self, project, task):
         return prepared_dispatch(self, project, task, validate=artwork.require_dispatch)
@@ -536,7 +615,7 @@ class Queue:
     def start(self, project, run, *, deliver_ready=True):
         folder = self.workdir(project, run)
         problem = (self.assignment_problem(project, run)
-                   or repaint_approval.admin_hold(folder, self.environment, project, run))
+                   or repaint_approval.admin_hold(folder, self.environment, project, run, getattr(self, "base", None)))
         if problem:
             yield {"working": False, **problem}
             return
@@ -560,6 +639,12 @@ class Queue:
             if task.get("runId") != run or task.get("status") not in (1, 3):
                 yield {"working": False, "reason": "stale-run"}
                 return
+            records = repaint_approval.decisions(folder.parent, self.environment, project)
+            if records:
+                plan = self.approval_work(project, task, records)
+                if plan.get("hold"):
+                    yield {"working": False, **plan["hold"]}
+                    return
             scope_path = folder / "scope.json"
             scope = read_record(scope_path) if scope_path.is_file() else {}
             if (artwork.drawing_paused(self, project) or scope.get("hold")
@@ -607,12 +692,12 @@ class Queue:
                         lease.update(status=2, readbackOnly=True)
             yield lease
 
-    def deliver(self, project, run, asset, file):
+    def deliver(self, project, run, asset, file, *, readback_only=False):
         self.check_write_hold(project, run)
         problem = self.assignment_problem(project, run)
         if problem:
             raise ValueError(json.dumps(problem, ensure_ascii=False))
-        receipt = reconcile(self, project, run, asset, Path(file))
+        receipt = reconcile(self, project, run, asset, Path(file), readback_only=readback_only)
         if self.review_ticket and receipt.get("done") is True and receipt.get("variantId"):
             receipt = dict(receipt,reviewNotice=notify_review(self.review_ticket,project,asset,receipt["variantId"]))
         return receipt
@@ -667,6 +752,10 @@ def main():
     parser.add_argument("--assigned-run", help="限定正式服执行窗口的原始派单及经核验的后续轮次")
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("poll")
+    denied = commands.add_parser("record-denial", help="仅登记有原始出处的命令审批拒绝")
+    denied.add_argument("project")
+    denied.add_argument("run")
+    denied.add_argument("file", type=Path)
     commands.add_parser("dispatch-settings", help="只读查询本部署的队列授权出处、交接路径和并发配置")
     reviewer = commands.add_parser("window-review", help="读取指定执行窗口最近实际生效的审批人")
     reviewer.add_argument("thread_id")
@@ -774,6 +863,20 @@ def main():
     casting_commands = {"cast-inventory", "face-options", "face-choice", "record-generation"}
     if args.env == "prod" and args.cmd in casting_commands and not args.assigned_run:
         parser.error("正式服须通过 --assigned-run 操作本轮选角与生成记录")
+    if args.cmd == "record-denial":
+        runs = ROOT / settings[args.env]["runs_directory"]
+        assignment = Assignment(runs, args.project, args.assigned_run or args.run)
+        assignment.check_owner(args.env)
+        if args.run not in (assignment.seed, assignment.current_run(args.env)):
+            parser.error("拒绝记录须对应原窗口的原始或生效轮次")
+        folder = assignment.folder.parent / args.run
+        decision = read_record(args.file)
+        source = repaint_approval.source_id(decision)
+        if not source or source[0] != os.environ.get("CODEX_THREAD_ID"):
+            parser.error("决定出处必须能定位到原执行窗口中的命令审批")
+        result = repaint_approval.record_denial(folder, args.env, args.project, args.run, decision)
+        print(json.dumps(result, ensure_ascii=False))
+        return
     if args.cmd == "dispatch-settings":
         if args.assigned_run:
             parser.error("dispatch-settings 无需派单前缀")
@@ -926,7 +1029,10 @@ def main():
             if lease["working"]:
                 if args.no_deliver:
                     reason = repaint_approval.wait_for_release(queue.workdir(args.project, args.run), args.env,
-                                                               args.project, args.run, sys.stdin.fileno())
+                                                               args.project, args.run, sys.stdin.fileno(),
+                                                               destination=getattr(queue, "base", None),
+                                                               check_work=lambda records: queue.approval_work(
+                                                                   args.project, queue.detail(args.project), records).get("hold"))
                 else:
                     sys.stdin.readline()
         if reason == "awaiting-admin-review":
@@ -956,7 +1062,7 @@ def main():
     elif args.cmd == "resume-uploads":
         queue.check_write_hold(args.project, args.run)
         result = resume_uploads(queue, args.project, args.run)
-        if "deferred" not in result and not args.pending_only:
+        if "deferred" not in result and not result.get("reconciliationBlocked") and not args.pending_only:
             delivery = artwork.auto_deliver(queue, args.project, args.run, skip_pending=True)
             if delivery is not None:
                 result["delivery"] = delivery

@@ -1,9 +1,15 @@
-"""Read run-specific approval holds and end the owning local lease on a hold."""
+"""Match original refusal evidence to proposed effects and manage the owning lease."""
+import hashlib
 import json
 import os
+import re
 import threading
+import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import UUID
+
+import requests
 
 if __package__:
     from .repaint_cleanup import read_record
@@ -51,17 +57,186 @@ def window_review(thread_id, sessions=None):
         return unknown
 
 
-def admin_hold(folder, environment, project, run):
-    for name in ("approval-block.json", "dispatch.json"):
-        path = folder / name
-        if not path.is_file():
-            continue
-        record = read_record(path)
-        if (record.get("environment"), record.get("projectId"), record.get("runId")) != (environment, project, run):
-            continue
-        if record.get("status") == "blocked" and record.get("adminReviewRequired") is True:
-            return {"reason": "awaiting-admin-review", "record": str(path)}
+UPLOAD = "upload-primary"
+
+
+class LocalHold(ValueError):
+    def __init__(self, hold):
+        self.hold = hold
+        label = "等待管理员核对原决定" if hold.get("reason") == "awaiting-admin-review" else "待重新核验"
+        super().__init__(f"本地调度拦截，{label} " + json.dumps(hold, ensure_ascii=False))
+
+
+def destination_key(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        url = urlsplit(value)
+        if (url.scheme == "https" and url.hostname and not (url.username or url.password or url.query or url.fragment)
+                and "%" not in url.path and not set(url.path.split("/")).intersection({".", ".."})):
+            return (url.hostname, url.port or 443, url.path.rstrip("/"))
+    except ValueError:
+        pass
     return None
+
+
+def source_id(record):
+    source = record.get("decisionSource")
+    if isinstance(source, dict) and all(isinstance(source.get(k), str) and source[k].strip()
+                                        for k in ("threadId", "turnId", "itemId")):
+        return tuple(source[k] for k in ("threadId", "turnId", "itemId"))
+
+
+def missing_evidence(record):
+    missing = []
+    scope = record.get("decisionScope")
+    if scope not in ("project", "run", "batch"):
+        missing.append("decisionScope")
+        missing.extend(k for k in ("destination", "operation", "groups") if not record.get(k))
+    if not source_id(record):
+        missing.append("decisionSource.threadId/turnId/itemId")
+    if not isinstance(record.get("denialReason"), str) or not record["denialReason"].strip():
+        missing.append("denialReason")
+    if scope == "batch" or "destination" in record:
+        if not destination_key(record.get("destination")):
+            missing.append("destination")
+    if scope != "batch" and ("groups" in record or record.get("operation") not in (None, UPLOAD, "start", "asset-links", "dispatch")):
+        missing.append("explicit scope of the original decision")
+    if scope == "batch":
+        if record.get("operation") != UPLOAD:
+            missing.append("operation")
+        groups = record.get("groups")
+        if not isinstance(groups, list) or not groups or any(
+                not isinstance(g, dict) or not isinstance(g.get("memberIds"), list)
+                or not all(isinstance(v, str) and v.strip() for v in g["memberIds"])
+                or g.get("assetId") not in g["memberIds"] or len(set(g["memberIds"])) != len(g["memberIds"])
+                or not isinstance(g.get("sha256"), str) or not re.fullmatch("[a-f0-9]{64}", g["sha256"])
+                for g in groups):
+            missing.append("groups.assetId/memberIds/sha256")
+    return missing
+
+
+def record_denial(folder, environment, project, run, decision):
+    """Append a reference to an actual command denial. This interface cannot grant approval."""
+    if __package__:
+        from .repaint_delivery import write_record
+    else:
+        from repaint_delivery import write_record
+    if ((decision.get("environment"), decision.get("projectId"), decision.get("runId")) != (environment, project, run)
+            or decision.get("stage") != "command-approval-denied" or decision.get("processStarted") is not False):
+        raise ValueError("须引用上传进程未启动的原始命令拒绝及其环境、项目和轮次")
+    missing = missing_evidence(decision)
+    unknown = decision.get("decisionScope") == "unknown" and source_id(decision) and decision.get("denialReason")
+    if missing and not unknown:
+        raise ValueError("原决定缺少 " + ", ".join(missing))
+    fields = ("environment", "projectId", "runId", "stage", "processStarted", "decisionSource",
+              "denialReason", "decisionScope", "destination", "operation", "groups")
+    record = {k: decision[k] for k in fields if k in decision}
+    key = hashlib.sha256(json.dumps(source_id(record)).encode()).hexdigest()
+    directory = folder / ("approval-observations" if unknown else "approval-denials")
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / (key + ".json")
+    with (directory / "records.lock").open("a+b") as lock:
+        acquire(lock)
+        if path.exists():
+            if read_record(path) != record:
+                raise ValueError("同一原始决定已有不同记录，保留原范围")
+        else:
+            write_record(path, record)
+    return {"stage": "command-approval-denied", "processStarted": False, "record": str(path)}
+
+
+def decisions(auto, environment, project):
+    """Read all original rounds. A mutable dispatch summary is never an approval."""
+    found = []
+    for folder in auto.glob("*"):
+        if not folder.is_dir():
+            continue
+        originals = set()
+        for path in [*sorted((folder / "approval-denials").glob("*.json")),
+                     *sorted((folder / "approval-observations").glob("*.json")),
+                     folder / "approval-block.json", folder / "dispatch.json"]:
+            if not path.is_file():
+                continue
+            archive = path.parent.name in ("approval-denials", "approval-observations")
+            try:
+                r = read_record(path)
+                if not archive and not (r.get("adminReviewRequired") or r.get("status") in ("blocked", "awaiting-admin-review")):
+                    continue
+                if r.get("environment", environment) != environment or r.get("projectId", project) != project:
+                    continue
+                if r.get("runId", folder.name) != folder.name:
+                    if not archive:
+                        continue
+                    raise ValueError("拒绝记录归属不符")
+                source = source_id(r)
+                if source and source in originals and r.get("decisionScope") in (None, "unknown"):
+                    continue  # A linked summary of the same decision.
+                missing = missing_evidence(r)
+                if any(k not in r for k in ("environment", "projectId", "runId")):
+                    missing.append("environment/projectId/runId")
+                if not missing and source:
+                    originals.add(source)
+            except (OSError, ValueError, TypeError):
+                r, missing = {}, ["readable original decision"]
+            found.append({**r, "runId": folder.name, "record": str(path), "missingEvidence": missing})
+    return found
+
+
+def restriction(records, run, destination=None, *, operation=None, members=None, digest=None):
+    for r in records:
+        scope = r.get("decisionScope")
+        missing = r["missingEvidence"]
+        if missing:
+            # Keep the legacy run hold. An upload in another round needs enough
+            # original evidence to establish independence as well.
+            if run != r["runId"] and operation != UPLOAD and scope != "project":
+                continue
+        elif scope == "run" and run != r["runId"]:
+            continue
+        elif r.get("destination") and destination_key(destination) and destination_key(r["destination"]) != destination_key(destination):
+            continue
+        elif r.get("operation") and r["operation"] != operation:
+            continue
+        elif scope == "batch":
+            if operation != UPLOAD:
+                continue
+            if not any((members is None or set(members).intersection(g["memberIds"]))
+                       and (digest is None or digest == g["sha256"]) for g in r["groups"]):
+                continue
+        return {"reason": "awaiting-admin-review", "stage": "local-dispatch-hold",
+                "decisionStage": r.get("stage", "scope-unconfirmed"), "decisionScope": scope or "unknown",
+                "missingEvidence": missing, "record": r["record"], "originRunId": r["runId"],
+                "denialReason": r.get("denialReason"), "decisionSource": r.get("decisionSource"),
+                "processStarted": r.get("processStarted")}
+    return None
+
+
+def admin_hold(folder, environment, project, run, destination=None):
+    return restriction(decisions(folder.parent, environment, project), run, destination)
+
+
+def upload_stages(folder, project, run):
+    """Report only evidence written by this run's upload process."""
+    result = []
+    for path in (folder / "upload-pending").glob("*.json"):
+        try:
+            state = read_record(path)
+            if (state.get("projectId"), state.get("runId")) != (project, run):
+                continue
+            stage = state.get("stage")
+            if (folder / "upload-acks" / path.name).is_file():
+                stage = "awaiting-receipt-verification"
+            elif not stage and state.get("attempts"):
+                stage = "upload-outcome-unknown"
+            if stage:
+                row = {"assetId": state["assetId"], "stage": stage}
+                if stage == "platform-error":
+                    row["platformStatus"] = state.get("platformStatus")
+                result.append(row)
+        except (KeyError, OSError, ValueError):
+            result.append({"record": path.name, "stage": "local-dispatch-hold", "reason": "unreadable-upload-journal"})
+    return result
 
 
 def lock_held(path):
@@ -75,7 +250,7 @@ def lock_held(path):
     return False
 
 
-def wait_for_release(folder, environment, project, run, stdin_fd, *, interval=2):
+def wait_for_release(folder, environment, project, run, stdin_fd, *, interval=2, check_work=None, destination=None):
     """Wait for normal Enter/EOF, or an approval hold for this exact lease."""
     finished = threading.Event()
     fd = os.dup(stdin_fd)
@@ -95,12 +270,23 @@ def wait_for_release(folder, environment, project, run, stdin_fd, *, interval=2)
             finished.set()
 
     threading.Thread(target=read_terminal, daemon=True).start()
+    previous, recheck = None, 0
     while not finished.wait(interval):
         try:
-            if (admin_hold(folder, environment, project, run)
-                    and not any(lock_held(path) for path in (folder / "upload-locks").glob("*.lock"))):
+            records = decisions(folder.parent, environment, project)
+            if not records:
+                previous = None
+                continue
+            journals = (folder / "upload-acks", folder / "upload-verified", folder / "upload-pending")
+            signature = (records, [p.stat().st_mtime_ns if p.is_dir() else None for p in journals])
+            if signature == previous and time.monotonic() < recheck:
+                continue
+            if any(lock_held(path) for path in (folder / "upload-locks").glob("*.lock")):
+                continue
+            if restriction(records, run, destination) or (check_work and check_work(records)):
                 return "awaiting-admin-review"
-        except (OSError, ValueError):
+            previous, recheck = signature, time.monotonic() + 60
+        except (OSError, ValueError, RuntimeError, requests.RequestException):
             # Older dispatch writers may briefly expose an incomplete record.
             continue
     return "terminal-closed"

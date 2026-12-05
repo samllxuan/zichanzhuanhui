@@ -18,7 +18,7 @@ if __package__:
     from .repaint_costume import check_costume
     from .check_scene_ratio import check_scene_header
     from .repaint_cleanup import read_record
-    from .repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, record_name,
+    from .repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, reconcile_completed, record_name,
                                    local_ratio_hold, source_version, upload_lock, verified_ratio_crop, write_record)
     from .repaint_inputs import project_brief, render_group_prompt, select_source
     from .repaint_links import check_phase, intake_sources, plan_groups
@@ -29,7 +29,7 @@ else:
     from repaint_costume import check_costume
     from check_scene_ratio import check_scene_header
     from repaint_cleanup import read_record
-    from repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, record_name,
+    from repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, reconcile_completed, record_name,
                                   local_ratio_hold, source_version, upload_lock, verified_ratio_crop, write_record)
     from repaint_inputs import project_brief, render_group_prompt, select_source
     from repaint_links import check_phase, intake_sources, plan_groups
@@ -714,6 +714,18 @@ def deliver_groups(queue, project, run, *, images=None):
         representatives = {item["assetId"] for item in task["items"]}
         if not images or images.keys() - representatives:
             raise ValueError("回传清单包含本轮代表项以外的资产")
+        for item in task["items"]:
+            asset = item["assetId"]
+            if asset in images and item.get("done") is False:
+                queue.check_write_hold(project, run, operation="upload-primary", members=member_ids(item["memberIds"]),
+                                       digest=images[asset])
+    work = queue.workdir(project, run)
+    interrupted = any(i.get("done") and (work / "upload-pending" / record_name(i["assetId"])).is_file()
+                      for i in task["items"])
+    checked = reconcile_completed(queue, project, run, selected=None if interrupted else images)
+    if checked["issues"]:
+        return {"projectId": project, "runId": run, "delivered": [], "skipped": checked["issues"],
+                "stage": "awaiting-receipt-verification"}
     return deliver_approved(queue, project, task, images=images)
 
 
@@ -833,6 +845,11 @@ def auto_deliver(queue, project, run=None, *, only_members=None, skip_pending=Fa
                 or intent.get("preparationId", plan.get("preparationId")) != plan.get("preparationId")
                 or key != plan_key(bound, project, queue.environment) or key != plan_key(plan, project, queue.environment)):
             return None
+        if any(i.get("done") and (work / "upload-pending" / record_name(i["assetId"])).is_file()
+               for i in task["items"]):
+            checked = reconcile_completed(queue, project, run)
+            if checked["issues"]:
+                return {"runId": run, "skipped": checked["issues"], "stage": "awaiting-receipt-verification"}
         return deliver_approved(queue, project, task, only_members=only_members, automatic=True, skip_pending=skip_pending)
     except (requests.RequestException, PlatformError, ValueError, OSError, KeyError) as exc:
         return {"runId": run, "deferred": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)}

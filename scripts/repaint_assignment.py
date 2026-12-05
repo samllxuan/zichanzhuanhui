@@ -116,11 +116,11 @@ class Assignment:
                 write_record(path, record)
         return {"projectId": self.project, "runId": self.seed, "members": len(ids), "path": str(path)}
 
-    def check_owner(self):
+    def check_owner(self, environment="prod"):
         dispatch = read_record(self.folder / "dispatch.json")
         caller = os.environ.get("CODEX_THREAD_ID")
         if not caller or (dispatch.get("environment"), dispatch.get("projectId"), dispatch.get("runId"),
-                          dispatch.get("threadId")) != ("prod", self.project, self.seed, caller):
+                          dispatch.get("threadId")) != (environment, self.project, self.seed, caller):
             raise ValueError("派单尚未绑定到本执行窗口")
         scope_path = self.folder / "scope.json"
         if scope_path.exists():
@@ -149,12 +149,12 @@ class Assignment:
             source = None
         return {**task, "authorizationSource": source, "artworkVersion": artwork_version(record)}
 
-    def current_run(self):
+    def current_run(self, environment="prod"):
         journal = self.folder.parents[1] / "pre-dispatch" / "pending-links.json"
         if journal.exists():
             record = read_record(journal)
             if (record.get("environment"), record.get("projectId"), record.get("seed")) == (
-                    "prod", self.project, self.seed):
+                    environment, self.project, self.seed):
                 return checked_id(record["runId"])
         return self.seed
 

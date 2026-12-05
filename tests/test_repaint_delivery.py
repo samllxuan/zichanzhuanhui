@@ -362,7 +362,9 @@ class DeliveryTests(unittest.TestCase):
             self.send()
         self.assertTrue(self.ack.exists())
         self.assertTrue(local_hold(self.folder))
-        self.assertTrue(self.cli("poll")["resume"][0]["readbackOnly"])
+        recovering = self.cli("poll")["resume"][0]
+        self.assertTrue(recovering["readbackOnly"])
+        self.assertEqual(recovering["uploadStates"], [{"assetId": "A", "stage": "awaiting-receipt-verification"}])
         with patch.object(repaint_queue, "ROOT", self.folder.parents[3]):
             with self.queue.start("p", "r") as started:
                 self.assertTrue(started["readbackOnly"])
@@ -524,7 +526,7 @@ class DeliveryTests(unittest.TestCase):
 
     def test_older_raw_receipt_verified_against_opening_evidence(self):
         self.queue.item.update(done=True, variantId="v9", currentVariantId="v9")
-        self.queue.info["primaryImage"] = {"variantId": "v9"}
+        self.queue.info["primaryImage"] = {"variantId": "v9", "url": "https://media.invalid/v9"}
         delivery.write_record(self.ack, {"assetId": "A", "sha256": DIGEST, "receipt": {
             "assetId": "A", "runId": "r", "done": True, "variantId": "v9"}})
         delivery.write_record(self.folder / "input-versions.json", {"A": {"linkGroupId": None}})
