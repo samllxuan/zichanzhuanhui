@@ -606,6 +606,8 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
         subject = ensemble.subject(members, review_data)
         if subject is None:
             raise ValueError("请先查看原帧或邻镜，填写 subjectKind、subjectEvidence 确定单人或群像")
+        if subject["subjectKind"] == "individual":
+            costume_review = {**costume_review, "constraints": costume.scoped_constraints(members, review_data)}
         colors = costume.story_colors(members, review_data, keep=snapshot["projectBrief"].get("costumeLocalization") == "keep")
         look = {**subject, "storyColors": colors}
         if pinned and pinned != look:
@@ -630,7 +632,8 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
         design, history = costume.current_design(design, costume_review, rule, group_portrait=group_portrait)
         extra.update(costumeRequirement=rule, costumeHistory=history,
                      keepCostume=snapshot["projectBrief"].get("costumeLocalization") == "keep")
-    prompt = render_group_prompt(snapshot["projectBrief"], selected, design, group_portrait=group_portrait)
+    prompt_members = [costume.wardrobe_member(m)[0] for m in selected] if look and not group_portrait else selected
+    prompt = render_group_prompt(snapshot["projectBrief"], prompt_members, design, group_portrait=group_portrait)
     if (queue.environment == "test" or artwork_version(snapshot) == 2) and casting.human(snapshot):
         direction, review = check_costume(costume_review, queue, project, key, selected, snapshot["projectBrief"],
                                           sources, (detail.get("repaintTask") or {}).get("runId"))

@@ -26,6 +26,21 @@ def checked_id(value):
     return value
 
 
+def authorization_ids(source):
+    ids = {}
+    for key in ("authorizationThreadId", "authorizationTurnId", "authorizationUserItemId",
+                "authorizationProposalTurnId"):
+        value = source.get(key)
+        if key == "authorizationProposalTurnId" and not value:
+            continue
+        try:
+            checked_id(value)
+        except ValueError as exc:
+            raise ValueError(f"授权出处缺少有效的 {key}") from exc
+        ids[key] = value
+    return ids
+
+
 def dispatch_settings(runs, environment):
     deployment = runs / ".dispatch" / "scheduler.json"
     config = read_record(deployment) if deployment.exists() else {}
@@ -33,10 +48,7 @@ def dispatch_settings(runs, environment):
         raise ValueError("调度配置归属与当前环境不符")
     source = config.get("standingAuthorization")
     if source:
-        for key in ("authorizationThreadId", "authorizationTurnId", "authorizationUserItemId"):
-            checked_id(source[key])
-        if source.get("authorizationProposalTurnId"):
-            checked_id(source["authorizationProposalTurnId"])
+        authorization_ids(source)
     return {"environment": environment, "standingAuthorization": source, "handoff": config.get("handoff"),
             "artworkVersion": artwork_version(config)}
 
@@ -140,11 +152,11 @@ class Assignment:
         # These are pointers to the human message for independent review.
         # They do not authorize an operation or clear a previous denial.
         try:
-            source = {"threadId": checked_id(dispatch["authorizationThreadId"]),
-                      "turnId": checked_id(dispatch["authorizationTurnId"]),
-                      "userMessageId": checked_id(dispatch["authorizationUserItemId"])}
-            if dispatch.get("authorizationProposalTurnId"):
-                source["proposalTurnId"] = checked_id(dispatch["authorizationProposalTurnId"])
+            ids = authorization_ids(dispatch)
+            source = {"threadId": ids["authorizationThreadId"], "turnId": ids["authorizationTurnId"],
+                      "userMessageId": ids["authorizationUserItemId"]}
+            if "authorizationProposalTurnId" in ids:
+                source["proposalTurnId"] = ids["authorizationProposalTurnId"]
         except (KeyError, ValueError):
             source = None
         return {**task, "authorizationSource": source, "artworkVersion": artwork_version(record)}

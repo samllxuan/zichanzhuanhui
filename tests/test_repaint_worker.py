@@ -2,8 +2,10 @@ import copy
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -47,10 +49,12 @@ class WorkerTests(unittest.TestCase):
     def call(self, method, p):
         if method == "project/list":
             return {"data": [{"id": "work", "roots": [{"path": str(self.root)}]}]}
-        if method == "thread/items/read":
-            return {"data": [{"turnId": p["turnId"], "item": {"id": p["itemIds"][0], "type": "userMessage",
-                            "content": [{"type": "text", "text": "原始业务授权"}]}}]}
         if method == "thread/turns/list":
+            if p.get("itemsView") == "full":
+                self.assertEqual(p["threadId"], self.dispatch["authorizationThreadId"])
+                return {"data": [{"id": self.dispatch["authorizationTurnId"], "itemsView": "full", "items": [
+                    {"id": self.dispatch["authorizationUserItemId"], "type": "userMessage",
+                     "content": [{"type": "text", "text": "原始业务授权"}]}]}]}
             return {"data": [{"status": "completed"}]}
         if method in ("thread/start", "thread/resume"):
             self.assertEqual(p["approvalsReviewer"], "auto_review")
@@ -68,6 +72,34 @@ class WorkerTests(unittest.TestCase):
 
     def run_job(self):
         return worker.run_worker(self.queue, self.assignment, self.root, self.rpc)
+
+    def test_original_user_and_proposal_on_different_pages(self):
+        thread = self.dispatch["authorizationThreadId"]
+        turn = self.dispatch["authorizationTurnId"]
+        item = self.dispatch["authorizationUserItemId"]
+        proposal = str(uuid4())
+        self.dispatch["authorizationProposalTurnId"] = proposal
+        pages = {
+            None: ([{"id": proposal, "itemsView": "full", "items": [
+                {"type": "agentMessage", "phase": "commentary", "text": "草稿"},
+                {"type": "agentMessage", "phase": "final_answer", "text": "关联提议"}]}], "older"),
+            "older": ([{"id": turn, "itemsView": "full", "items": [
+                {"type": "userMessage", "id": item, "content": [{"type": "text", "text": "仅测试"}]}]}], None),
+        }
+        def history(method, params):
+            if method != "thread/turns/list":
+                raise RuntimeError(f"{method} is not supported yet")
+            self.assertEqual((params["threadId"], params["itemsView"]), (thread, "full"))
+            rows, cursor = pages[params.get("cursor")]
+            return {"data": rows, "nextCursor": cursor}
+        self.rpc.call.side_effect = history
+        result = worker.original_message(self.rpc, self.dispatch)
+        self.assertIn("仅测试", result)
+        self.assertIn("关联提议", result)
+        self.assertNotIn("草稿", result)
+        pages["older"][0][0]["items"][0]["type"] = "agentMessage"
+        with self.assertRaisesRegex(ValueError, item):
+            worker.original_message(self.rpc, self.dispatch)
 
     def test_legacy_started_round_wakes_only_proven_original_thread(self):
         self.dispatch.update(threadId=self.thread, hostId="local", workerTransport=worker.ROUTE)
@@ -130,9 +162,9 @@ class WorkerTests(unittest.TestCase):
         self.task["status"] = 3
 
         def read_item(method, params):
-            if method == "thread/items/read" and params["itemIds"] == [ids["itemId"]]:
-                return {"data": [{"turnId": ids["turnId"], "item": {
-                    "id": ids["itemId"], "type": "commandExecution", "status": "declined", "exitCode": None}}]}
+            if method == "thread/turns/list" and params.get("itemsView") and params["threadId"] == self.thread:
+                return {"data": [{"id": ids["turnId"], "itemsView": "full", "items": [{
+                    "id": ids["itemId"], "type": "commandExecution", "status": "declined", "exitCode": None}]}]}
             return self.call(method, params)
 
         self.rpc.call.side_effect = read_item
@@ -144,6 +176,10 @@ class WorkerTests(unittest.TestCase):
         record = denial(self.project, self.seed, members=("A",))
         record["decisionSource"] = ids
         worker.platform.repaint_approval.record_denial(self.folder, "prod", self.project, self.seed, record)
+        successor = str(uuid4())
+        worker.platform.write_record(self.folder.parent / successor / "approval-block.json",
+            {"environment": "prod", "projectId": self.project, "runId": successor, "status": "blocked",
+             "decisionSource": ids, "originRunId": self.seed})
         self.assertEqual(self.run_job()["status"], "completed")
         calls = [c.args for c in self.rpc.call.call_args_list]
         self.assertEqual([p["threadId"] for method, p in calls if method == "thread/resume"], [self.thread])
@@ -174,7 +210,7 @@ class WorkerTests(unittest.TestCase):
         self.run_job()
         self.rpc.reset_mock()
         self.rpc.call.side_effect = lambda m, p: ({"data": [{"status": "inProgress"}]}
-                                                if m == "thread/turns/list" else self.call(m, p))
+                                                if m == "thread/turns/list" and not p.get("itemsView") else self.call(m, p))
         self.assertEqual(self.run_job(), {"status": "active", "threadId": self.thread})
         self.assertNotIn("turn/start", [c.args[0] for c in self.rpc.call.call_args_list])
 
@@ -199,7 +235,7 @@ class WorkerTests(unittest.TestCase):
             if method == "thread/resume":
                 self.assertEqual(params["threadId"], self.thread)
                 raise worker.ActiveWriterConflict("occupied")
-            if method == "thread/turns/list":
+            if method == "thread/turns/list" and not params.get("itemsView"):
                 return {"data": [dict(latest)]}
             return self.call(method, params)
         self.rpc.call.side_effect = rpc
@@ -288,14 +324,49 @@ class WorkerTests(unittest.TestCase):
         self.rpc.wait.side_effect = None
         item = {"id": "op", "type": "commandExecution", "status": "inProgress", "exitCode": None}
         def checked(method, p):
-            if method == "thread/items/read" and p["itemIds"] == ["op"]:
-                return {"data": [{"turnId": "turn", "item": item}]}
+            if method == "thread/turns/list" and p.get("itemsView") and p["threadId"] == self.thread:
+                return {"data": [{"id": "turn", "itemsView": "full", "items": [item]}]}
             return self.call(method, p)
         self.rpc.call.side_effect = checked
-        with self.assertRaisesRegex(ValueError, "待处理"):
-            self.run_job()
-        item.update(status="completed", exitCode=1)  # Process exited; no command approval remains pending.
-        self.assertEqual(self.run_job()["status"], "completed")
+        with patch.dict(os.environ, CODEX_HOME=str(self.root)):
+            with self.assertRaisesRegex(ValueError, "待处理"):
+                self.run_job()
+            item.update(status="completed", exitCode=1)
+            with self.assertRaisesRegex(ValueError, "缺少.*终态决定"):
+                self.run_job()
+            self.native_submission(ids, "approved")
+            self.assertEqual(self.run_job()["status"], "completed")
+
+    def native_submission(self, ids, decision, target="codex_core::session::handlers"):
+        thread, turn, item = (ids[key] for key in ("threadId", "turnId", "itemId"))
+        with closing(sqlite3.connect(self.root / "logs_2.sqlite")) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS logs (thread_id, target, feedback_log_body)")
+            body = (f'session_loop{{thread_id={thread}}}: Submission thread_id={thread} submission_id={uuid4()} '
+                    f'operation="exec_approval" parent_turn_id=None root_turn_id=None op=ExecApproval '
+                    f'{{ id: "{item}", turn_id: Some("{turn}"), decision: {decision} }}')
+            db.execute("INSERT INTO logs VALUES (?,?,?)", (thread, target, body))
+            db.commit()
+
+    def test_native_refusal_with_no_command_item_cannot_be_replaced_by_chat_text(self):
+        ids = dict(threadId=self.thread, turnId=str(uuid4()), itemId="exec-" + str(uuid4()))
+        previous = dict(reviewRequest="item/commandExecution/requestApproval", reviewIds=ids)
+        self.rpc.call.return_value = {"data": [{"id": ids["turnId"], "itemsView": "full", "items": [
+            {"type": "agentMessage", "id": "other", "text": "approved"}]}]}
+        self.rpc.call.side_effect = None
+        self.enterContext(patch.dict(os.environ, CODEX_HOME=str(self.root)))
+        self.native_submission(ids, "approved", target="unrelated")
+        for key in ids:
+            self.native_submission({**ids, key: str(uuid4())}, "approved")
+        with self.assertRaisesRegex(ValueError, ids["itemId"]):
+            worker.operation_completed(self.rpc, self.thread, previous)
+        self.native_submission(ids, "denied")
+        seen = []
+        with self.assertRaisesRegex(ValueError, "进程未启动"):
+            worker.operation_completed(self.rpc, self.thread, previous, observe_denial=seen.append)
+        self.assertEqual(seen, [ids])
+        self.native_submission(ids, "approved")
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            worker.operation_completed(self.rpc, self.thread, previous)
 
     def test_runtime_downgrade_and_platform_drift_leave_business_unstarted(self):
         def downgrade(method, p):

@@ -75,6 +75,49 @@ class DecisionTests(unittest.TestCase):
         self.assertTrue(self.poll()["resume"])
         self.assertFalse(self.q.uploads)
 
+    def test_linked_legacy_copy_in_successor_and_separate_decision(self):
+        original = self.deny(run="earlier")
+        legacy = {"environment": "prod", "projectId": "p", "runId": "r", "status": "blocked",
+                  "stage": "local-dispatch-hold", "decisionStage": original["stage"],
+                  "decisionSource": original["decisionSource"], "denialReason": original["denialReason"]}
+        delivery.write_record(self.work / "approval-block.json", legacy)
+        plan = self.poll()["resume"][0]["approvalWork"]
+        self.assertEqual(plan["eligibleRepresentatives"], ["C"])
+        with self.q.start("p", "r", deliver_ready=False) as lease:
+            self.assertTrue(lease["working"])
+        with patch("requests.request") as http:
+            http.return_value.status_code = 200
+            http.return_value.json.return_value = {}
+            for representative in ("A", "C"):
+                route = f"/repaint/projects/p/runs/r/assets/{representative}/candidates"
+                if representative == "A":
+                    with self.assertRaises(approval.LocalHold):
+                        platform.Queue.request(self.q, route, "POST", data=PNG)
+                else:
+                    platform.Queue.request(self.q, route, "POST", data=PNG)
+            self.assertEqual(http.call_count, 1)
+        self.deny(members=("C",))
+        with self.assertRaises(approval.LocalHold):
+            self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=DIGEST)
+        self.assertNotIn("C", self.poll()["resume"][0]["approvalWork"]["eligibleRepresentatives"])
+
+    def test_conflicting_copy_even_with_same_source_stays_held(self):
+        original = self.deny()
+        for changed in ({"operation": "start"}, {"denialReason": "another decision"},
+                        {"decisionScope": "project"}, {"processStarted": True}, {"decisionStage": "platform-error"}):
+            with self.subTest(changed=changed):
+                delivery.write_record(self.work / "approval-block.json", {
+                    "environment": "prod", "projectId": "p", "runId": "r", "status": "blocked",
+                    "decisionSource": original["decisionSource"], **changed})
+                with self.assertRaises(approval.LocalHold):
+                    self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=DIGEST)
+
+    def test_scope_in_a_mutable_summary_alone_cannot_release_other_items(self):
+        delivery.write_record(self.work / "approval-block.json", dict(denial("p", "r"), status="blocked"))
+        with self.assertRaises(approval.LocalHold) as hold:
+            self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=DIGEST)
+        self.assertIn("linked original denial", hold.exception.hold["missingEvidence"])
+
     def test_same_effect_with_different_window_representative_and_batch_id(self):
         self.deny(run="older")
         self.q.dispatch("BC")

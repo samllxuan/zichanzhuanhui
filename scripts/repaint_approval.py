@@ -59,6 +59,7 @@ def window_review(thread_id, sessions=None):
 
 
 UPLOAD = "upload-primary"
+UNKNOWN_DENIAL_REASON = "Codex 命令审批拒绝，原决定的适用范围待核实"
 
 
 class LocalHold(ValueError):
@@ -147,13 +148,46 @@ def record_denial(folder, environment, project, run, decision):
     return {"stage": "command-approval-denied", "processStarted": False, "record": str(path)}
 
 
+def conflicting_fields(summary, original):
+    """Compare every stated scope field; the summary's enclosing run is only its location."""
+    conflicts = []
+    for field in ("environment", "projectId", "stage", "processStarted", "decisionScope", "destination",
+                  "operation", "groups", "denialReason"):
+        if field not in summary or field == "decisionScope" and summary[field] in (None, "unknown"):
+            continue
+        value = summary[field]
+        expected = original.get(field)
+        if field == "stage" and value == "local-dispatch-hold":
+            # A projected block describes the scheduler here. decisionStage refers to the original.
+            continue
+        if field == "denialReason" and value == UNKNOWN_DENIAL_REASON and summary.get("decisionScope") == "unknown":
+            continue
+        if field == "destination" and destination_key(expected) and destination_key(expected) == destination_key(value):
+            continue
+        if field == "groups" and isinstance(value, list) and isinstance(expected, list):
+            def effects(groups):
+                return sorted((g["assetId"], sorted(g["memberIds"]), g["sha256"]) for g in groups)
+            try:
+                if effects(value) == effects(expected):
+                    continue
+            except (TypeError, KeyError):
+                pass
+        if type(value) is not type(expected) or value != expected:
+            conflicts.append(field)
+    if "decisionStage" in summary and summary["decisionStage"] not in ("scope-unconfirmed", original["stage"]):
+        conflicts.append("decisionStage")
+    if ("originRunId" in summary and summary["originRunId"] != original["runId"]
+            or summary.get("runId") not in (summary["recordRunId"], original["runId"])):
+        conflicts.append("originRunId")
+    return conflicts
+
+
 def decisions(auto, environment, project):
     """Read all original rounds. A mutable dispatch summary is never an approval."""
-    found = []
+    found, originals = [], {}
     for folder in io_path(auto).glob("*"):
         if not folder.is_dir():
             continue
-        originals = set()
         for path in [*sorted(io_path(folder / "approval-denials").glob("*.json")),
                      *sorted(io_path(folder / "approval-observations").glob("*.json")),
                      folder / "approval-block.json", folder / "dispatch.json"]:
@@ -164,24 +198,43 @@ def decisions(auto, environment, project):
                 r = read_record(path)
                 if not archive and not (r.get("adminReviewRequired") or r.get("status") in ("blocked", "awaiting-admin-review")):
                     continue
-                if r.get("environment", environment) != environment or r.get("projectId", project) != project:
-                    continue
-                if r.get("runId", folder.name) != folder.name:
-                    if not archive:
-                        continue
-                    raise ValueError("拒绝记录归属不符")
                 source = source_id(r)
-                if source and source in originals and r.get("decisionScope") in (None, "unknown"):
-                    continue  # A linked summary of the same decision.
+                foreign = r.get("environment", environment) != environment or r.get("projectId", project) != project
+                if foreign and (archive or not source):
+                    continue
+                if archive and r.get("runId", folder.name) != folder.name:
+                    raise ValueError("拒绝记录归属不符")
                 missing = missing_evidence(r)
                 if any(k not in r for k in ("environment", "projectId", "runId")):
                     missing.append("environment/projectId/runId")
-                if not missing and source:
-                    originals.add(source)
+                if path.parent.name == "approval-denials":
+                    if r.get("stage") != "command-approval-denied" or r.get("processStarted") is not False:
+                        missing.append("native command denial before process start")
+                    if not missing:
+                        originals.setdefault(source, []).append(r)
             except (OSError, ValueError, TypeError):
                 r, missing = {}, ["readable original decision"]
-            found.append({**r, "runId": folder.name, "record": str(path), "missingEvidence": missing})
-    return found
+            found.append({**r, "runId": r.get("runId", folder.name), "recordRunId": folder.name,
+                          "record": str(path), "missingEvidence": missing})
+    result = []
+    for row in found:
+        candidates = originals.get(source_id(row), [])
+        if not candidates and (row.get("environment", environment) != environment or row.get("projectId", project) != project):
+            continue
+        if len(candidates) == 1 and Path(row["record"]).parent.name != "approval-denials":
+            conflicts = conflicting_fields(row, candidates[0])
+            if conflicts:
+                row["missingEvidence"].append("conflicting original: " + ", ".join(conflicts))
+                row["runId"] = row["recordRunId"]
+            else:
+                # The immutable original remains in the result and restricts its actual effects.
+                continue
+        elif len(candidates) > 1:
+            row["missingEvidence"].append("unique original decision and originRunId")
+        elif not candidates and Path(row["record"]).name in ("approval-block.json", "dispatch.json"):
+            row["missingEvidence"].append("linked original denial")
+        result.append(row)
+    return result
 
 
 def restriction(records, run, destination=None, *, operation=None, members=None, digest=None):

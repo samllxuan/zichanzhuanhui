@@ -4,20 +4,22 @@ import json
 import os
 from pathlib import Path
 import queue as queues
+import re
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 if __package__:
     from . import repaint_pending, repaint_queue as platform
-    from .repaint_assignment import Assignment, checked_id
+    from .repaint_assignment import Assignment, authorization_ids, checked_id
     from .repaint_delivery import check_scope_items
 else:
     import repaint_pending
     import repaint_queue as platform
-    from repaint_assignment import Assignment, checked_id
+    from repaint_assignment import Assignment, authorization_ids, checked_id
     from repaint_delivery import check_scope_items
 
 
@@ -25,6 +27,7 @@ MODEL = "gpt-6.2-astra"
 REVIEWER = "auto_review"
 ROUTE = "codex-app-server"
 DESKTOP_RECEIPT_GRACE = 120
+HISTORY_PAGE_SIZE = 10
 
 
 class ActiveWriterConflict(RuntimeError):
@@ -99,30 +102,104 @@ class ReviewRequired(RuntimeError):
     def __init__(self, method, params=None):
         super().__init__(method)
         self.ids = {k: v for k, v in (params or {}).items()
-                    if k in ("threadId", "turnId", "itemId") and isinstance(v, str)}
+                    if k in ("threadId", "turnId", "itemId", "approvalId", "kind") and isinstance(v, str)}
+
+
+def history_items(rpc, thread, turn_ids):
+    """Read full, server-attributed items for the requested turns in a single pass."""
+    found, seen = {}, set()
+    cursor = None
+    while True:
+        page = rpc.call("thread/turns/list", {"threadId": thread, "itemsView": "full",
+                        "cursor": cursor, "limit": HISTORY_PAGE_SIZE, "sortDirection": "desc"})
+        for turn in page["data"]:
+            key = turn["id"]
+            if key in turn_ids:
+                if key in found or turn.get("itemsView") != "full" or not isinstance(turn.get("items"), list):
+                    raise ValueError(f"对话 {thread} 的 turn {key} 缺少唯一完整的原生消息记录")
+                found[key] = turn["items"]
+        if found.keys() == turn_ids:
+            return found
+        cursor = page.get("nextCursor")
+        if not cursor:
+            raise ValueError(f"对话 {thread} 缺少 turn {', '.join(sorted(turn_ids - found.keys()))}")
+        if cursor in seen:
+            raise ValueError(f"对话 {thread} 的历史分页游标重复，未核实所引用的 turn")
+        seen.add(cursor)
+
+
+def history_item(items, thread, turn, item_id, types):
+    matches = [i for i in items if i.get("id") == item_id]
+    if len(matches) != 1 or matches[0].get("type") not in types:
+        raise ValueError(f"对话 {thread} 的 turn {turn} 缺少指定作者或类型的唯一 {','.join(types)} item {item_id}")
+    return matches[0]
+
+
+def native_decision(ids, item_type):
+    """Read Codex's own approval submissions. Never use stdout, model text or a business journal."""
+    thread, turn, target = (ids[k] for k in ("threadId", "turnId", "itemId"))
+    operation, event = ("exec_approval", "ExecApproval") if item_type == "commandExecution" else ("patch_approval", "PatchApproval")
+    pattern = re.compile(
+        rf"session_loop\{{thread_id={re.escape(thread)}\}}: Submission thread_id={re.escape(thread)}"
+        rf' submission_id=[\w-]+ operation="{operation}"'
+        r'(?: (?:parent_turn_id|root_turn_id)=(?:None|Some\("[\w-]+"\)))*'
+        rf' op={event} \{{ id: "{re.escape(target)}", turn_id: Some\("{re.escape(turn)}"\), decision: ([a-z_]+) \}}')
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    outcomes = set()
+    for path in home.glob("logs_*.sqlite"):
+        if not re.fullmatch(r"logs_\d+\.sqlite", path.name):
+            continue
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                rows = db.execute("SELECT feedback_log_body FROM logs WHERE thread_id=? AND target=? "
+                                  "AND feedback_log_body LIKE ?", (thread, "codex_core::session::handlers",
+                                                                 f'%operation="{operation}"%'))
+                for (body,) in rows:
+                    match = pattern.fullmatch(body or "")
+                    if match:
+                        outcomes.add(match[1])
+        except sqlite3.Error as exc:
+            raise ValueError(f"无法核对 Codex 原生审批日志 {path.name}，对话 {thread}，turn {turn}，"
+                             f"item {target}：{exc}") from exc
+    if len(outcomes) > 1:
+        raise ValueError(f"Codex 原生审批决定冲突，对话 {thread}，turn {turn}，item {target}")
+    return next(iter(outcomes), None)
 
 
 def operation_completed(rpc, owner, previous, decisions=(), *, observe_denial=None):
     ids = previous.get("reviewIds") or {}
-    if not owner or ids.get("threadId") != owner or not ids.get("turnId") or not ids.get("itemId"):
-        return False
-    data = rpc.call("thread/items/read", {"threadId": owner, "turnId": ids["turnId"], "itemIds": [ids["itemId"]]})["data"]
-    if len(data) != 1 or data[0]["turnId"] != ids["turnId"]:
-        return False
-    item = data[0]["item"]
-    if item.get("id") != ids["itemId"]:
-        return False
-    if item["type"] == "commandExecution" and item.get("status") == "declined":
+    missing = [field for field in ("threadId", "turnId", "itemId") if not ids.get(field)]
+    if missing or not owner or ids["threadId"] != owner:
+        raise ValueError("原生审批待处理，缺少或不符：" + ", ".join(missing or ["绑定窗口 threadId"]))
+    turn = ids["turnId"]
+    request = previous.get("reviewRequest")
+    types = {"item/commandExecution/requestApproval": "commandExecution", "execCommandApproval": "commandExecution",
+             "item/fileChange/requestApproval": "fileChange", "applyPatchApproval": "fileChange"}
+    if request not in types or ids.get("approvalId") or ids.get("kind") not in (None, "command", "humanCommand"):
+        raise ValueError(f"原生审批待处理，缺少 {request} 的独立决定 {ids.get('approvalId') or ids['itemId']}，"
+                         f"对话 {owner}，turn {turn}")
+    records = history_items(rpc, owner, {turn})
+    item_id = ids["itemId"]
+    item = (history_item(records[turn], owner, turn, item_id, (types[request],))
+            if any(i.get("id") == item_id for i in records[turn]) else {})
+    decision = native_decision(ids, types[request])
+    declined = item.get("status") == "declined"
+    if ((declined and decision and decision != "denied")
+            or (decision == "denied" or declined) and type(item.get("exitCode")) is int):
+        raise ValueError(f"原生审批和命令执行记录冲突，对话 {owner}，turn {turn}，item {item_id}")
+    if types[request] == "commandExecution" and (declined or decision == "denied"):
         if any(platform.repaint_approval.source_id(d) == (owner, ids["turnId"], ids["itemId"])
                for d in decisions):
             return True  # Only the runtime request is terminal. The refusal still applies.
         if observe_denial:
             observe_denial({k: ids[k] for k in ("threadId", "turnId", "itemId")})
         raise ValueError("Codex 命令审批拒绝，进程未启动，缺少对应原决定的范围记录")
-    if item.get("status") not in ("completed", "failed"):
-        return False
-    return ((item["type"] == "fileChange" and item["status"] == "completed")
-            or (item["type"] == "commandExecution" and type(item.get("exitCode")) is int))
+    if decision in ("approved", "approved_for_session"):
+        return True  # Only the referenced callback is resolved. Subsequent operations require their own review.
+    if declined or decision == "denied":
+        raise ValueError(f"原生审批已拒绝 {request}，对话 {owner}，turn {turn}，item {item_id}")
+    raise ValueError(f"原生审批待处理，缺少可核实的 {request} 终态决定，对话 {owner}，turn {turn}，item {item_id}"
+                     f"（决定 {decision or '未找到'}，操作 {item.get('status', '未找到')}）")
 
 
 @contextmanager
@@ -169,34 +246,20 @@ def project_at(rpc, root):
 
 
 def original_message(rpc, record):
-    thread = checked_id(record["authorizationThreadId"])
-    turn = checked_id(record["authorizationTurnId"])
-    item = checked_id(record["authorizationUserItemId"])
-    rows = rpc.call("thread/items/read", {"threadId": thread, "turnId": turn, "itemIds": [item]})["data"]
-    if len(rows) != 1 or rows[0]["turnId"] != turn:
-        raise ValueError("无法读取派单引用的原始用户消息")
-    value = rows[0]["item"]
-    if value["id"] != item or value["type"] != "userMessage":
-        raise ValueError("派单引用与原始用户消息不符")
+    ids = authorization_ids(record)
+    thread, turn = ids["authorizationThreadId"], ids["authorizationTurnId"]
+    item, proposal = ids["authorizationUserItemId"], ids.get("authorizationProposalTurnId")
+    turns = history_items(rpc, thread, {turn, proposal} if proposal else {turn})
+    value = history_item(turns[turn], thread, turn, item, ("userMessage",))
     source = "\n".join(c["text"] for c in value["content"] if c["type"] == "text").strip()
     if not source:
-        raise ValueError("引用的原始用户消息为空")
-    proposal = record.get("authorizationProposalTurnId")
+        raise ValueError(f"对话 {thread} 的 turn {turn} 用户消息 {item} 缺少原始文本")
     if not proposal:
         return source
-    cursor, text = None, []
-    while True:
-        page = rpc.call("thread/items/list", {"threadId": thread, "turnId": checked_id(proposal),
-                        "cursor": cursor, "limit": 50, "sortDirection": "asc"})
-        for row in page["data"]:
-            item = row["item"]
-            if row["turnId"] == proposal and item["type"] == "agentMessage" and item.get("phase") != "commentary":
-                text.append(item["text"])
-        cursor = page.get("nextCursor")
-        if not cursor:
-            break
+    text = [msg["text"] for msg in turns[proposal] if msg.get("type") == "agentMessage"
+            and msg.get("phase") in (None, "final_answer") and (msg.get("text") or "").strip()]
     if not text:
-        raise ValueError("未能回读原始授权所引用的提议")
+        raise ValueError(f"对话 {thread} 的提议 turn {proposal} 缺少执行窗口的最终回复原文")
     return source + "\n\n上述用户回复所引用的提议原文：\n" + "\n".join(text)
 
 
@@ -470,11 +533,10 @@ def run_worker(queue, assignment, root, rpc):
         platform.repaint_approval.record_denial(folder.parent / origin, "prod", project, origin, {
             "environment": "prod", "projectId": project, "runId": origin, "decisionScope": "unknown",
             "stage": "command-approval-denied", "processStarted": False, "decisionSource": source,
-            "denialReason": "Codex 命令审批拒绝，原决定的适用范围待核实"})
+            "denialReason": platform.repaint_approval.UNKNOWN_DENIAL_REASON})
 
-    if previous.get("reviewRequest") and not operation_completed(rpc, owner, previous, decisions,
-                                                                  observe_denial=observe_denial):
-        raise ValueError("原执行窗口有待处理的系统请求，保留其实际审批状态")
+    if previous.get("reviewRequest"):
+        operation_completed(rpc, owner, previous, decisions, observe_denial=observe_denial)
     if owner and platform.repaint_approval.window_review(owner).get("reviewer") == "user":
         raise ValueError("该窗口已有人工审核设置，保留该设置")
     captured = platform.read_record(folder / "dispatch-inputs.json")

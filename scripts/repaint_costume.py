@@ -367,11 +367,103 @@ def category_name(label):
 LAYER_ITEMS = {"白大褂": "outer", "反光背心": "outer", "防弹背心": "outer", "围裙": "outer",
                "雨衣": "outer", "防护服": "onePiece", "连体工装": "onePiece"}
 
+# Split coordinated clauses only when the next phrase introduces another wearer.
+WEAR_PREDICATE = r"(?:(?:must|shall|should|has to|have to|is required to|are required to)\s+(?:not\s+)?wear|wears?|(?:is|are)\s+(?:wearing|dressed in))\b"
+WEARER = re.compile(r"\b" + WEAR_PREDICATE, re.I)
+NAME_WORD = r"[A-Z][^\W\d_]*(?:[-’'][^\W\d_]+)*"
+PERSON_NAME = re.compile(NAME_WORD + r"(?:\s+" + NAME_WORD + r")*")
+NEXT_WEARER = re.compile(r"(?:,\s*(?:(?i:and|but)\s+)?|\s+(?i:and|but|while|whereas)\s+)(?=(?:"
+                         + PERSON_NAME.pattern + r"|(?i:she|he|they))\s+(?i:" + WEAR_PREDICATE + "))")
+
+
+def wardrobe_clauses(text):
+    for sentence in re.split(r"(?<=[.;!?。；！？\n])\s*", text):
+        start = 0
+        for match in NEXT_WEARER.finditer(sentence):
+            if WEARER.search(sentence[start:match.start()]):
+                yield sentence[start:match.start()]
+                start = match.end()
+        if sentence[start:]:
+            yield sentence[start:]
+
+
+def wearer_text(member, text):
+    """Keep this person's wardrobe clauses, returning unresolved clauses verbatim for review."""
+    character = member.get("character") or {}
+    if not text or not WEARER.search(text) or character.get("subjectKind") == "group":
+        return text, []
+    labels = [s.strip() for s in (member.get("name"), character.get("personName"), character.get("parentAssetName"))
+              if nonempty(s)]
+    names = {s.casefold() for s in labels}
+    named_member = any(PERSON_NAME.fullmatch(label) for label in labels)
+    name_words = {word for name in names for word in re.findall(r"[^\W\d_]+", name)}
+    retained, unresolved = [], []
+    other_seen = False
+    changed = False
+    for clause in wardrobe_clauses(text):
+        predicate = WEARER.search(clause)
+        if not predicate:
+            retained.append(clause)
+            mentioned = {m[0].casefold() for m in PERSON_NAME.finditer(clause)}
+            if mentioned & names and mentioned - names:
+                other_seen = True
+            continue
+        subject = clause[:predicate.start()].strip(" ,:").casefold()
+        subjects = set(re.split(r"\s+and\s+", subject))
+        if subjects & names and not WEARER.search(clause, predicate.end()):
+            retained.append(clause)
+            other_seen |= len(subjects) > 1
+            continue
+        if subject in ("", "he", "she", "they", "the character", "this character") and not other_seen:
+            retained.append(clause)
+            continue
+        changed = True
+        # A distinct proper name can be excluded when the asset has an identifiable
+        # English name. Pronouns after a second wearer require visual/source evidence.
+        raw = clause[:predicate.start()].strip(" ,:")
+        if (not named_member or not PERSON_NAME.fullmatch(raw) or subject in ("he", "she", "they")
+                or name_words.intersection(re.findall(r"[^\W\d_]+", subject))):
+            unresolved.append(clause.strip())
+        other_seen = True
+    return (" ".join(retained) if changed else text), unresolved
+
+
+def wardrobe_member(member):
+    result = dict(member)
+    character = dict(member.get("character") or {})
+    unresolved = []
+    for fields, key in [(result, "description"), *((character, k) for k in ("outfit", "costume", "clothing", "wardrobe"))]:
+        if nonempty(fields.get(key)):
+            fields[key], uncertain = wearer_text(member, fields[key])
+            unresolved.extend(uncertain)
+    if character:
+        result["character"] = character
+    return result, unresolved
+
+
+def scoped_constraints(members, review):
+    text = review.get("constraints") or ""
+    if not text or not members or not WEARER.search(text):
+        return text
+    statements = []
+    for member in members:
+        kept, unclear = wearer_text(member, text)
+        if unclear and not (review.get("sourceAssessment") or {}).get("resolution"):
+            raise ValueError("请核对 constraints 中穿戴者不明的原句：" + " ".join(unclear))
+        if kept:
+            statements.append(kept)
+    return "\n".join(dict.fromkeys(statements))
+
 
 def assess_members(members, *, story_colors=False):
     evidence, families, colors, occasions, uncertain = {}, set(), set(), set(), []
     layers = {}
-    for m in members:
+    ambiguous_sentences = {}
+    for original in members:
+        m, ambiguous = wardrobe_member(original)
+        if ambiguous:
+            uncertain.append(m["assetId"])
+            ambiguous_sentences[m["assetId"]] = ambiguous
         name, desc = m.get("name") or "", m.get("description") or ""
         character = m.get("character") or {}
         clothing = [character.get(k) for k in ("outfit", "costume", "clothing", "wardrobe")]
@@ -430,6 +522,7 @@ def assess_members(members, *, story_colors=False):
             "purpose": "、".join(sorted(occasions)) or "按本场剧情", "mustKeep": keep,
             "editable": "按场次和已确认的穿戴状态调整有依据的部位",
             "memberEvidence": evidence, "needsReview": sorted(set(uncertain)),
+            **({"ambiguousSentences": ambiguous_sentences} if ambiguous_sentences else {}),
             **({"requiredPieces": layers} if layers else {})}
 
 
@@ -448,7 +541,9 @@ def resolve_assessment(draft, review, brief):
                 raise ValueError("请逐成员查同装镜头，在 resolution 记录图文冲突及裁定依据")
         rule = dict(checked)
     elif draft["needsReview"]:
-        raise ValueError("本组来源含不同穿搭或图文歧义，执行窗口须查同装镜头并记录 sourceAssessment，必要时拆组")
+        sentences = draft.get("ambiguousSentences", {})
+        detail = "；".join(f"{asset}：{' '.join(lines)}" for asset, lines in sentences.items())
+        raise ValueError("本组来源含不同穿搭或图文歧义，执行窗口须查同装镜头并记录 sourceAssessment，必要时拆组 " + detail)
     original = review.get("originalOutfit", "") if review.get("source") == "frame" else ""
     visible = primary_category(original)
     if decision is None and rule["category"] != "free" and any(
@@ -586,6 +681,7 @@ def source_color_pairs(text, entries):
 
 
 def member_wardrobe_text(member):
+    member, _ = wardrobe_member(member)
     character = member.get("character") or {}
     return [value for value in (member.get("name"), member.get("description"),
             *(character.get(k) for k in ("outfit", "costume", "clothing", "wardrobe"))) if nonempty(value)]
@@ -624,7 +720,7 @@ def story_colors(members, review, *, keep=False):
         raise ValueError("项目指定保留原服，请登记原帧可确认的衣件颜色")
     entries = dict(entries)
     # Do not turn the source frame's incidental colours into obligations.
-    sources = [review.get("constraints") or ""]
+    sources = [scoped_constraints(members, review)]
     for member in members:
         sources.extend(member_wardrobe_text(member))
     for text in sources:

@@ -262,3 +262,66 @@ class LookReviewTests(unittest.TestCase):
             art.accept_artwork(self.q, "p", group["inputId"], c.png, path)
         self.assertFalse(self.q.uploads)
 
+    def test_named_wearers_share_neither_colours_nor_categories(self):
+        for foreign in ("red gown", "red jacket", "red trousers"):
+            member = {"assetId": "a", "name": "Alice", "description":
+                      f"Alice must wear a blue gown. Bob must wear a {foreign}."}
+            with self.subTest(foreign=foreign):
+                draft = costume.assess_members([member], story_colors=True)
+                self.assertEqual((draft["category"], draft["needsReview"]), ("dress", []))
+                palette = costume.story_colors([member], {"storyColors": {}})
+                self.assertEqual({k: v["color"] for k, v in palette.items()}, {"礼裙": "蓝色"})
+                self.assertEqual(costume.source_garment_colors([member]), {"a": [["礼裙", "蓝色"]]})
+        member["description"] += " She must wear a green jacket."
+        draft = costume.assess_members([member], story_colors=True)
+        self.assertEqual(draft["needsReview"], ["a"])
+        with self.assertRaisesRegex(ValueError, "She must wear a green jacket"):
+            costume.resolve_assessment(draft, {}, {})
+        variant = {"assetId": "v", "name": "Morgan-宴会造型", "description": "Morgan must wear a green gown."}
+        draft = costume.assess_members([variant], story_colors=True)
+        self.assertEqual(draft["ambiguousSentences"], {"v": [variant["description"]]})
+        variant["character"] = {"parentAssetName": "Morgan"}
+        self.assertEqual(costume.assess_members([variant], story_colors=True)["category"], "dress")
+        for separator in (". ", ", ", ", while ", " and "):
+            member.update(name="Other look", character={"personName": "Renée"},
+                description="Morgan must wear grey trousers" + separator + "Renée must wear a green gown and a pink jacket.")
+            with self.subTest(separator=separator):
+                self.assertEqual(costume.assess_members([member], story_colors=True)["category"], "dress")
+                palette = costume.story_colors([member], {"storyColors": {}})
+                self.assertEqual({k: v["color"] for k, v in palette.items()}, {"礼裙": "绿色", "夹克": "粉色"})
+
+    def test_named_source_reaches_prompt_redraw_and_output_review(self):
+        c = self.studio
+        source = "Alice must wear a blue gown. Bob must wear red trousers."
+        for asset in "AB":
+            self.q.items[asset].update(name="Alice", description=source)
+        group = c.prepare()[0]
+        key = group["inputId"]
+        review = dict(c.costume(group), constraints=source, originalOutfit="双肩礼裙",
+                      designedCategory="dress", outfit="蓝色单肩礼裙", axis="肩部", before="双肩覆盖",
+                      after="单肩搭落", visibleDifference="单肩斜裁")
+        for attempt in range(2):
+            if attempt:
+                art.redraw_group(self.q, "p", key, "重画肩部")
+            with self.assertRaises(costume.CostumeMismatch):
+                self.prompt(group, dict(review, outfit="红色单肩礼裙"))
+            good = self.prompt(group, review)
+            self.assertIn("Alice must wear a blue gown", good["prompt"])
+            self.assertNotIn("Bob", good["prompt"])
+            color = "蓝色" if attempt else "红色"
+            Image.new("RGB", (32, 24), "blue" if attempt else "red").save(c.png)
+            generation = art.record_generation(self.q, "p", key, good["generationId"], c.png)
+            visible = color + "礼裙的连续裙摆"
+            visual = dict(category="dress", front=visible, side=visible, back=visible, colors={"礼裙": color},
+                          retained={}, axis="肩部", observedShape="单肩搭落", difference="露出单肩斜裁")
+            proof = c.png.with_suffix(".json")
+            write_record(proof, dict(generation, decision="approved", personId="one", observation=visible,
+                         portraitSha256=hashlib.sha256((c.folder / "faces/one.png").read_bytes()).hexdigest(),
+                         costumeObservation=visible, costumeVisual=visual))
+            if attempt:
+                self.assertTrue(art.accept_artwork(self.q, "p", key, c.png, proof, deliver_ready=False)["sha256"])
+            else:
+                with self.assertRaises(costume.CostumeMismatch):
+                    art.accept_artwork(self.q, "p", key, c.png, proof, deliver_ready=False)
+                self.assertIsNone(art.approved_image(c.folder, group["memberIds"], key))
+
