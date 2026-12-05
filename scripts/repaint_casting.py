@@ -8,11 +8,11 @@ import tempfile
 from pathlib import Path
 
 if __package__:
-    from .repaint_cleanup import casting_cache_root, legacy_casting_cache_root
+    from .repaint_cleanup import casting_cache_root, io_path, legacy_casting_cache_root
     from . import repaint_artwork as art
     from .repaint_face_library import FaceLibrary
 else:
-    from repaint_cleanup import casting_cache_root, legacy_casting_cache_root
+    from repaint_cleanup import casting_cache_root, io_path, legacy_casting_cache_root
     import repaint_artwork as art
     from repaint_face_library import FaceLibrary
 
@@ -204,6 +204,12 @@ def page_file(cache, person, version, category, number):
     return cache / "pages" / (art.digest_record([person, version, category, number]) + ".json")
 
 
+def existing_catalog(cache, legacy, person):
+    current = io_path(catalog_file(cache, person))
+    previous = io_path(legacy / "index.json")
+    return previous if not current.is_file() and previous.is_file() else current
+
+
 def options(queue, project, input_id, *, category=None, page=1, refresh=False):
     faces, snapshot, person = context(queue, project, input_id)
     bound = decisions(faces).get(person)
@@ -215,10 +221,11 @@ def options(queue, project, input_id, *, category=None, page=1, refresh=False):
         return {"personId": person, "choice": bound, "referenceImage": str(selected) if selected else None}
     lib = FaceLibrary(queue.runs_dir / "七牛素材库配置.env")
     cache_root = casting_cache_root(faces, snapshot.get("artworkScope"))
-    index = catalog_file(cache_root, person)
-    if refresh or not index.exists():
+    legacy = legacy_casting_cache_root(faces, snapshot.get("artworkScope")) / "searches" / art.digest_record(person)
+    index = existing_catalog(cache_root, legacy, person)
+    if refresh or not index.is_file():
         catalog = lib.catalog()
-        art.write_record(index, catalog)
+        art.write_record(catalog_file(cache_root, person), catalog)
     else:
         catalog = art.read_record(index)
     if (catalog["bucket"], catalog["prefix"]) != (lib.bucket, lib.prefix):
@@ -272,10 +279,8 @@ def choose(queue, project, input_id, *, key, categories, reason, catalog_id):
     if not reason.strip():
         raise ValueError("请记录基于候选原图和剧情的选角依据")
     cache_root = casting_cache_root(faces, snapshot.get("artworkScope"))
-    index = catalog_file(cache_root, person)
     legacy = legacy_casting_cache_root(faces, snapshot.get("artworkScope")) / "searches" / art.digest_record(person)
-    if not index.is_file():
-        index = legacy / "index.json"
+    index = existing_catalog(cache_root, legacy, person)
     catalog = art.read_record(index)
     if catalog_id != art.digest_record(catalog):
         raise ValueError("候选目录版本已变化，请重新查看")
@@ -288,9 +293,9 @@ def choose(queue, project, input_id, *, key, categories, reason, catalog_id):
         seen = set()
         for offset in range(0, len(keys), PAGE_SIZE):
             number = offset // PAGE_SIZE + 1
-            path = page_file(cache_root, person, catalog_id, category, number)
+            path = io_path(page_file(cache_root, person, catalog_id, category, number))
             if not path.is_file():
-                path = legacy / catalog_id / art.digest_record(category) / f"{number}.json"
+                path = io_path(legacy / catalog_id / art.digest_record(category) / f"{number}.json")
             if path.is_file() and art.read_record(path)["keys"] == keys[offset:offset + PAGE_SIZE]:
                 seen.update(keys[offset:offset + PAGE_SIZE])
         return seen

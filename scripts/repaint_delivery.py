@@ -466,6 +466,11 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
                 state.pop("notBefore", None)
                 state["verifiedVariantId"] = variant
                 write_record(pending, state)
+            if queue.legacy_start(project, run):
+                checked = verify_uploads(queue, project, run, asset_ids=[asset])
+                if checked["issues"]:
+                    raise ValueError(checked["issues"][0]["reason"])
+            if pending.exists():
                 verified.parent.mkdir(parents=True, exist_ok=True)
                 replace_record(pending, verified)
             return ack["receipt"] if fresh_response else {**ack["receipt"], "alreadyDelivered": True}
@@ -548,7 +553,7 @@ def resume_uploads(queue, project, run):
     return {"confirmed": confirmed, "issues": issues}
 
 
-def verify_uploads(queue, project, run, *, completed_only=False):
+def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None):
     problem = queue.assignment_problem(project, run)
     if problem:
         raise ValueError(json.dumps(problem, ensure_ascii=False))
@@ -560,11 +565,21 @@ def verify_uploads(queue, project, run, *, completed_only=False):
     items = task["items"]
     if not items or len({i["assetId"] for i in items}) != len(items) or task.get("total", len(items)) != len(items):
         raise ValueError("结轮清单为空、重复或不完整")
-    assets = {row["assetId"]: row for row in queue.assets(project)["items"]}
-    groups = {}
-    for key, row in assets.items():
-        if row.get("linkGroupId"):
-            groups.setdefault(row["linkGroupId"], set()).add(key)
+    scoped = asset_ids is not None
+    if scoped:
+        requested = member_ids(asset_ids)
+        if completed_only or not requested or task.get("status") not in (2, 3):
+            raise ValueError("批次核验需要当前轮次的一组代表项")
+        by_id = {item["assetId"]: item for item in items}
+        if not set(requested) <= by_id.keys():
+            raise ValueError("批次中有本轮派单以外的代表项")
+        items = [by_id[a] for a in requested]
+    else:
+        assets = {row["assetId"]: row for row in queue.assets(project)["items"]}
+        groups = {}
+        for key, row in assets.items():
+            if row.get("linkGroupId"):
+                groups.setdefault(row["linkGroupId"], set()).add(key)
     opening = folder / "input-versions.json"
     versions = read_record(opening) if opening.exists() else {}
     changes_path = folder / "post-run-links.json"
@@ -595,12 +610,18 @@ def verify_uploads(queue, project, run, *, completed_only=False):
             issues.append({"reason": "本地已有上传回执的代表项未在平台列为已交"})
         items = completed
     image_digests = {}
+    def read_asset(asset):
+        row = queue.request("/projects/{}/assets/{}".format(quote(project, safe=""), quote(asset, safe="")))
+        if row.get("assetId") != asset or "linkGroupId" not in row:
+            raise ValueError(f"无法核对成员 {asset} 的身份或分组")
+        return row
+
     for item in items:
         asset = item["assetId"]
         name = record_name(asset)
         try:
             ack = read_record(folder / "upload-acks" / name)
-            row = assets[asset]
+            row = read_asset(asset) if scoped else assets[asset]
             primary_url = (row.get("primaryImage") or {}).get("url")
             if not isinstance(primary_url, str) or not primary_url.strip():
                 raise ValueError("派单代表项缺少生效主图地址")
@@ -614,7 +635,10 @@ def verify_uploads(queue, project, run, *, completed_only=False):
             members = member_ids(item["memberIds"])
             if frozen is not None and frozen.get(asset) != members:
                 raise ValueError("代表项或成员与首次绑定的派单不一致")
-            actual = groups[group] if group else {asset}
+            if scoped:
+                actual = set(member_ids(row["linkGroupMembers"])) | {asset}
+            else:
+                actual = groups[group] if group else {asset}
             expected_live = members
             if asset in post_run:
                 change = post_run[asset]
@@ -623,12 +647,16 @@ def verify_uploads(queue, project, run, *, completed_only=False):
                     raise ValueError("结轮后关联的回读记录与清单或主图不符")
                 expected_live = change["after"]["memberIds"]
                 group = change["before"]["linkGroupId"]
-            if actual != set(expected_live):
+            if asset not in members or actual != set(expected_live) or (len(actual) > 1 and not row["linkGroupId"]):
                 raise ValueError("实际关联成员与派单不一致")
             for member in members:
                 if member == asset:
                     continue
-                picture = assets[member].get("primaryImage") or {}
+                member_row = read_asset(member) if scoped else assets[member]
+                if scoped and member in actual and (member_row["linkGroupId"] != row["linkGroupId"]
+                        or set(member_ids(member_row["linkGroupMembers"])) | {member} != actual):
+                    raise ValueError(f"同组成员 {member} 的关联与代表项不一致")
+                picture = member_row.get("primaryImage") or {}
                 url = picture.get("url")
                 if not isinstance(url, str) or not url.strip() or not picture.get("variantId"):
                     raise ValueError(f"同组成员 {member} 缺少生效主图")
@@ -643,6 +671,8 @@ def verify_uploads(queue, project, run, *, completed_only=False):
             opened = version.get("listHasLinkGroupField", "linkGroupId" in version) and "linkGroupId" in version
             if opened and group != version["linkGroupId"]:
                 raise ValueError("实际分组与开工记录不一致")
+            if scoped and not path.exists():
+                path = folder / "upload-pending" / name
             prior = read_record(path) if path.exists() else {}
             if prior and (prior["baseline"]["linkGroupId"] != group or prior["baseline"]["memberIds"] != members
                           or prior["sha256"] != ack.get("sha256") or prior["verifiedVariantId"] != item["variantId"]):
@@ -652,6 +682,9 @@ def verify_uploads(queue, project, run, *, completed_only=False):
         except (ValueError, TypeError, KeyError, OSError, requests.RequestException) as exc:
             issues.append({"assetId": asset, "reason": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)})
     total = len(items)
+    if scoped:
+        return {"projectId": project, "runId": run, "assetIds": requested, "verified": total - len(issues),
+                "issues": issues, "batchVerified": not issues}
     if completed_only:
         return {"verified": total - sum("assetId" in issue for issue in issues), "issues": issues}
     verified = total - len(issues)

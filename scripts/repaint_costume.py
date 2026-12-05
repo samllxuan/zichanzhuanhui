@@ -268,6 +268,8 @@ PURPOSE = {"正式场合": r"正式(?:出席|场合|宴会|感|着装)|正装|�
            "通勤": r"通勤|commut(?:e|ing)"}
 AMBIGUOUS = re.compile(r"可能|二选一|任选|或者|可穿|不确定|看不清|遮挡|并非|误标|换装前|先穿|换上|换下|没有穿|未穿|不穿|不能穿|禁止|而非|(?<=\w)或(?=\w)|\b(?:or|not|without|either)\b", re.I)
 OPTIONS = re.compile(r"不限(?:品类|裙裤)|(?:均可|皆可|任选|二选一)|either.+?or", re.I)
+WITHOUT_ACCESSORY = re.compile(r"\bwithout\s+(?:(?:a|an|the|any)\s+)?(?:belts?|ties|gloves?|"
+                               r"scar(?:f|ves)|necklaces?|hats?|earrings?|bags?)\b", re.I)
 OTHER_PERSON = re.compile(r"旁边|身旁|背景中|另一(?:人|位|名)|对面|橱窗|看着|手捧|手持|拿着|(?:替|帮|为)[^，。；]{1,12}(?:挑选|挑了|购买|买了|选购)|beside|mannequin", re.I)
 SELF = re.compile(r"身穿|身着|穿着|穿上|衣着|须穿|必须穿|要求穿|着装为|wear(?:s|ing)\s+", re.I)
 COLORS = re.compile(r"(粉|红|蓝|黑|白|紫|绿|黄)(?:色(?:系)?(?=[^，。；、]{0,8}(?:裙|裤|袍))|(?=裙|裤|袍))")
@@ -332,6 +334,8 @@ def assess_members(members, *, story_colors=False):
             if SELF.search(note) or AMBIGUOUS.search(note) or re.match(r"^(?:着|穿|服装|装束|搭配|粉色|黑色|白色|礼裙|阔腿裤)", note):
                 source.append(note)
         text = "。".join(source)
+        # An omitted accessory does not make the main garment's category uncertain.
+        category_evidence = WITHOUT_ACCESSORY.sub("", text) if story_colors else text
         garment = primary_category(text)
         scope_only = re.search(r"(?:只需|只要求|只限定|仅要求|仅限)[^，。；]{0,12}(?:正式|得体|通勤)|不限定?(?:服装)?品类|裙裤均可", desc)
         if scope_only and not re.search(r"须保留|必须穿|规定穿", desc):
@@ -341,7 +345,7 @@ def assess_members(members, *, story_colors=False):
         if any(slot in layers and layers[slot] != item for slot, item in pieces.items()):
             uncertain.append(m["assetId"])
         layers.update(pieces)
-        if ((AMBIGUOUS.search(text) and (garment or pieces)) or len(garment) > 1
+        if ((AMBIGUOUS.search(category_evidence) and (garment or pieces)) or len(garment) > 1
                 or (not scope_only and not garment and not pieces and (SELF.search(text) or any(clothing) or re.search(r"服饰|制服|套装|工装|盔甲|戏服|甲胄", text))
                     and not re.search(r"正装|礼服|正式|formal attire", text, re.I))):
             uncertain.append(m["assetId"])
@@ -455,25 +459,65 @@ COLOR_ALIASES = dict(red="红色", blue="蓝色", green="绿色", black="黑色"
                      grey="灰色", gray="灰色", gold="金色", silver="银色")
 GARMENT_ALIASES = {"gown": "礼裙", "dress": "礼裙", "trousers": "裤装", "pants": "裤装",
                    "skirt": "半身裙", "shirt": "衬衫", "jacket": "夹克", "coat": "外套", "robe": "长袍"}
-ENGLISH_REQUIRED = re.compile(r"\b(?:must|has to|is required to|shall)\s+wear\s+(?:an? |the )?"
-                             r"([a-z -]{1,65}?)\s+(" + "|".join(GARMENT_ALIASES) + r")\b", re.I)
+ENGLISH_REQUIRED = re.compile(r"\b(?:must|has to|is required to|shall)\s+wear\b", re.I)
+GARMENT_PHRASE = re.compile(r"\s*(?:an?\s+|the\s+)?((?:[a-z-]+\s+){1,8}?)("
+                            + "|".join(GARMENT_ALIASES) + r")\b", re.I)
+NEGATIVE_PHRASE = r"without|except|not|no|instead of"
+LIST_BOUNDARY = re.compile(r"\s*(,\s*(?:and\b|or\b)?|\b(?:and|or|with|over|under|" + NEGATIVE_PHRASE + r")\b)\s*", re.I)
+END_REQUIREMENT = re.compile(r"[.;!?。；\n]|\b(?:but|beside|"
+                             r"while|whereas|who|she|he|they|may|can|should|must|shall|optionally)\b", re.I)
+CHINESE_WEAR = re.compile(r"(?:必须|务必|剧情要求|要求|须)(?:身穿|穿着|穿|身着|保留)")
+CHINESE_GARMENTS = ("晚礼裙", "礼裙", "连衣裙", "半身裙", "裙", "夹克", "外套", "长袍", "衬衫", "西裤", "长裤")
+CHINESE_COLOR = "[" + "".join(sorted({v[0] for v in COLOR_ALIASES.values()})) + "]"
+CHINESE_COLORED_PIECE = re.compile(r"(?:一件|一条|一袭)?(" + CHINESE_COLOR
+                                   + r")色?(?:的)?(" + "|".join(CHINESE_GARMENTS) + ")")
+SHORT_COLOR = re.compile(CHINESE_COLOR + "(?=" + "|".join(CHINESE_GARMENTS) + ")")
 WARDROBE_WORDS = {**COLOR_ALIASES, **GARMENT_ALIASES}
 WARDROBE_TOKENS = re.compile(r"\b(?:" + "|".join(WARDROBE_WORDS) + r")\b", re.I)
 
 
 def wardrobe_text(text):
-    return WARDROBE_TOKENS.sub(lambda m: WARDROBE_WORDS[m[0].lower()], text)
+    text = WARDROBE_TOKENS.sub(lambda m: WARDROBE_WORDS[m[0].lower()], text)
+    return SHORT_COLOR.sub(lambda m: m[0] + "色", text)
 
 
-def english_colors(clause, entries):
+def source_color_pairs(text, entries):
     from PIL.ImageColor import colormap
     colors = set(colormap) | {entry["color"].casefold() for entry in entries.values()}
-    for match in ENGLISH_REQUIRED.finditer(clause):
-        # Stop at another article: "red belt over a blue gown" does not make the gown red.
-        modifiers = re.split(r"\b(?:with|over|under|and|on|a|an|the)\b", match[1].lower())[-1]
-        for word in modifiers.split():
-            if word in colors:
-                yield wardrobe_text(match[2]), wardrobe_text(word)
+    for required in ENGLISH_REQUIRED.finditer(text):
+        subject = re.split(r"[.;!?。；\n]", text[:required.start()])[-1]
+        if OTHER_PERSON.search(subject):
+            continue
+        body = END_REQUIREMENT.split(text[required.end():], maxsplit=1)[0]
+        parts = LIST_BOUNDARY.split(body)
+        excluded = False
+        for i in range(0, len(parts), 2):
+            before = parts[i-1].strip().lower() if i else ""
+            after = parts[i+1] if i+1 < len(parts) else ""
+            if re.fullmatch(NEGATIVE_PHRASE, before):
+                excluded = True
+            elif before.startswith(","):
+                excluded = False
+            if excluded or re.search(r"\bor\b", before + " " + after, re.I):
+                continue
+            garment = GARMENT_PHRASE.match(parts[i])
+            if garment and not re.search(r"\b(a|an|the|carry|carries|carrying|hold|holds|holding|"
+                                         r"on|in|to|beside|either|or)\b", garment[1], re.I):
+                for word in garment[1].lower().split():
+                    if word in colors:
+                        yield wardrobe_text(garment[2]), wardrobe_text(word)
+    # Retain the existing review of single Chinese colour requirements. Also
+    # bind each literal garment in coordinated shorthand such as 蓝裙和红夹克.
+    for clause in mandatory_color_clauses(text):
+        required = CHINESE_WEAR.search(clause)
+        if not required or COLOR_NEGATION.search(clause[:required.start()]):
+            continue
+        pieces = re.split(r"以及|搭配|和|与|、", clause[required.end():])
+        if len(pieces) > 1:
+            for piece in pieces:
+                garment = CHINESE_COLORED_PIECE.match(piece.strip())
+                if garment:
+                    yield garment[2], garment[1] + "色"
 
 
 def member_wardrobe_text(member):
@@ -488,15 +532,14 @@ def mandatory_color_clauses(text):
             yield clause
 
 
-def english_source_colors(members):
+def source_garment_colors(members):
     # Include the parsed evidence in the input hash. Pending approvals made before
     # this requirement was recognised must not be matched to the new assessment.
     result = {}
     for member in members:
         pairs = set()
         for text in member_wardrobe_text(member):
-            for clause in mandatory_color_clauses(text):
-                pairs.update(english_colors(clause, {}))
+            pairs.update(source_color_pairs(text, {}))
         if pairs:
             result[member["assetId"]] = [list(pair) for pair in sorted(pairs)]
     return result
@@ -520,14 +563,14 @@ def story_colors(members, review, *, keep=False):
     for member in members:
         sources.extend(member_wardrobe_text(member))
     for text in sources:
+        for garment, color in source_color_pairs(text, entries):
+            matching = [entry for label, entry in entries.items()
+                        if wardrobe_text(label.split("/")[-1]) == garment]
+            if matching and not any(wardrobe_text(entry["color"]).casefold() == color.casefold() for entry in matching):
+                raise CostumeMismatch(f"剧情明确指定{color}{garment}，本组服色登记不符")
+            if not matching:
+                entries[garment] = {"color": color, "evidence": text.strip()}
         for clause in mandatory_color_clauses(text):
-            for garment, color in english_colors(clause, entries):
-                matching = [entry for label, entry in entries.items()
-                            if wardrobe_text(label.split("/")[-1]) == garment]
-                if matching and not any(wardrobe_text(entry["color"]).casefold() == color.casefold() for entry in matching):
-                    raise CostumeMismatch(f"剧情明确指定{color}{garment}，本组服色登记不符")
-                if not matching:
-                    entries[garment] = {"color": color, "evidence": clause.strip()}
             for match in EXPLICIT_COLOR.finditer(clause):
                 if COLOR_NEGATION.search(clause[:match.start()]):
                     continue

@@ -211,10 +211,13 @@ class LookReviewTests(unittest.TestCase):
             ("She must wear a blue gown and a red jacket.", {"礼裙": "蓝色", "夹克": "红色"}),
             ("She must wear a blue gown, a red jacket and a white shirt.", {"礼裙": "蓝色", "夹克": "红色", "衬衫": "白色"}),
             ("She must wear a blue gown, not a red jacket.", {"礼裙": "蓝色"}),
+            ("She must wear a blue gown without a green shirt, and a red jacket.", {"礼裙": "蓝色", "夹克": "红色"}),
+            ("She must wear a blue gown and carry a red jacket.", {"礼裙": "蓝色"}),
+            ("The mannequin must wear a blue gown.", {}),
             ("She must wear a blue gown or a red dress.", {}),
             ("She must not wear a blue gown.", {}),
             ("She must wear a blue gown. He carries a red jacket.", {"礼裙": "蓝色"}),
-            ("她必须穿蓝裙和红夹克。", {"礼裙": "蓝色", "夹克": "红色"}),
+            ("她必须穿蓝裙和红夹克。", {"裙": "蓝色", "夹克": "红色"}),
         ):
             with self.subTest(story=story):
                 entries = palette(story)
@@ -224,8 +227,37 @@ class LookReviewTests(unittest.TestCase):
                         costume.check_story_colors(entries, "red gown with a blue jacket")
         both = palette("She must wear a blue gown and a red jacket.")
         costume.check_story_colors(both, "blue gown and red jacket")
+        costume.check_story_colors(palette("她必须穿蓝裙和红夹克。"), "蓝裙和红夹克")
         with self.assertRaises(costume.CostumeMismatch):
             costume.check_story_colors(both, "blue gown and white jacket with red belt")
         with self.assertRaises(costume.CostumeMismatch):
             costume.check_story_colors(both, "蓝色礼裙、白色夹克", observed={"礼裙": "蓝色", "夹克": "白色"})
+
+    def test_english_list_blocks_initial_and_redraw_design_and_miscoloured_output(self):
+        c = self.studio
+        for member in "AB":
+            self.q.items[member]["description"] = "She must wear a blue gown and a red jacket without a belt."
+        group = c.prepare()[0]
+        review = dict(c.costume(group), designedCategory="dress", originalOutfit="双肩礼裙加夹克",
+                      outfit="蓝色单肩礼裙搭配红色夹克")
+        wrong = dict(review, outfit="蓝色单肩礼裙搭配白色夹克")
+        with self.assertRaises(costume.CostumeMismatch):
+            self.prompt(group, wrong)
+        first = self.prompt(group, review)
+        art.redraw_group(self.q, "p", group["inputId"], "重做肩部")
+        with self.assertRaises(costume.CostumeMismatch):
+            self.prompt(group, wrong)
+        current = self.prompt(group, review)
+        self.assertNotEqual(first["generationId"], current["generationId"])
+        bound = art.record_generation(self.q, "p", group["inputId"], current["generationId"], c.png)
+        visible = "蓝色礼裙裙摆连续，白色夹克敞开"
+        visual = dict(c.jacket_visual(), category="dress", front=visible, side=visible, back=visible,
+                      colors={"礼裙":"蓝色", "夹克":"白色"})
+        evidence = dict(bound, decision="approved", personId="one", observation=visible, costumeVisual=visual,
+                        costumeObservation=visible, portraitSha256=hashlib.sha256((c.folder/"faces/one.png").read_bytes()).hexdigest())
+        path = c.png.with_suffix(".json")
+        write_record(path, evidence)
+        with self.assertRaisesRegex(costume.CostumeMismatch, "夹克"):
+            art.accept_artwork(self.q, "p", group["inputId"], c.png, path)
+        self.assertFalse(self.q.uploads)
 

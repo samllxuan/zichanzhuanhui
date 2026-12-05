@@ -8,7 +8,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
@@ -123,17 +123,21 @@ class Queue:
         if protocol_headers:
             headers.update(protocol_headers)
         if method in ("POST", "PATCH"):
-            target = re.fullmatch(r"/repaint/projects/([^/]+)/runs/([^/]+)/assets/[^/]+/candidates", path)
+            target = re.fullmatch(r"/repaint/projects/([^/]+)/runs/([^/]+)/assets/([^/]+)/candidates", path)
             project_path = re.fullmatch(r"/projects/([^/]+)(?:/asset-links)?", path)
             if target:
-                self.check_write_hold(*target.groups())
-                if self.legacy_start(*target.groups()):
-                    if not self.confirmed_start(*target.groups()):
-                        raise ValueError("旧轮须由原窗口先恢复开工回执")
-                    if verify_uploads(self, *target.groups(), completed_only=True)["issues"]:
-                        raise ValueError("旧轮已交代表项的回执与平台不符，须先对账")
-                if self.claim_protocol or self.legacy_start(*target.groups()):
-                    _, record = repaint_claim.saved(self, *target.groups())
+                project, run, asset = map(unquote, target.groups())
+                task = self.check_write_hold(project, run)
+                legacy = self.legacy_start(project, run)
+                if legacy:
+                    receipt_path = self.workdir(project, run) / "start-receipt.json"
+                    if not self.confirmed_start(project, run) or read_record(receipt_path).get("completedUploadsChecked") is not True:
+                        raise ValueError("旧轮须由原窗口先恢复开工回执并核对已交项")
+                    if task.get("status") != 3 or not any(i["assetId"] == asset and i.get("done") is False
+                                                          for i in task["items"]):
+                        raise ValueError("目标不在当前轮次的待交清单")
+                if self.claim_protocol or legacy:
+                    _, record = repaint_claim.saved(self, project, run)
                     headers.update(repaint_claim.proof(record))
             elif project_path and (kwargs.get("json") or {}).get("runId"):
                 body = kwargs["json"]
@@ -535,7 +539,7 @@ class Queue:
         if hold:
             raise ValueError(f"本轮正在等待管理员处理审批：{hold['record']}")
         if not starting:
-            self.check_start_owner(project, run)
+            return self.check_start_owner(project, run)
 
     def legacy_start(self, project, run):
         if self.environment != "prod":
@@ -551,10 +555,10 @@ class Queue:
         if self.legacy_start(project, run):
             task = self.detail(project)
             if task.get("runId") == run and task.get("status") == 2 and self.confirmed_start(project, run):
-                return  # Closed rounds can reconcile receipts; POSTs still require status 3.
+                return task  # Closed rounds can reconcile receipts; POSTs still require status 3.
             if task.get("runId") != run or not repaint_claim.legacy_owner(self, project, task):
                 raise ValueError("旧轮开工归属待核，保留原窗口")
-            return
+            return task
         if (folder / "start-intent.json").exists() and not self.confirmed_start(project, run):
             if self.claim_protocol and repaint_claim.owned(self, project, run)["status"] == 4:
                 return  # The platform still permits this owner to reconcile the manifest.
@@ -726,14 +730,16 @@ class Queue:
                     if not proof:
                         yield {"working": False, "reason": "start-owner-unconfirmed", "runId": run}
                         return
-                    if (any(i.get("done") for i in task["items"]) or task.get("done")
-                            or next((folder / "upload-acks").glob("*.json"), None)):
-                        checked = verify_uploads(self, project, run, completed_only=True)
-                        if checked["issues"]:
-                            yield {"working": False, "reason": "reconcile-completed-uploads", **checked}
-                            return
+                    if receipt_path.is_file():
+                        previous = read_record(receipt_path)
+                        if previous.get("completedUploadsChecked"):
+                            write_record(receipt_path, {**previous, "completedUploadsChecked": False})
+                    checked = verify_uploads(self, project, run, completed_only=True)
+                    if checked["issues"]:
+                        yield {"working": False, "reason": "reconcile-completed-uploads", **checked}
+                        return
                     write_record(receipt_path, {**identity, **proof, "status": 3, "source": "legacy-owner-readback",
-                                                "ownershipConfirmed": True})
+                                                "ownershipConfirmed": True, "completedUploadsChecked": True})
                     marker.touch(exist_ok=True)
                 elif self.claim_protocol and repaint_claim.saved(self, project, run)[1].get("claimToken"):
                     ownership = repaint_claim.owned(self, project, run)
@@ -984,6 +990,8 @@ def main():
         if name == "resume-uploads":
             command.add_argument("--review-ticket")
             command.add_argument("--pending-only", action="store_true", help="仅核对和续传已经登记的未决上传")
+        else:
+            command.add_argument("--asset", action="append", help="只核对指定代表项和全部关联成员，可重复")
     send = commands.add_parser("deliver")
     for field in ("project", "run", "asset"):
         send.add_argument(field)
@@ -1194,7 +1202,7 @@ def main():
             if delivery is not None:
                 result["delivery"] = delivery
     elif args.cmd == "verify-uploads":
-        result = verify_uploads(queue, args.project, args.run)
+        result = verify_uploads(queue, args.project, args.run, asset_ids=args.asset)
     elif args.cmd == "notify-review":
         result = {"reviewNotice":notify_review(ticket,args.project,args.asset,args.variant)}
     elif args.cmd == "assets":

@@ -114,6 +114,12 @@ class CastingTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, repaint_cleanup.io_path(page).parents[5])
         snapshot = {"artworkScope": run, "members": [{"assetId": "A"}]}
         with patch.object(art.casting, "context", return_value=(faces, snapshot, person)):
+            self.assertEqual(art.casting.options(self.q, project, "input")["catalogId"], version)
+            self.net.assert_not_called()
+            art.write_record(page, {"keys": []})
+            with self.assertRaisesRegex(ValueError, "候选页"):
+                art.casting.choose(self.q, project, "input", key=self.key, categories=[], reason="核对旧页", catalog_id=version)
+            art.write_record(page, {"keys": [self.key]})
             choice = art.casting.choose(self.q, project, "input", key=self.key, categories=[],
                                         reason="按已看过的旧页续选", catalog_id=version)
             self.assertEqual(choice["sourceSha256"], hashlib.sha256(self.original).hexdigest())

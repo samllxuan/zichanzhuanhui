@@ -416,7 +416,7 @@ def group_snapshot(queue, project, ids, brief, *, retry_reads=False, plan=None):
         if plan.get("lookReviewVersion") == 2 and version == 2:
             snapshot["lookReviewVersion"] = 2
             ensemble.subject(members)
-            colors = costume.english_source_colors(members)
+            colors = costume.source_garment_colors(members)
             if colors:
                 snapshot["sourceGarmentColors"] = colors
         else:
