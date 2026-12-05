@@ -309,7 +309,7 @@ def dispatch_groups(plan, project, environment, task):
 def prepared_dispatch(queue, project, task, *, validate=None):
     run = task["runId"]
     archive = queue.workdir(project, run) / "pre-dispatch-links.json"
-    folder = queue.workdir(project).parent / "pre-dispatch"
+    folder = getattr(queue, "batch_preparation", None) or queue.workdir(project).parent / "pre-dispatch"
     latest = folder / "latest.json"
     registered = folder / "plan.json"
     if not archive.exists() and not latest.exists() and not registered.exists():

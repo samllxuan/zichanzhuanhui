@@ -119,7 +119,7 @@ def content_type(data):
     raise ValueError("回传文件须为 PNG、JPEG、WebP 或 GIF")
 
 
-def media_digest(url, *, max_bytes=MAX_BYTES):
+def media_digest(url, *, max_bytes=MAX_BYTES, output=None):
     # Fetch original bytes without the platform credentials or implicit netrc auth.
     with requests.Session() as media:
         media.trust_env = False
@@ -141,8 +141,22 @@ def media_digest(url, *, max_bytes=MAX_BYTES):
                     if max_bytes is not None and total > max_bytes:
                         raise ValueError("平台主图超出成图大小范围")
                     digest.update(block)
+                    if output is not None:
+                        output.write(block)
                 return digest.hexdigest()
     raise ValueError("主图重定向次数过多")
+
+
+def primary_digest(image):
+    urls = list(dict.fromkeys(url for url in (image.get("bucketUrl"), image.get("url")) if url))
+    if not urls:
+        raise ValueError("平台未返回生效主图地址")
+    for url in urls:
+        try:
+            return media_digest(url)
+        except (ValueError, requests.RequestException):
+            if url == urls[-1]:
+                raise
 
 
 def member_ids(rows):
@@ -648,7 +662,7 @@ def read_ack(path):
 
 
 def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None, cleanup=True, persist=True,
-                   ignore_pending=False):
+                   ignore_pending=False, batch=None, batch_id=None):
     problem = queue.assignment_problem(project, run)
     if problem:
         raise ValueError(json.dumps(problem, ensure_ascii=False))
@@ -660,6 +674,17 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None,
     items = task["items"]
     if not items or len({i["assetId"] for i in items}) != len(items) or task.get("total", len(items)) != len(items):
         raise ValueError("结轮清单为空、重复或不完整")
+    selected = {}
+    receipts = {}
+    if batch is not None:
+        if (batch["projectId"], batch["runId"]) != (project, run) or not re.fullmatch("[0-9a-f]{64}", batch_id or ""):
+            raise ValueError("复审核验范围不符")
+        selected = {g["assetId"]: g for g in batch["groups"]}
+        items = [i for i in items if i["assetId"] in selected]
+        if not items or len(items) != len(batch["groups"]):
+            raise ValueError("本轮已缺少复审批次中的代表项")
+    if selected and (asset_ids is not None or completed_only):
+        raise ValueError("移交批次须核验整份清单")
     scoped = asset_ids is not None
     if scoped:
         requested = member_ids(asset_ids)
@@ -703,8 +728,10 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None,
             issues.append({"reason": "平台已交数量与逐项状态不一致"})
     expected_acks = {record_name(i["assetId"]) for i in items if i.get("done") is True}
     acks = folder / "upload-acks"
-    local_acks = ({record_name(a) for a in requested if (acks / record_name(a)).is_file()} if scoped
-                  else {p.name for p in acks.glob("*.json")})
+    if scoped or selected:
+        local_acks = {record_name(i["assetId"]) for i in items if (acks / record_name(i["assetId"])).is_file()}
+    else:
+        local_acks = {p.name for p in acks.glob("*.json")}
     for name in sorted(local_acks - expected_acks):
         try:
             ack = read_record(acks / name)
@@ -720,6 +747,13 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None,
         items = [i for i in items if i.get("done") is True]
     image_digests = {}
     verified_outputs = {}
+    correction_files = list((folder / "post-close-corrections").glob("*.json")) if task.get("status") == 2 else []
+    corrected = {}
+    for correction_file in correction_files:
+        change = read_record(correction_file)
+        if (change.get("stage") == "verified" and change.get("runId") == run and change.get("projectId") == project
+                and change.get("sha256") == correction_file.stem):
+            corrected[(change.get("assetId"), change.get("variantId"))] = change
     def read_asset(asset):
         row = queue.request("/projects/{}/assets/{}".format(quote(project, safe=""), quote(asset, safe="")))
         if row.get("assetId") != asset or "linkGroupId" not in row:
@@ -735,14 +769,40 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None,
             primary_url = (row.get("primaryImage") or {}).get("url")
             if not isinstance(primary_url, str) or not primary_url.strip():
                 raise ValueError("派单代表项缺少生效主图地址")
-            if (item.get("done") is not True or ack.get("assetId") != asset
-                    or not check_receipt(ack["receipt"], asset, run)
-                    or not (ack["receipt"]["variantId"] == item.get("variantId") == item.get("currentVariantId")
-                            == (row.get("primaryImage") or {}).get("variantId"))):
+            original_version = ack["receipt"]["variantId"]
+            live_version = row["primaryImage"].get("variantId")
+            correction = corrected.get((asset, live_version))
+            if correction is None and any(target == asset for target, _ in corrected):
+                raise ValueError("生效主图已偏离结轮修图回执")
+            if correction and not selected:
+                if (correction.get("previous") != {"variantId": original_version, "sha256": ack["sha256"]}
+                        or correction.get("memberIds") != member_ids(item["memberIds"]) or correction["memberIds"] != [asset]
+                        or item.get("variantId") not in (original_version, live_version)
+                        or item.get("currentVariantId") not in (original_version, live_version)
+                        or primary_digest(row["primaryImage"]) != correction["sha256"]):
+                    raise ValueError("结轮修正版与原回执、成员或生效主图不一致")
+            elif not (original_version == item.get("variantId") == item.get("currentVariantId") == live_version):
+                raise ValueError("回执与生效主图不一致")
+            if item.get("done") is not True or ack.get("assetId") != asset or not check_receipt(ack["receipt"], asset, run):
                 raise ValueError("回执与生效主图不一致")
             path = folder / "upload-verified" / name
             group = row["linkGroupId"]
             members = member_ids(item["memberIds"])
+            if selected:
+                batch_item = selected[asset]
+                if ack.get("sha256") != batch_item["sha256"] or member_ids(batch_item["memberIds"]) != members:
+                    raise ValueError("回执摘要或成员与复审批次不一致")
+                member_versions = {}
+                for mid in members:
+                    image = assets[mid].get("primaryImage") or {}
+                    url = image.get("url")
+                    if not url or not image.get("variantId"):
+                        raise ValueError(f"成员 {mid} 缺少生效主图")
+                    if url not in image_digests:
+                        image_digests[url] = media_digest(url)
+                    if image_digests[url] != batch_item["sha256"]:
+                        raise ValueError(f"成员 {mid} 主图与复审 PNG 摘要不一致")
+                    member_versions[mid] = image["variantId"]
             if frozen is not None and frozen.get(asset) != members:
                 raise ValueError("代表项或成员与首次绑定的派单不一致")
             if scoped:
@@ -792,11 +852,14 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None,
                 except ValueError as exc:
                     raise repaint_approval.UploadJournalError("本项上传核验记录损坏") from exc
             if prior and (prior["baseline"]["linkGroupId"] != group or prior["baseline"]["memberIds"] != members
-                          or prior["sha256"] != ack.get("sha256") or prior["verifiedVariantId"] != item["variantId"]):
+                          or prior["sha256"] != ack.get("sha256") or prior["verifiedVariantId"] != original_version):
                 raise ValueError("实际分组、成图摘要或回执与上传记录不一致")
             if not prior.get("capturedBeforeUpload") and not (opened and asset in inputs_by_id):
                 raise ValueError("缺少上传前的分组或成员记录")
-            verified_outputs[asset] = {"variantId": item["variantId"], "sha256": ack["sha256"]}
+            if selected:
+                receipts[asset] = {"variantId": item["variantId"], "sha256": ack["sha256"],
+                                   "memberVariants": member_versions}
+            verified_outputs[asset] = {"variantId": live_version, "sha256": correction["sha256"] if correction else ack["sha256"]}
         except repaint_approval.UploadJournalError:
             issues.append({"assetId": asset, "stage": "local-dispatch-hold", "reason": "unreadable-upload-journal"})
         except (ValueError, TypeError, KeyError, OSError, requests.RequestException) as exc:
@@ -804,24 +867,35 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None,
     total = len(items)
     failed = {issue.get("assetId") for issue in issues}
     verified = sum(i["assetId"] not in failed for i in items)
+    if selected:
+        member_count = sum(len(row["memberVariants"]) for row in receipts.values())
+        result = {"projectId": project, "runId": run, "total": total, "verified": verified, "issues": issues,
+                  "batchId": batch_id, "complete": not issues and member_count == batch["memberCount"],
+                  "verifiedMembers": member_count, "receipts": receipts}
+        if persist:
+            write_record(folder / "batch-reviews" / (batch_id + ".verification.json"), result)
+        return result
     if scoped and not completed_only:
         return {"projectId": project, "runId": run, "assetIds": requested, "verified": verified,
                 "issues": issues, "batchVerified": not issues}
     if completed_only:
         return {"verified": verified, "issues": issues}
-    if inputs_by_id.keys() - representatives:
+    withdrawn = getattr(queue, "withdrawn_items", set())
+    if inputs_by_id.keys() - representatives - withdrawn:
         issues.append({"reason": "平台结轮清单遗漏开工取材的代表项"})
     if frozen is not None:
-        for asset in sorted(frozen.keys() - {i["assetId"] for i in items}):
+        for asset in sorted(frozen.keys() - {i["assetId"] for i in items} - withdrawn):
             issues.append({"assetId": asset, "reason": "结轮清单遗漏首次绑定的代表项"})
     complete = (not issues and detail.get("repaintStatus") == task.get("status") == 2
                 and task.get("done", total) == total and not next((folder / "upload-pending").glob("*.json"), None))
     result = {"projectId": project, "runId": run, "complete": complete, "total": total,
               "verified": verified, "issues": issues}
+    if withdrawn:
+        result["withdrawnItems"] = sorted(withdrawn)
     if complete:
         result.update(environment=queue.environment, verifiedOutputs=verified_outputs)
     if persist:
-        write_record(folder / "upload-verification.json", result)
+        write_record(folder / ("post-close-verification.json" if correction_files else "upload-verification.json"), result)
     if complete and cleanup:
         try:
             cleaned = clean_run(queue, queue.runs_dir.resolve() / project / "auto" / run, apply=True)

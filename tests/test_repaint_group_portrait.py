@@ -100,6 +100,31 @@ class GroupPortraitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "群像须按组"):
             art.check_artwork_upload(self.c.q, "p", {"runId":"r"}, item, self.c.png, "0" * 64)
 
+    def test_market_checks_require_garment_evidence_and_registered_faces(self):
+        market = dict(targetCountry="KR", era="近代", storyRole="接礼的仆从", casting="长幼有别的侍者",
+                      hairMakeup="低髻，侧分短发", wardrobeBasis="便于迎客接礼", knownPeople=["one"],
+                      keepReasons={"围裙": {"source": "frame", "reference": "接礼镜头", "reason": "辨认当值职员"}})
+        rule = {"category": "free", "mustKeep": ["围裙"]}
+        brief = {"targetCountry": "KR"}
+        with self.assertRaisesRegex(ValueError, "原帧"):
+            group.market_design(brief, {"marketLook": market}, rule)
+        market["keepReasons"]["围裙"]["source"] = "story"
+        self.assertEqual(group.market_design(brief, {"marketLook": market}, rule), market)
+        with self.assertRaisesRegex(ValueError, "目标国家"):
+            group.market_design({"targetCountry": "US"}, {"marketLook": market}, rule)
+        portraits = art.casting.ensemble_portraits(self.c.folder / "faces", self.team, ["one"])
+        digest = portraits["one"]["sha256"]
+        self.assertIn(portraits["one"]["file"], group.market_direction(market, portraits))
+        visual = {"targetCountry": "KR", "matchesDesign": True, "casting": "领队和年轻的侍者", "hairMakeup": "低髻",
+                  "wardrobe": "半身围裙", "knownFaces": {"one": {"sha256": "wrong", "observation": "领队眉弓一致"}}}
+        with self.assertRaisesRegex(ValueError, "正脸"):
+            group.check_market_image({"groupVisual": {"marketLook": visual}}, market, portraits)
+        visual["knownFaces"]["one"]["sha256"] = digest
+        group.check_market_image({"groupVisual": {"marketLook": visual}}, market, portraits)
+        visual["matchesDesign"] = False
+        with self.assertRaises(art.costume.CostumeMismatch):
+            group.check_market_image({"groupVisual": {"marketLook": visual}}, market, portraits)
+
     def test_mixed_costumes_share_one_view(self):
         r = self.c.costume(self.team)
         entries = {"领队": {"category": "dress", "outfit": "单肩礼裙"}, "队员": {"category":"trousers", "outfit":"短夹克配阔腿裤"}}

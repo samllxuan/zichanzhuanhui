@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import io
 from functools import wraps
+import re
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -71,6 +72,10 @@ class FaceLibrary:
         if not all(config.get(key) for key in fields):
             raise ValueError("本环境七牛素材库配置不完整")
         self.ak, self.secret, self.bucket, self.prefix, self.domain = (config[k] for k in fields)
+        region = config.get("QINIU_REGION", "")
+        if region and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", region):
+            raise ValueError("QINIU_REGION 须填写七牛存储区域 ID")
+        self.list_host = f"rsf-{region}.qiniuapi.com" if region else "rsf.qiniuapi.com"
         self.domain = self.domain.rstrip("/")
         parts = urlsplit(self.domain)
         if (parts.scheme != "https" or not parts.hostname or parts.username is not None or
@@ -83,7 +88,7 @@ class FaceLibrary:
 
     @retry_read
     def catalog(self):
-        host = "rsf.qiniuapi.com"
+        host = self.list_host
         mime = "application/x-www-form-urlencoded"
         params = {"bucket": self.bucket, "prefix": self.prefix, "limit": 1000}
         objects = {}

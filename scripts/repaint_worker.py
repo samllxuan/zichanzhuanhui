@@ -264,6 +264,21 @@ def original_message(rpc, record):
     return source + "\n\n上述用户回复所引用的提议原文：\n" + "\n".join(text)
 
 
+def transferred_authorization(rpc, batch):
+    pointer = {"authorizationThreadId": batch["threadId"], "authorizationTurnId": batch["turnId"],
+               "authorizationUserItemId": batch["userMessageId"]}
+    result = {"projectId": batch["projectId"], "seedRunId": batch["runId"], "batchReviewSource": batch}
+    try:
+        result["sourceText"] = original_message(rpc, pointer)
+    except RuntimeError as exc:
+        if "thread/items/read" not in str(exc) or "not supported" not in str(exc):
+            raise
+        # Desktop-managed stores can expose this item only through the native read_thread tool.
+        result["desktopReadRequired"] = True
+        result["instruction"] = "用桌面 read_thread 按 batchReviewSource 核对指定的用户消息原文。"
+    return result
+
+
 def open_worker(rpc, root, project_id, owner, *, bind_new=None):
     options = {"cwd": str(root), "model": MODEL, "approvalsReviewer": REVIEWER,
                "config": {"model_reasoning_effort": "high"}}
@@ -313,7 +328,9 @@ def owners_for(assignment):
     return owner
 
 
-def dispatch_message(assignment, record, task, rules, source, pending_plan=None, *, readable_text_review=False):
+def dispatch_message(assignment, record, task, rules, source, pending_plan=None, *, claim_protocol=False, look_version=1,
+                     group_market_review=False, individual_market_review=False, scene_scoped_costume=False,
+                     readable_text_review=False):
     project, seed = assignment.project, assignment.seed
     run = task["runId"]
     name = record.get("projectName") or project
@@ -343,11 +360,37 @@ def dispatch_message(assignment, record, task, rules, source, pending_plan=None,
         parts.append("本轮启用 readableTextReview。道具与场景的初稿和重绘按原始 textTargetLanguage 翻译所有剧情文字，"
                      "按 schedule.md「道具与场景的可读文字」用 --text-review 出提示词并登记生成编号。"
                      "放大最终 PNG，逐处抄录核对后用 --text-review 验收，文字不符则重绘。")
+    if individual_market_review:
+        parts.append("本轮启用 individualMarketReview。按 schedule.md「单人角色的目标市场造型」，首次选脸、每套的初稿和重绘、"
+                     "实际 PNG 验收均核对派单目标国家和本场年代。核对服饰品类、必留衣件与剧情用途，同人换装沿用已验收正脸。")
+    if scene_scoped_costume:
+        parts.append("按原始派单的 sceneScopedCostume，仅用本场 outfit 描述要画的衣件、配饰与结构。"
+                     "从原帧改款时，visibleDifference 摘录本次 outfit 中可见的改款细节。"
+                     "原帧对照、其他场次与退回记录仅供核查。换装参考图只用于定脸，逐视图检查衣件。")
+    if group_market_review:
+        parts.append("本轮启用 groupMarketReview。按 schedule.md「群像的目标市场造型」处理标记的 auto 群像。"
+                     "初稿与重绘按目标市场同年代设计选角、妆发和穿搭，逐项说明必留依据；"
+                     "附已定脸参考，验收实际 PNG 的选角、妆发、服装及同人连续性。")
+    if look_version == 2:
+        parts.append("核实全剧单人角色与跨集别名后，先用 group-inputs 查看 confirmedFaceSources。"
+                     "先用本剧平台已确认的同人主图定脸，按 group-prompt 返回的实际参考图制作。"
+                     "验收时打开参考图与新 PNG 对照并填写 sourceSha256、personId 和可见的一致点。")
+        parts.append("按本轮 lookReviewVersion=2 制图并验收。初稿和重绘都按组核对剧情限定的服饰品类、"
+                     "衣件必留色和可调整配色。群像从原帧、邻镜或剧情核对同框人数，能确定时在服饰预检登记 "
+                     "expectedPeopleCount 与 peopleCountEvidence。打开本稿 PNG 数人，每人只出现一次，"
+                     "以 groupVisual.peopleCount 记录实数。不符自行重绘，验收后按派单回传并核对各成员主图。")
     if pending_plan:
         parts.insert(3, f'继续本窗口未完成的改组。核对原始授权与 assigned-task 后执行 '
                      f'{cli} --assigned-run {seed} prepare-links {project} "{pending_plan}" --repaint。'
                      '用已存方案对账，平台当前返回的轮次仅供比对。收到 verified=true 后，'
                      '按返回的 dispatch.runId 继续开工、制图、回传及回读。')
+    if claim_protocol and task["status"] in (1, 4):
+        if run == seed:
+            parts.insert(3, f"核对授权后，首个正式服操作是 {cli} --assigned-run {seed} claim {project} {seed}。"
+                            "凭原请求号恢复断线领取，确认 owned=true、status=4 后才取原帧并开始归组。")
+        else:
+            parts.insert(3, "本轮已经领取并发生改组。用原始派单及本机领取凭证核对生效轮次；"
+                            "未决改组先按已有方案对账。确认关联清单后持证开工。")
     if rules:
         parts.append("本项目适用的专项要求\n" + "\n".join(rule["instruction"] for rule in rules))
     if task["status"] == 3:
@@ -363,7 +406,7 @@ def dispatch_message(assignment, record, task, rules, source, pending_plan=None,
 def checked_resume_plan(queue, assignment, task, original, confirmed, bound_owner):
     pending = platform.artwork.unfinished_regroup(queue, assignment.project)
     if pending is None:
-        assignment.check_task(task, original)
+        assignment.check_task(task, original, claim_protocol=queue.claim_protocol)
         return None
 
     project, seed = assignment.project, assignment.seed
@@ -382,7 +425,10 @@ def checked_resume_plan(queue, assignment, task, original, confirmed, bound_owne
         raise ValueError("未决改组方案与派单快照不一致")
     if task["runId"] != confirmed:
         # Only the original prepare-links command can reconcile the POST receipt.
-        repaint_pending.check_pending_successor(task, pending, groups)
+        if pending.get("detach") and queue.claim_protocol:
+            repaint_pending.check_detached_successor(task, pending["detach"])
+        else:
+            repaint_pending.check_pending_successor(task, pending, groups)
     else:
         repaint_pending.dispatch_items(task)
     assignment.check_members(task, original)
@@ -393,8 +439,9 @@ def checked_resume_plan(queue, assignment, task, original, confirmed, bound_owne
 
 def desktop_resume(assignment, record, owner, last, effective, text):
     """Offer the validated dispatch to the existing writer. The scheduler owns the desktop tool."""
-    if (not owner or (record.get("threadId"), record.get("workerTransport"), record.get("hostId"))
-            != (owner, ROUTE, "local") or len(last) != 1
+    if (not owner or (record.get("threadId"), record.get("hostId")) != (owner, "local")
+            or not (record.get("workerTransport") == ROUTE or platform.repaint_handoff.transfer_info(record))
+            or len(last) != 1
             or last[0].get("status") not in ("interrupted", "failed", "completed")):
         raise ValueError("原窗口绑定或上一轮状态不足以接续")
     review = platform.repaint_approval.window_review(owner)
@@ -463,7 +510,8 @@ def accept_desktop_resume(assignment, key, *, sessions=None, queue=None):
     path = assignment.folder / "worker-turn.json"
     state = platform.read_record(path)
     owner = record["threadId"]
-    if (record.get("workerTransport") != ROUTE or record.get("slotReserved") is not True
+    if (not (record.get("workerTransport") == ROUTE or platform.repaint_handoff.transfer_info(record))
+            or record.get("slotReserved") is not True
             or record.get("hostId") != "local" or not record.get("reservationId")
             or record.get("hold")
             or (state.get("threadId"), state.get("projectId"), state.get("runId"), state.get("resumeKey"),
@@ -507,11 +555,44 @@ def run_worker(queue, assignment, root, rpc):
     project, seed, folder = assignment.project, assignment.seed, assignment.folder
     path = folder / "dispatch.json"
     record = platform.read_record(path)
+    transfer = platform.repaint_handoff.transfer_info(record)
+    if transfer:
+        if os.environ.get("CODEX_THREAD_ID") != record["schedulerThreadId"]:
+            raise ValueError("仅本轮登记调度窗口可路由交接批次")
+        batch = platform.repaint_handoff.load_batch(folder, record)
+        task = queue.detail(project)
+        platform.repaint_handoff.validate_groups(batch, task, folder)
+        route = {"threadId": transfer["to"], "hostId": "local", "batchId": transfer["batchId"],
+                 "projectId": project, "runId": seed}
+        hold = platform.repaint_approval.admin_hold(folder, "prod", project, seed)
+        if hold:
+            return {**route, "status": hold["reason"]}
+        refusal = platform.repaint_handoff.command_refusal(folder, record)
+        if refusal and task.get("status") != 2:
+            return {**route, "status": "awaiting-admin-review", "batchReview": refusal}
+        if (record.get("hold") or platform.artwork.drawing_paused(queue, project)
+                or (folder / "scope.json").exists() and platform.read_record(folder / "scope.json").get("hold")):
+            return {**route, "status": "project-paused"}
+        if record.get("slotReserved") is not True or not record.get("reservationId"):
+            raise ValueError("需要当前调度窗口对本轮的有效预留")
+        cli = rf".\.venv\Scripts\python.exe -X utf8 -B scripts\repaint_queue.py --env prod --assigned-run {seed}"
+        images = " ".join(f"--image {g['assetId']}={g['sha256']}" for g in batch["groups"])
+        last = rpc.call("thread/turns/list", {"threadId": transfer["to"], "limit": 1, "sortDirection": "desc"})["data"]
+        if any(turn["status"] == "inProgress" for turn in last):
+            return {**route, "status": "active"}
+        prompt = (f"接续本轮复审批次 {transfer['batchId']}。先用 assigned-task {project} {seed} "
+                  "读取本轮 projectInstructions，包括交付后的收尾要求。核验正式复审决定和范围。"
+                  f"核实本轮独立验收归档，状态 1 时执行 {cli} start {project} {seed} --no-deliver。"
+                  f"通过系统审批执行 {cli} deliver-groups {project} {seed} {images}。"
+                  f"回读 {cli} verify-uploads {project} {seed}，逐成员核对实际主图与回执。")
+        return {**route, **desktop_resume(assignment, record, transfer["to"], last, seed, prompt)}
     if (not os.environ.get("CODEX_THREAD_ID") or record.get("schedulerThreadId") != os.environ["CODEX_THREAD_ID"]
             or record.get("slotReserved") is not True or not record.get("reservationId")
             or record.get("hold")):
         raise ValueError("需要当前调度窗口对本轮的有效预留")
     owner = owners_for(assignment)
+    captured = platform.read_record(folder / "dispatch-inputs.json")
+    queue.claim_protocol = captured.get("claimBeforeGrouping") is True
     confirmed = assignment.current_run()
     detail = queue.request("/projects/" + project)
     task = detail.get("repaintTask") or {}
@@ -544,7 +625,6 @@ def run_worker(queue, assignment, root, rpc):
         operation_completed(rpc, owner, previous, decisions, observe_denial=observe_denial)
     if owner and platform.repaint_approval.window_review(owner).get("reviewer") == "user":
         raise ValueError("该窗口已有人工审核设置，保留该设置")
-    captured = platform.read_record(folder / "dispatch-inputs.json")
     seed_task = captured.get("task") or {}
     if ((captured.get("environment"), captured.get("projectId"), captured.get("runId")) != ("prod", project, seed)
             or (seed_task.get("runId"), seed_task.get("status"), seed_task.get("done")) != (seed, 1, 0)):
@@ -563,7 +643,18 @@ def run_worker(queue, assignment, root, rpc):
     source = original_message(rpc, record)
     context = platform.dispatch_context(assignment.runs, "prod", project, seed, task["runId"])
     text = dispatch_message(assignment, record, task, context["projectInstructions"], source, pending_plan,
+                            claim_protocol=queue.claim_protocol, look_version=captured.get("lookReviewVersion", 1),
+                            group_market_review=captured.get("groupMarketReview") is True,
+                            individual_market_review=captured.get("individualMarketReview") is True,
+                            scene_scoped_costume=captured.get("sceneScopedCostume") is True,
                             readable_text_review=captured.get("readableTextReview") is True)
+    if record.get("continuityReviewPending"):
+        held = {item["assetId"] for item in work_plan.get("heldUploads", [])}
+        continuity = queue.continuity_work(project, task, record, held)
+        if continuity:
+            text += ("\n跨集定脸复核清单 " + json.dumps(continuity, ensure_ascii=False) +
+                     "。continuityRedraw 是本轮可继续修正的未交项，原窗口自行对照已确认主图、重绘、验收并回传。"
+                     "continuityAfterDelivery 已交付，留作结轮修图。身份错标项按各自证据复查。")
     if work_plan.get("heldUploads"):
         text += ("\n按逐项记录处理本轮暂缓原因，独立代表项按原授权申请正常命令审批。"
                  "保留原拒绝决定，上传结果不明先核对回执和全部成员主图。\n" +
@@ -627,7 +718,10 @@ def main():
         raise ValueError("缺少本轮调度预留")
     if args.read_authorization:
         record = assignment.check_owner()
+        batch = platform.repaint_handoff.batch_review_source(assignment.folder, record)
         with connect(platform.ROOT) as rpc:
+            if batch:
+                return transferred_authorization(rpc, batch)
             return {"projectId": args.project, "seedRunId": args.seed, "sourceText": original_message(rpc, record)}
     with (assignment.folder.parent / "worker-turn.lock").open("a+b") as lease:
         try:

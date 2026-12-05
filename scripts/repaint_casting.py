@@ -25,6 +25,148 @@ def human(snapshot):
                for m in snapshot["members"])
 
 
+def confirmed_face_path(faces, person):
+    return faces / "confirmed-faces" / (art.digest_record(person) + ".json")
+
+
+def ensemble_portraits(faces, snapshot, people):
+    """Resolve the project's registered faces for named people actually in this shot."""
+    if not people:
+        return {}
+    cast = art.read_record(faces / "cast.json")
+    if (cast.get("environment"), cast.get("projectId")) != (snapshot["environment"], snapshot["projectId"]):
+        raise ValueError("群像定脸的人物表与本项目不一致")
+    choices = decisions(faces)
+    result = {}
+    for person in people:
+        fixed = confirmed_face_path(faces, person)
+        if fixed.is_file():
+            ref = art.read_record(fixed)
+            if ref.get("personId") != person or cast["assetPersonIds"].get(ref.get("assetId")) != person:
+                raise ValueError(f"{person} 的已定参考与本剧人物表不符")
+            _, file = confirmed_reference(faces, [ref], ref["assetId"], pin=False)
+        else:
+            name = (cast.get("portraits") or {}).get(person)
+            if not name or Path(name).is_absolute():
+                raise ValueError(f"请先登记本剧 {person} 已验收的正脸")
+            file = (faces / name).resolve()
+            if not file.is_relative_to(faces.resolve()) or not file.is_file():
+                raise ValueError(f"{person} 的已定脸文件缺失或超出本项目")
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        choice = choices.get(person)
+        if not fixed.is_file() and choice and choice.get("portraitSha256") != digest:
+            raise ValueError(f"{person} 的定脸与首套验收记录不一致")
+        result[person] = {"file": str(file), "sha256": digest}
+    return result
+
+
+def confirmed_sources(queue, project, snapshot, task, faces, *, rows=None):
+    """Find already approved faces outside the active manifest, including aliases."""
+    if snapshot.get("lookReviewVersion") != 2 or not task.get("runId"):
+        return []
+    cast = art.read_record(faces / "cast.json")
+    if (cast.get("environment"), cast.get("projectId")) != (queue.environment, project):
+        raise ValueError("人物表与当前项目不符")
+    mapping = cast["assetPersonIds"]
+    people = {mapping.get(m["assetId"]) for m in snapshot["members"]}
+    if len(people) != 1 or not all(people):
+        raise ValueError("先在全剧人物表核对本组成员及别名")
+    person = people.pop()
+    in_run = {a for i in task["items"] for a in art.member_ids(i["memberIds"])}
+    path = confirmed_face_path(faces, person)
+    fixed = art.read_record(path) if path.is_file() else None
+    if fixed and (fixed["personId"] != person or mapping.get(fixed["assetId"]) != person):
+        raise ValueError("已定脸的资产与本剧人物表不一致，请核对人物归属")
+    if fixed and fixed["assetId"] in in_run:
+        return [fixed]
+    refs, unmapped = [], []
+    if rows is None:
+        rows = queue.assets(project, categories=("character",))["items"]
+    for row in rows:
+        primary = row.get("primaryImage") or {}
+        if (row["assetId"] in in_run or row.get("repaintState") != "confirmed" or not human({"members": [row]})
+                or art.ensemble.applies([row]) or not primary.get("variantId")
+                or primary["variantId"] == (row.get("sourceImage") or {}).get("variantId")):
+            continue
+        owner = mapping.get(row["assetId"])
+        if not owner:
+            unmapped.append(row["assetId"])
+        elif owner == person:
+            refs.append({"assetId": row["assetId"], "variantId": primary["variantId"], "personId": person,
+                         "episodeNumber": row.get("episodeNumber"), "url": primary.get("bucketUrl") or primary.get("url")})
+    if fixed:
+        if not any((r["assetId"], r["variantId"]) == (fixed["assetId"], fixed["variantId"]) for r in refs):
+            raise ValueError("已定参考脸的来源主图发生变化，请核对原版本与现版本的人物一致性")
+        return [fixed]
+    if unmapped:
+        raise ValueError("请执行窗口先用全剧角色清单、剧情和原帧补齐已确认角色的人物归属：" + "、".join(sorted(unmapped)))
+    return sorted(refs, key=lambda r: (int(r["episodeNumber"]) if str(r["episodeNumber"]).isdecimal() else float("inf"), r["assetId"]))[:1]
+
+
+def confirmed_reference(faces, refs, selected, *, variant=None, crop=None, pin=True):
+    if selected is None and len(refs) == 1:
+        selected = refs[0]["assetId"]
+    source = next((r for r in refs if r["assetId"] == selected), None)
+    if not source:
+        raise ValueError("同一人物必须沿用本剧已定参考脸。允许的来源资产：" +
+                         "、".join(r["assetId"] for r in refs))
+    if variant is not None and source["variantId"] != variant:
+        raise ValueError("已确认的来源主图版本已变化")
+    if source.get("sourceSha256"):
+        if crop is not None and crop != source.get("faceCrop"):
+            raise ValueError("同一人物继续使用已定正脸及其原裁区")
+        digest = source.get("portraitSha256", source["sourceSha256"])
+        return source, reference(faces, {"sourceSha256": digest, "suffix": source["referenceSuffix"]})
+    if not source.get("url"):
+        raise ValueError("已确认主图暂缺可读取的地址，请重新读取本项目素材")
+    root = faces / "references"
+    root.mkdir(parents=True, exist_ok=True)
+    from PIL import Image
+    with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
+        tmp = Path(stream.name)
+    try:
+        with tmp.open("wb") as output:
+            digest = art.media_digest(source["url"], output=output)
+        with Image.open(tmp) as img:
+            extension = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}.get(img.format)
+            if not extension:
+                raise ValueError("已确认的人物主图需要 PNG、JPEG 或 WebP")
+            img.verify()
+        dest = root / (digest + extension)
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    binding = {k: v for k, v in source.items() if k != "url"}
+    if crop is not None:
+        with Image.open(dest) as img:
+            left, top, right, bottom = crop
+            if not (0 <= left < right <= img.width and 0 <= top < bottom <= img.height):
+                raise ValueError("正脸裁区超出来源主图")
+            picture = io.BytesIO()
+            img.crop(tuple(crop)).save(picture, format="PNG")
+        data = picture.getvalue()
+        portrait_digest = hashlib.sha256(data).hexdigest()
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as out:
+            temp = Path(out.name)
+            out.write(data)
+        dest = root / (portrait_digest + ".png")
+        try:
+            temp.replace(dest)
+        finally:
+            temp.unlink(missing_ok=True)
+        binding.update(faceCrop=list(crop), portraitSha256=portrait_digest)
+    binding.update(source="platform", sourceSha256=digest, referenceSuffix=dest.suffix)
+    if pin:
+        path = confirmed_face_path(faces, source["personId"])
+        with (faces / "casting.lock").open("a+") as lock:
+            art.acquire(lock)
+            if path.is_file() and art.read_record(path) != binding:
+                raise ValueError("该人物已固定参考脸，请回读原定脸继续")
+            if not path.is_file():
+                art.write_record(path, binding)
+    return binding, dest
+
+
 def appearances(queue, project):
     if queue.environment != "test" and getattr(queue, "assigned_artwork_version", None) != 2:
         raise ValueError("素材库需要测试环境或已启用选角的正式派单")
@@ -37,7 +179,7 @@ def appearances(queue, project):
     task = queue.detail(project)
     dispatched = {asset for item in task.get("items", []) for asset in art.member_ids(item["memberIds"])}
     for row in queue.assets(project, categories=("character",))["items"]:
-        if not human({"members": [row]}) or (queue.environment == "test" and art.ensemble.applies([row])):
+        if not human({"members": [row]}) or (art.costume.uses_look_review(queue) and art.ensemble.applies([row])):
             continue
         person = cast["assetPersonIds"].get(row["assetId"])
         if not person:
@@ -186,11 +328,37 @@ def check_review(faces, snapshot, review, *, pin=False, generation=None):
     with ((faces / "casting.lock").open("a+") if pin else nullcontext()) as lock:
         if pin:
             art.acquire(lock)
+        selected = (generation or {}).get("castingSelection") or {}
+        if selected.get("source") == "platform":
+            cast = art.read_record(faces / "cast.json")
+            person = selected["personId"]
+            if ((cast.get("projectId"), cast.get("environment")) != (snapshot["projectId"], snapshot["environment"])
+                    or any(cast["assetPersonIds"].get(m["assetId"]) != person for m in snapshot["members"])
+                    or review.get("personId") != person or review.get("sourceSha256") != selected["sourceSha256"]
+                    or generation.get("faceReferenceSha256") != selected.get("portraitSha256", selected["sourceSha256"])):
+                raise ValueError("须对照本组引用的平台已确认主图验收，并记录同一 personId 和 sourceSha256")
+            if "faceCrop" in selected:
+                file = faces / "references" / (selected["portraitSha256"] + ".png")
+                if (cast["assetPersonIds"].get(selected["assetId"]) != person
+                        or review.get("portraitSha256") != selected["portraitSha256"]
+                        or hashlib.sha256(file.read_bytes()).hexdigest() != selected["portraitSha256"]):
+                    raise ValueError("须对照同一人物已确认主图中的登记正脸裁区")
+            return
         person, choice, portrait = casting_state(faces, snapshot)
         if generation is not None and generation.get("castingSelection") != selection(person, choice):
             raise ValueError("本次生成与当前选角决定不一致，请使用当前选角重新出图")
         if person != review["personId"] or not portrait or hashlib.sha256(portrait.read_bytes()).hexdigest() != review["portraitSha256"]:
             raise ValueError("人物或已验收正脸发生变化")
+        if snapshot.get("individualMarketReview") and generation is not None:
+            if choice and choice.get("portraitSha256"):
+                first = choice.get("firstGenerationId")
+                same_first = (first == review["generationId"] if first else choice["firstMembers"] == art.member_ids(snapshot["members"]))
+                if not same_first and generation.get("faceReferenceSha256") != choice["portraitSha256"]:
+                    raise ValueError("换装和重绘须使用该人物首次验收的新正脸作为图像输入")
+            elif choice and choice.get("marketCasting") != art.individual_market.check_casting(snapshot, generation["costumeReview"]["marketLook"]):
+                raise ValueError("选角依据已变化，请按当前派单与选角重新出图")
+            if pin and not choice:
+                choice = {"source": "project", "firstMembers": art.member_ids(snapshot["members"])}
         if not choice:
             return
         if choice["source"] == "library":
@@ -199,7 +367,9 @@ def check_review(faces, snapshot, review, *, pin=False, generation=None):
             reference(faces, choice)
         if pin and not choice.get("portraitSha256"):
             data = decisions(faces)
-            data[person]["portraitSha256"] = review["portraitSha256"]
+            data[person] = {**choice, "portraitSha256": review["portraitSha256"]}
+            if snapshot.get("individualMarketReview"):
+                data[person]["firstGenerationId"] = review["generationId"]
             art.write_record(faces / "casting.json", data)
 
 
@@ -209,14 +379,25 @@ def context(queue, project, input_id):
     art.check_access(queue, project)
     plan, groups = art.verified_plan(queue, project)
     snapshot = art.load_input(queue, project, input_id)
-    if queue.environment == "test" and art.ensemble.applies(snapshot["members"]):
+    look_file = art.artwork_folder(queue, project) / "prompts" / input_id / "look-review.json"
+    if snapshot.get("lookReviewVersion") == 2:
+        pinned = art.read_record(look_file) if look_file.is_file() else {}
+        collective = (art.ensemble.subject(snapshot["members"], pinned) or {}).get("subjectKind") == "group"
+    else:
+        collective = queue.environment == "test" and art.ensemble.applies(snapshot["members"])
+    if collective:
         raise ValueError("群像以整组同框造型核验")
     if not human(snapshot) or art.member_ids(snapshot["members"]) not in groups:
         raise ValueError("选角需要当前已核验的人形造型组")
     detail = queue.request("/projects/" + project)
     art.validate_input(queue, project, snapshot, detail, brief=art.preparation_brief(queue, project, detail, plan))
     faces = art.artwork_folder(queue, project) / "faces"
-    refresh_minor_inventory(queue, project, faces, detail.get("repaintTask") or {}, members=snapshot["members"])
+    task = detail.get("repaintTask") or {}
+    refs = confirmed_sources(queue, project, snapshot, task, faces)
+    if refs:
+        raise ValueError("本人物已有确认主图，直接运行 group-prompt 沿用定脸，可选来源：" +
+                         "、".join(r["assetId"] for r in refs))
+    refresh_minor_inventory(queue, project, faces, task, members=snapshot["members"])
     person, role, _ = cast_info(faces, snapshot)
     if role not in ("lead", "recurring"):
         raise ValueError("此人物沿用已定正脸或普通配角流程")
@@ -239,13 +420,16 @@ def existing_catalog(cache, legacy, person):
 
 def options(queue, project, input_id, *, category=None, page=1, refresh=False):
     faces, snapshot, person = context(queue, project, input_id)
+    result = {"personId": person}
+    if snapshot.get("individualMarketReview"):
+        result["marketContext"] = art.individual_market.context(snapshot)
     bound = decisions(faces).get(person)
     if bound and bound.get("portraitSha256"):
         _, _, portrait = casting_state(faces, snapshot)
-        return {"personId": person, "choice": bound, "referenceImage": str(portrait)}
+        return {**result, "choice": bound, "referenceImage": str(portrait)}
     if bound and category is None and not refresh:
         selected = reference(faces, bound) if bound["source"] == "library" else None
-        return {"personId": person, "choice": bound, "referenceImage": str(selected) if selected else None}
+        return {**result, "choice": bound, "referenceImage": str(selected) if selected else None}
     lib = FaceLibrary(queue.runs_dir / "七牛素材库配置.env")
     cache_root = casting_cache_root(faces, snapshot.get("artworkScope"))
     legacy = legacy_casting_cache_root(faces, snapshot.get("artworkScope")) / "searches" / art.digest_record(person)
@@ -263,7 +447,7 @@ def options(queue, project, input_id, *, category=None, page=1, refresh=False):
     for entry in objects.values():
         name = entry["category"]
         categories[name] = categories.get(name, 0) + 1
-    result = {"personId": person, "catalogId": version, "categories": categories, "pageSize": PAGE_SIZE}
+    result.update(catalogId=version, categories=categories, pageSize=PAGE_SIZE)
     if category is None:
         return result
     keys = sorted(k for k, v in objects.items() if v["category"] == category)
@@ -301,8 +485,9 @@ def options(queue, project, input_id, *, category=None, page=1, refresh=False):
             "candidates": [{"number": i, "key": k, "file": str(f)} for i, (k, f) in enumerate(zip(keys, files), 1)]}
 
 
-def choose(queue, project, input_id, *, key, categories, reason, catalog_id):
+def choose(queue, project, input_id, *, key, categories, reason, catalog_id, market=None):
     faces, snapshot, person = context(queue, project, input_id)
+    casting_plan = art.individual_market.check_casting(snapshot, market) if snapshot.get("individualMarketReview") else None
     if not reason.strip():
         raise ValueError("请记录基于候选原图和剧情的选角依据")
     cache_root = casting_cache_root(faces, snapshot.get("artworkScope"))
@@ -329,6 +514,8 @@ def choose(queue, project, input_id, *, key, categories, reason, catalog_id):
 
     choice = {"source": "generated", "catalogId": catalog_id, "reason": reason.strip(),
               "firstMembers": art.member_ids(snapshot["members"])}
+    if casting_plan:
+        choice["marketCasting"] = casting_plan
     if key is not None:
         entry = objects.get(key)
         if not entry or key not in reviewed_keys(entry["category"]):

@@ -67,6 +67,17 @@ def check_versions(snapshots, rows):
             raise ValueError(f"{asset} 的原图或主图已变化或不可用")
 
 
+def check_detached_successor(task, step):
+    asset = step["assetId"]
+    before = {tuple(ids): rep for rep, ids in step["before"].items()}
+    origin = next(ids for ids in before if asset in ids)
+    unaffected = {ids: rep for ids, rep in before.items() if ids != origin}
+    expected = set(unaffected) | {(asset,), tuple(a for a in origin if a != asset)}
+    current = dispatch_items(task)
+    if set(current) != expected or any(current[ids] != rep for ids, rep in unaffected.items()):
+        raise ValueError("拆组后平台清单与本次移出成员的预期范围不符")
+
+
 def detach_member(queue, project, route, state, journal):
     step = state["detach"]
     previous, asset = state["runId"], step["assetId"]
@@ -76,8 +87,6 @@ def detach_member(queue, project, route, state, journal):
     current = dispatch_items(task)
     before = {tuple(ids): rep for rep, ids in step["before"].items()}
     origin = next(ids for ids in before if asset in ids)
-    unaffected = {ids: rep for ids, rep in before.items() if ids != origin}
-    expected = set(unaffected) | {(asset,), tuple(a for a in origin if a != asset)}
     rows = {r["assetId"]: r for r in queue.assets(project, repaint_inputs=True)["items"]}
     check_versions(state["snapshots"], rows)
     for run in {state["seed"], previous, task["runId"]}:
@@ -95,10 +104,9 @@ def detach_member(queue, project, route, state, journal):
         if (reply.get("runId", task.get("runId")) != task.get("runId")
                 or reply.get("previousRunId", previous) != previous or reply.get("assetId", asset) != asset):
             raise ValueError("拆组回执与平台轮次或成员不符")
-        current = dispatch_items(task)
-    if (task["runId"] == previous or set(current) != expected
-            or any(current[ids] != rep for ids, rep in unaffected.items())):
+    if task["runId"] == previous:
         raise ValueError("拆组后平台清单与本次移出成员的预期范围不符")
+    check_detached_successor(task, step)
     repaint_claim.successor(queue, project, previous, task["runId"])
     state["runId"] = task["runId"]
     del state["detach"]
@@ -107,12 +115,21 @@ def detach_member(queue, project, route, state, journal):
 
 def regroup(queue, project, plan, repaint):
     seed = plan.get("runId")
+    if queue.environment == "prod":
+        plan = dict(plan)
+        plan.pop("lookReviewVersion", None)
+        if getattr(queue, "assigned_look_review_version", 1) == 2:
+            plan["lookReviewVersion"] = 2
     groups = [tuple(ids) for ids in plan_groups(plan, project, queue.environment)]
     if not isinstance(seed, str) or not seed or plan.get("afterRunId"):
         raise ValueError("已派单归组需要当前方案的原始 runId")
     artwork.check_access(queue, project)
     claimed = queue.claim_protocol
-    if claimed:
+    if claimed and queue.environment == "prod":
+        task = queue.detail(project)
+        if task.get("status") in (1, 4):
+            repaint_claim.claimed_for_grouping(queue, project, seed, task)
+    elif claimed:
         repaint_claim.claim(queue, project, seed)
     run_folder = queue.workdir(project, seed)
     folder = artwork.artwork_folder(queue, project).parent
@@ -161,7 +178,7 @@ def regroup(queue, project, plan, repaint):
                 raise ValueError("归组方案必须与本轮全部待交付成员逐项一致")
             if not claimed and any(not any(set(ids) <= set(target) for target in groups) for ids in actual):
                 raise ValueError("当前派单需要拆开已有组，请先取得平台对待接单拆组的清单预览")
-            automatic = queue.environment == "test" and version == 2
+            automatic = artwork.costume.uses_look_review(queue) and version == 2
             look_version = 2 if automatic else 1
             if claimed:
                 _, owner = repaint_claim.saved(queue, project, seed)
@@ -197,6 +214,8 @@ def regroup(queue, project, plan, repaint):
                 kinds = {original[a]["type"] for a in ids}
                 if len(kinds) != 1 or (scope.get("allowedTypes") is not None and not kinds.issubset(scope["allowedTypes"])):
                     raise ValueError("关联成员跨类型或超出本轮授权类型")
+                if rules and "costumeRequirement" in row and kinds != {"character"}:
+                    raise ValueError("服饰约束仅用于人物造型组")
                 times = {(original[a].get("scene") or {}).get("timeOfDay") for a in ids} - {None, ""}
                 if len(times) > 1 and not str(row.get("sharedLightingEvidence") or "").strip():
                     raise ValueError("时段不同的场景需要共用光照的原片依据")

@@ -17,7 +17,9 @@ git show FETCH_HEAD:references/schedule.md
 
 1. 将 `FETCH_HEAD` 与交接消息里的完整提交号比对。Git 提供代码、Skill 和调度说明。实际心跳绑定的对话、工作目录、启停状态和凭据由各机保存。正式调度和新建专窗都应从各自的实际工作目录核对 Git 根目录、提交号和本地改动；已有项目按原窗口、原派单、定脸和回执续跑。
 2. 正式服已采用制作流程版本 2 的派单，以原始派单快照中的 `artworkVersion` 为准。主角和高频角色按项目定脸与选角记录处理，七牛使用正式机私有的 `runs/七牛素材库配置.env`。服饰预检由执行窗口结合原帧、文字与剧情完成，初稿和重绘均要核对。具体命令见[生成前服饰检查](references/schedule.md#生成前服饰检查)和[素材库选角](references/schedule.md#素材库选角)。
-3. **新项目主动换配色和花纹目前只在测试服启用。** 14553 给新项目的人形组登记 `palettePolicy=redesign`，保留剧情限定的衣件品类、必留色和识别纹样。正式服的 `artworkVersion=2` 只启用该版本已有的制作流程。若要把配色规则推广到正式服，需另行授权、接入正式项目的策略选择，并用新项目核对组输入、实际提示词和成图。当前交接只需回报核对的提交、正式机本地差异及适用规则。
+3. 正式服新剧由用户在 14000 的平台页面发起一次派单。调度配置 `runs/.dispatch/scheduler.json` 中的 `artworkVersion=2`、`claimBeforeGrouping=true` 和 `lookReviewVersion=2` 在首次登记时写入派单快照。执行窗口领取、归组并回读关联后，与测试服共用服饰品类、配色及群像人数验收。新项目以 `palettePolicy=redesign` 选新配色，剧情必留色和识别纹样按衣件保留。已登记的派单按原快照续跑。
+
+另一台机器接手同一套规则时，用 `--env prod dispatch-settings` 核对上述版本与领取开关，以及 `groupMarketReview`、`individualMarketReview` 和 `readableTextReview`。当前正式部署的三个开关均为 `true`。它们分别启用群像目标市场造型、单人角色目标市场造型和道具／场景的目标语言验收。领取、改组和断线后都按原派单快照续跑。当前部署的五分钟调度提示可在[正式服心跳全文](references/windows-prod-heartbeat.md)查看。
 
 ## 新机器的第一次检查
 
@@ -63,7 +65,7 @@ codex --version
 | 平台状态 | 接手人或项目执行对话该做什么 |
 | --- | --- |
 | 0 · 尚无轮次 | 收到明确的项目转绘需求后，运行 `begin-preparation PROJECT_ID`。看原图、核对剧情、完成本地分组。用 `prepare-links PROJECT_ID PLAN.json --repaint` 写回并回读。启用自动派单的部署会核对预览并创建轮次。 |
-| 1 · 待领取 | 14553 由项目专窗运行 `claim PROJECT_ID SEED_RUN_ID`。应答丢失时原窗口用同一命令恢复。 |
+| 1 · 待领取 | 14553 和 14000 的领取型新派单由项目专窗运行 `claim PROJECT_ID SEED_RUN_ID`。正式服使用 `--env prod --assigned-run SEED_RUN_ID` 前缀，依原始快照的 `claimBeforeGrouping` 选择协议。应答丢失时原窗口用同一命令恢复。 |
 | 4 · 已领取 | `claim-status PROJECT_ID RUN_ID` 确认本机 `owned=true` 后，从本轮清单和原图归组，用 `prepare-links PROJECT_ID PLAN.json --repaint` 写回关联。逐批回读代表和成员，再用生效轮次开工。 |
 | 3 · 进行中 | 先核对本机的派单归属、执行范围和实际持锁进程。由已绑定的专窗保持 `start PROJECT_ID RUN_ID` 会话，执行 `resume-uploads PROJECT_ID RUN_ID` 核对未决上传，按组继续出图和验收。 |
 | 2 · 已交付 | 用 `verify-uploads PROJECT_ID RUN_ID` 检查回执和生效主图。另做跨集角色验收。已结轮项目需要更换主图时，先核对授权范围，再使用平台的结轮修图快照。 |

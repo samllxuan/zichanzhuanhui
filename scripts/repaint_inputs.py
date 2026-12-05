@@ -69,7 +69,7 @@ def render_prompt(brief, item, design, *, group_portrait=False):
     return render_group_prompt(brief, [item], design, group_portrait=group_portrait)
 
 
-def render_group_prompt(brief, members, design, *, group_portrait=False, readable_text=None):
+def render_group_prompt(brief, members, design, *, group_portrait=False, market_role=None, readable_text=None):
     if not design.strip():
         raise ValueError("缺少本组看过原图后的具体设计")
     kinds = {m["type"] for m in members}
@@ -89,6 +89,16 @@ def render_group_prompt(brief, members, design, *, group_portrait=False, readabl
             era = member.get("effectiveEra") or brief.get("sourceEra")
             member_notes.append(format_fields([("本集题材", member.get("episodeGenres")),
                                                ("本场年代", era.get("period") if isinstance(era, dict) else era)]))
+    elif market_role is not None:
+        # Full source descriptions and original costumes remain in the intake snapshot.
+        # Send the reviewed dramatic role instead of feeding those costumes back as directions.
+        member_notes = []
+        for member in members:
+            fields = [("本项名称", member.get("name")), ("本场剧情身份", market_role)]
+            if not group_portrait:
+                fields.extend((label, value) for label, value in asset_fields(brief, member)
+                              if label in ("本集题材", "角色年龄", "性别", "造型所属人物", "角色定位", "服饰本地化"))
+            member_notes.append(format_fields(fields))
     else:
         member_notes = [format_fields(asset_fields(brief, member)) for member in members]
     member_notes = dict.fromkeys(member_notes)

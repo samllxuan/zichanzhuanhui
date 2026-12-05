@@ -31,6 +31,12 @@
 
 在尚未派单、专窗已登记且方案待编写时，轮询在 `prepareInventory` 返回该项目，由原专窗接续盘点和看图归组。写关联前会复查入选成员及原图版本。取材后发生变化的项目须刷新盘点并复核受影响分组。为拆旧组纳入方案的范围外独立成员无需出图。已经授权出图的组若暂时缺素材，会保留在 `prepareArtwork` 的待核数量中。
 
+### 正式服新派单先领取
+
+14000 和 14553 均提供独占领取接口。正式部署在 `runs/.dispatch/scheduler.json` 设置 `claimBeforeGrouping: true` 后，只在首次 `capture-dispatch` 时写入原始派单快照；字段缺失或为 false 的旧轮保留原协议。调度负责快照、窗口和续跑路由，由绑定的项目窗口执行领取。
+
+读取 `assigned-task` 并核对授权后，先运行 `repaint_queue.py --env prod --assigned-run SEED_RUN_ID claim PROJECT_ID SEED_RUN_ID`。确认 `owned=true` 和状态 4 后取原帧、归组、按原方案写回关联。收到领取应答前断线，在原窗口重放原请求号。改组后的状态 4 使用继承的凭证核对代表及成员，再用实际轮次运行 `start PROJECT_ID EFFECTIVE_RUN_ID --no-deliver`。服务端核对最新 manifestToken 后转为状态 3。后续回传带同轮凭证；凭证不写入派工消息。
+
 ### 测试服领取与开工
 
 14553 的状态顺序是 1 待领取、4 已领取、3 转绘中、2 已交付。以下命令均使用 `scripts/repaint_queue.py --env test` 前缀。
@@ -142,9 +148,13 @@
 
 ## 每次唤起
 
+已绑定窗口处于 `awaiting-item-review` 时，先看本轮 `resume[].continuityRedraw`。这部分是可独立继续的未交代表项，按共享名额唤回原窗口，已有上传日志先对账。原窗口从已确认的同人主图修正当前造型，验收、回传并核实新版本后，从本轮 `continuityReviewPending` 移除已修正的成员。`continuityAfterDelivery` 单列已经交付但需要修正的代表，沿用结轮修图流程。仅有这类已交提醒时不为它重复开工。其余错标项继续走候选帧变化和到期复查，保留证据及轮次范围。
+
 Windows 正式服创建项目执行对话及向已有执行对话发起续跑时，在创建或唤回工具参数中明确设置 `model="gpt-6.2-astra"` 和 `thinking="high"`。每个项目沿用已绑定的执行对话。调度对话沿用其 Astra / xhigh 设置。
 
 调度对话负责以下第 1、2 步。每个环境以完整 `projectId` 绑定一个项目执行对话，同一项目的新轮次继续使用这个对话，轮次文件仍按 `runId` 分开。开工、出图和回传由该项目执行对话完成。
+
+同一人物跨集或换装时沿用已定脸。从第一集等已确认主图恢复定脸时，在本组服饰预检填写 `confirmedFaceAssetId`、`confirmedFaceVariantId` 和 `confirmedFaceCrop`。裁区按原图像素填写左、上、右、下四个坐标。队列按项目人物表复核归属，生成记录同时绑定平台主图及裁区的 SHA-256；服饰仍取本组资料。已交代表的新稿单独登记，旧验收继续关联原生成编号。对已经核验结轮的单人代表，原派单窗口可按专项授权使用 `correct-confirmed-face PROJECT RUN ASSET SHA256 FILE --face-review FILE.json` 办理修图。修图回执在该轮 `post-close-corrections` 单独保存。
 
 ### 正式服派单如何核对跨对话授权
 
@@ -184,7 +194,7 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 调度器首次派发正式服状态 1、零交付的项目时，在预留后、发出派工前运行 `repaint_queue.py --env prod capture-dispatch PROJECT_ID SEED_RUN_ID`。它从正式服读项目详情，把原始派单写入这一轮的 `dispatch-inputs.json`。首次创建窗口后由调度器及时登记该轮 `dispatch.json` 的环境、项目、轮次和执行窗口 ID。同一项目已绑定窗口时先登记这次派单再唤回。派工消息同时发出两个完整 ID、原始授权出处和本节的入口。
 
-执行窗口的第一条命令是 `repaint_queue.py --env prod assigned-task PROJECT_ID SEED_RUN_ID`。它只读取本地派发快照并检查窗口归属。调度器在该派单的 `dispatch.json` 记录 `authorizationThreadId`、`authorizationTurnId`、`authorizationUserItemId`，用到了前文提议时也记录 `authorizationProposalTurnId`。项目窗口按返回的 `authorizationSource` 到原对话核对用户消息和适用范围。旧记录缺字段时从原对话查证。新窗口早于绑定落盘时，调度器补齐自身已创建窗口的绑定，原窗口再次读取。然后按原帧和剧情复核成员归属，将分组方案、设计文本、目视验收记录和 PNG 保存在本项目的轮次或准备目录。后续命令使用同一前缀 `repaint_queue.py --env prod --assigned-run SEED_RUN_ID`。
+执行窗口的第一条命令是 `repaint_queue.py --env prod assigned-task PROJECT_ID SEED_RUN_ID`。它只读取本地派发快照并检查窗口归属。调度器在该派单的 `dispatch.json` 记录 `authorizationThreadId`、`authorizationTurnId`、`authorizationUserItemId`，用到了前文提议时也记录 `authorizationProposalTurnId`。项目窗口按返回的 `authorizationSource` 到原对话核对用户消息和适用范围。旧记录缺字段时从原对话查证。新窗口早于绑定落盘时，调度器补齐自身已创建窗口的绑定，原窗口再次读取。按快照的 claimBeforeGrouping 选择是否先领取，再按原帧和剧情复核成员归属，将分组方案、设计文本、目视验收记录和 PNG 保存在本项目的轮次或准备目录。后续命令使用同一前缀 `repaint_queue.py --env prod --assigned-run SEED_RUN_ID`。
 
 1. 执行 `prepare-links PROJECT_ID PLAN.json --repaint`。方案中的 `runId` 使用原始派单 ID。由实际预检、提交和逐成员回读取得生效轮次 `RUN_ID`。中断时用原方案和原始派单 ID 对账。
 2. 在交互终端执行 `start PROJECT_ID RUN_ID --no-deliver` 并持锁。用 `task-inputs`、`group-inputs`、`group-prompt` 和需要时的 `review-video` 取得材料。用 `accept-group PROJECT_ID INPUT_ID FILE.png --no-deliver` 核对平台输入并保存本地验收图和 SHA-256。人形角色附正脸验收记录。
@@ -236,15 +246,15 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 ### 执行步骤
 
-多机部署以平台回执判定归属。测试环境和正式环境的 API 地址分别在 `scripts/repaint-settings.ini` 配置，凭据地址必须与所选环境匹配。查询、盘点、建窗和本机预留都不代表平台已领取。14553 按上文“测试服领取与开工”先独占领取。正式服现有流程在归组核验后以 `start` 请求转为状态 3。返回 `working: true` 后才能按该轮开工。开工冲突时退出；若响应丢失，原窗口按 `startReadbackOnly` 重跑 `start`。状态 3 的回读记录会标明来源。若平台只证明本轮已开始，`ownershipConfirmed: false` 和 `waitingForStartOwner` 表示本机尚待确认，不能据此续写。原始成功回执已落盘而本地标记缺失时，脚本自行恢复标记。
+多机部署以平台回执判定归属。测试环境和正式环境的 API 地址分别在 `scripts/repaint-settings.ini` 配置，凭据地址必须与所选环境匹配。查询、盘点、建窗和本机预留都不代表平台已领取。14553 和启用独占领取的正式新轮次先由绑定窗口取到状态 4。正式服旧轮沿用原快照；所有轮次都在归组核验后以 `start` 请求转为状态 3。返回 `working: true` 后才能按该轮开工。开工冲突时退出；若响应丢失，原窗口按 `startReadbackOnly` 重跑 `start`。状态 3 的回读记录会标明来源。若平台只证明本轮已开始，`ownershipConfirmed: false` 和 `waitingForStartOwner` 表示本机尚待确认，不能据此续写。原始成功回执已落盘而本地标记缺失时，脚本自行恢复标记。
 
 已关联成员需要查不同集的邻镜时，把该成员自身的资产 ID 交给 `review-video`，按它所在的集和时间取材。PNG 归档及待发上传都校验图片完整性并解码，结轮核验同时检查每个代表项和联动成员的主图地址。
 
 正式服新派单和旧轮次都将开工、验收归档和上传分开。旧轮次沿用已绑定的项目窗口、已有轮次和分组快照。正式服 `start` 默认只开工持锁，`accept-group` 默认只归档，`resume-uploads` 只处理已经登记的未决上传。用 `task-inputs` 取得已匹配的 `assetId`、`memberIds`、`preparedSha256` 后，原窗口按上文的分批回传参数提交。测试服保留开工和验收时自动回传的行为。
 
-正式服状态 1 的新派单先完成上文的派单归组。执行方先用 `task` 取本轮清单和原图，复核可共图的成员，按当前 `runId` 执行 `prepare-links` 并回读分组。全部应当独立时也用真实单成员方案核验。取得与派单成员匹配的关联回执后，才用实际生效的轮次执行第 3 步。`awaiting-verified-links` 或 `dispatch-groups-mismatch` 由原项目对话接续归组和核对。
+正式服状态 1 的派单先读原始快照的 `claimBeforeGrouping`。领取型派单由绑定的项目窗口领取并回读 `owned=true`、状态 4，再取原图和清单归组。旧派单依原快照取材。执行方复核可共图的成员，用 `prepare-links` 写回实际分组并回读。全部应当独立时也用真实单成员方案核验。取得与派单成员匹配的关联回执后，才用实际生效的轮次执行第 3 步。`awaiting-verified-links` 或 `dispatch-groups-mismatch` 由原项目对话接续归组和核对。
 
-1. 运行 `python3 scripts/repaint_queue.py poll`，分页扫描项目列表。pending 是待开工项目，resume 是平台处于处理中且本机留有同轮 started 标记的项目。每次定时扫描在该环境查询成功后执行 `python3 scripts/repaint_queue.py clean-cache --apply`，测试服在子命令前加 `--env test`。空队列也执行清理。省略 `--apply` 可预览文件数和字节数。
+1. 按心跳绑定的环境运行 `poll`，分页扫描项目列表。pending 是待开工项目，resume 给出可接续的轮次。Windows 正式服五分钟心跳使用 `--env prod poll`，保留本地下载缓存。启用定时清理的其他部署可在查完本环境后运行 `clean-cache --apply`，省略 `--apply` 可预览文件数和字节数。
 
    清理按项目和轮次核对平台完成状态、每个任务项的本地回执与平台当前主图，并与执行方共用轮次锁。全量 verify-uploads 核对所有成员后保存本轮各代表项的版本和摘要，并尝试清理；执行锁仍在时，由下一次 clean-cache --apply 接续。即使已换轮，也可使用旧轮完整核验记录和对应回执。旧版报告须能与本环境的开工记录、逐项上传核验和回执交叉核对。明确暂停、缺证据及无法确认独占的共享缓存继续保留。清理范围是轮次目录中按资产编号命名的下载原图，以及分集源视频和下载分片。查证截图、成图、对照图、交付包及回执继续归档。
 2. 对待处理项目运行 `python3 scripts/repaint_queue.py task PROJECT_ID` 取得平台 runId。在开工前读取该轮已存在的 `runs/PROJECT_ID/auto/RUN_ID/scope.json`，核对 runId，应用 hold、allowedTypes、excludedAssetIds 及该部署的用户限制。hold 为 true 则跳过并继续扫描其他项目。
@@ -269,30 +279,48 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 测试服执行 `python3 scripts/repaint_queue.py --env test render-prompt PROJECT_ID RUN_ID ASSET_ID DESIGN.txt`，正式服省略 `--env test`。`ASSET_ID` 取本轮的代表资产。将输出的整段文字传给本次图像生成工具，并在本组记录中保留实际提示词，换装另附已验收的新正脸。重绘时把退回原因落实到设计文本，再合成提示词。旧轮次取材快照缺少 `projectBrief` 时，命令会重新读取本轮资料，在内存中补齐。
 
+### 只移交当前轮次并单独复审一批图片
+
+用户指定新窗口与图片范围后，由该轮登记的调度窗口运行 `scripts/repaint_queue.py --env prod transfer-round PROJECT RUN OLD_THREAD NEW_THREAD MANIFEST SHA256`。使用待领取且零交付的实时轮次，登记前核对新窗口、每张 PNG 摘要及联动成员。交接写入本轮的 `dispatch.json` 和 `batch-reviews`。新窗口用 `assigned-task PROJECT RUN` 回读归属，再用 `--env prod --assigned-run RUN stage-review-batch PROJECT MANIFEST` 归档。命令核对当前原片版本、分组、已定正脸和每张最终 PNG，独立保存到本轮的批次目录。
+
+`poll` 的 `waitingForAdmin[].batchReview` 表示本机已登记复审材料。正式系统的受理号与放行决定须另行核实。真实放行后，调度器依 `resume[].batchForManagedReview` 预留本轮，调用原有 `repaint_worker.py PROJECT RUN`。对 `resume-in-desktop` 和 `check-desktop-resume` 沿用上一节的续跑编号回读，只唤回返回的 `threadId`。正式窗口通过系统审批提交清单列明的全部 `--image ASSET_ID=SHA256`。恢复时先核对已发送项。批次完成以 `batch-reviews/<SHA256>.verification.json` 的 `complete` 为准，须同时匹配各组回执、每个成员的当前主图版本和主图内容。
+
 ### 调度器可用的任务内容
 
-> 在当前工作区读取 AGENTS.md、SKILL.md 和 references/schedule.md。这个心跳由正式服专用调度对话执行，每次用项目虚拟环境运行 `scripts/repaint_queue.py --env prod dispatch-settings` 和 `scripts/repaint_queue.py --env prod poll`。按本文“每次唤起”处理各项返回，核对部署的授权出处、跨机器交接、并发名额、项目限制和预留。项目按完整 ID 绑定一个执行对话。新派单登记原始快照，用 `scripts/repaint_worker.py PROJECT_ID SEED_RUN_ID` 进入已绑定或首次创建的受管窗口。已有桌面窗口按原绑定接续。遇到 `resume-in-desktop` 或 `check-desktop-resume`，执行“原对话由桌面端持有时的自动续跑”，用续跑编号和实际新 turn 对账。由项目窗口依次归组、写回、开工、验收、回传并核对主图。保留用户暂停和系统审批决定。调度器按本环境查询结果清理已核销项目的下载缓存，并记录无人值守验收结果。
+对独立批次，查看 `waitingForAdmin[].batchReview` 的 `priorDecisionScope`。其中记录旧拒绝的来源轮次、重叠成员数和重叠图片摘要数。两项均为零时，`separate-batch-decision-required` 表示新批次需要自己的正式决定。对独立命令的实际拒绝按本批保存为 `batch-reviews/<批次摘要>.command-review.json`，调度会显示 `batch-command-denied` 及拒绝原文，并保留写入限制。相同条件下停止重试。正式服交付和本轮还原仍以真实放行、上传回执和逐成员主图回读为准。
+
+[Windows 正式服五分钟心跳全文](windows-prod-heartbeat.md)可直接用于另一台机器的调度对话。该心跳读取本仓库的规则，由 `repaint_worker.py` 按每轮原始快照生成新窗口和续跑窗口的派工消息。人物选角、服饰预检及道具和场景文字验收的开关随派单固定。
 
 安装包提供这段任务内容和执行脚本。实际周期、工作区和启停状态保存在调度器中；凭据、项目例外和过往回执由各部署保管。
 
-### 测试服造型品类验收
+### 造型品类验收
 
-测试服新准备与新领取轮次在首次登记时固定服饰判断模式。使用普通的项目、轮次和分组参数，无需在方案中逐组填写 `costumeRequirement`。已存在的准备回执、领取记录和待交轮次按原模式恢复。
+正式服在调度配置中将 `lookReviewVersion` 设为 2，并保留 `artworkVersion=2`、`claimBeforeGrouping=true` 和平台手动派单。首次登记的新派单将验收版本固定在原始快照中。重复登记、改组产生的生效轮次和断线续跑都读取原快照。测试服在新准备或领取时固定验收模式。使用普通的项目、轮次和分组参数，无需在方案中逐组填写 `costumeRequirement`。已存在的准备回执、领取记录和待交轮次按原模式恢复。
 
-测试服按**项目**固定配色规则。首次领取或准备分组时，程序在项目的 `pre-dispatch/palette-policy.json` 登记选择。已有领取、盘点或制作记录的项目沿用原方案。新项目的人形组在 `group-inputs` 中显示 `palettePolicy=redesign`。换轮、换窗或重绘仍读同一项目档案；迁移时连同原领取和制作记录一起带走。
+两端按**项目**固定配色规则。首次领取或准备分组时，程序在项目的 `pre-dispatch/palette-policy.json` 登记选择。已有领取、盘点或制作记录的项目沿用原方案。新项目的人形组在 `group-inputs` 中显示 `palettePolicy=redesign`。换轮、换窗或重绘仍读同一项目档案；迁移时连同原领取和制作记录一起带走。
 
-1. 运行 `--env test group-inputs PROJECT_ID`。每个人形组返回 `costumeAssessment`，含候选品类、用途、必留特征、逐成员的依据和需要复查的成员。场景、道具和非人形沿用现有流程。规则与成员、原图版本和本次准备绑定。
+1. 正式窗口运行 `--env prod --assigned-run SEED_RUN_ID group-inputs PROJECT_ID`，测试窗口运行 `--env test group-inputs PROJECT_ID`。每个人形组返回 `costumeAssessment`，含候选品类、用途、必留特征、逐成员的依据和需要复查的成员。场景、道具和非人形沿用现有流程。规则与成员、原图版本和本次准备绑定。
 2. 执行窗口对照真实原帧、简介、造型状态和当场剧情。用途为正式或通勤且品类可选时保留 `free`；项目指定保留原服时按可见衣件核对。组内证据冲突、图文错位、未识别衣件时，先查同装邻镜。若衣件确实不同，应重新归组。只有来源材料需补充或修正时，在已有 `--costume-review` 内加 `sourceAssessment`，填 `category`、`purpose`、`mustKeep`、`editable` 和按全组成员 ID 记录的 `memberEvidence`。推翻已有依据或裁定冲突时加 `resolution` 写具体镜头与理由。只限定外搭或其他部位时，用 `requiredPieces` 按 `outer/upper/lower/onePiece` 填必须保留的衣件，下装等其他部位可独立设计。材料不足时沿用查证后的文字路径，记录可证实的范围。
-3. 新测试轮次的 `lookReviewVersion=2` 在首次准备或领取时固定。首次生成在服饰预检填 `storyColors`，由窗口根据本剧材料判断。按衣件记录，例如 `{"礼裙":{"color":"橙色","evidence":"宴会入场时剧情明确指定礼裙颜色"}}`。群像可按 `分工/衣件` 登记并对照同名 `cohorts`。任意语言的色名均可按剧中含义登记，当前穿搭及目视记录用同一色名明确说明对应衣件。只在原帧偶然出现的颜色可自由改款，此时填 `{}`。首次发号后，`group-inputs.confirmedLook` 可回读主体、颜色及依据，重绘可省略已登记字段。
+3. 本轮使用 `lookReviewVersion=2` 时，首次生成在服饰预检填 `storyColors`，由窗口根据本剧材料判断。按衣件记录，例如 `{"礼裙":{"color":"橙色","evidence":"宴会入场时剧情明确指定礼裙颜色"}}`。群像可按 `分工/衣件` 登记并对照同名 `cohorts`。任意语言的色名均可按剧中含义登记，当前穿搭及目视记录用同一色名明确说明对应衣件。只在原帧偶然出现的颜色可自由改款，此时填 `{}`。首次发号后，`group-inputs.confirmedLook` 可回读主体、颜色及依据，重绘可省略已登记字段。
 4. 有必留色时，打开本稿 PNG，在 `costumeVisual.colors` 按相同衣件填**实际看见**的颜色；在视图或同框穿搭观察中写明哪个衣件呈什么颜色。与剧情不符交回重绘。取材不清楚时查同装邻镜，其他通过的组可继续交付。
 5. 从常规 `group-prompt` 或 `render-prompt` 获取有效提示词。首次成功发号同时保存 `source-requirement.json`。后续 `group-inputs` 的 `confirmedCostume` 显示同一输入的实际裁定。重新打开专窗无需重复归档。按本轮派单及同一编号验收。
 
-带 `palettePolicy=redesign` 的组按 [Skill 配色规则](../SKILL.md#测试服新轮次的剧情服饰品类)复核。在 `evidence` 记录看到的穿搭，在 `constraints` 写与配色、纹样有关的文字依据及剧情用途。初稿和重绘都在 `outfit` 写据此选定的新配色和纹样。普通服色描述及 `sourceGarmentColors` 供认识原片。在 `storyColors` 中只登记本场确须保留的部位、颜色和依据，必留纹样写进本套造型的 `mustKeep`。在 `costumeObservation` 写本稿 PNG 实际可见的色块、纹样及与原片的差异，并对照文字核对剧情识别点。仅有文字依据时核对 PNG 与文字设计，注明原帧无法比较。结构差异仍按原有 `costumeVisual` 验收。
+带 `palettePolicy=redesign` 的组按 [Skill 配色规则](../SKILL.md#新轮次的剧情服饰品类)复核。在 `evidence` 记录看到的穿搭，在 `constraints` 写与配色、纹样有关的文字依据及剧情用途。初稿和重绘都在 `outfit` 写据此选定的新配色和纹样。普通服色描述及 `sourceGarmentColors` 供认识原片。在 `storyColors` 中只登记本场确须保留的部位、颜色和依据，必留纹样写进本套造型的 `mustKeep`。在 `costumeObservation` 写本稿 PNG 实际可见的色块、纹样及与原片的差异，并对照文字核对剧情识别点。仅有文字依据时核对 PNG 与文字设计，注明原帧无法比较。结构差异仍按原有 `costumeVisual` 验收。
 
 - 每次 `group-prompt` 或本轮的 `render-prompt` 都使用当前 `--costume-review`。常见衣件会从实际穿搭推定。遇到剧情特有的服装，由执行窗口按来源定名，在当前穿搭与成图观察中用同一品类名说明可见结构。也可在 `designedCategory` 登记本稿品类，`outfit` 写唯一的完整穿搭。设计文本写人物、风格和构图。收到退回先用 `redraw-group` 保存理由，起草新的服饰设计。已退回的图和提示词保留在本地历史。使用 `--json` 返回的最终文本和本次编号实际生成。
 - 用 `record-generation` 绑定本次 PNG。单人打开全身三面，在 `--face-review` 中增补 `costumeVisual`。填写 `category`、`front`、`side`、`back`，用可见结构描述品类。`retained` 以每项必留特征为键，记下画面依据。按原帧改款时再填 `axis`、`observedShape`、`difference`，记录在同一景别能看清的真实变化。颜色或装饰变化不足以认定结构已改。`keep` 另填 `sourceCostumePreserved: true` 并从画面确认穿戴状态。按文字设计时记录查证结果，验收实际品类及剧情要求。
-- 续跑使用当前组的取材快照、生成编号、绑定的 PNG 摘要与原正脸，重新读待传项。对已有线上回执使用原轮次核验。已有测试样本显式登记的约束继续适用。正式服轮次沿用既有版本。
+- 续跑使用当前组的取材快照、生成编号、绑定的 PNG 摘要与原正脸，重新读待传项。对已有线上回执使用原轮次核验。已有测试样本显式登记的约束继续适用。正式服旧派单按原始快照中的版本执行。
 
+
+### 单人角色的目标市场造型
+
+正式部署在 `runs/.dispatch/scheduler.json` 启用 `individualMarketReview: true`，同时使用 `artworkVersion=2`、`lookReviewVersion=2`。首次登记把开关、目标国家、年代和服饰本地化要求保存在原始派单。已登记轮次、改组和续跑均读该轮原始快照。
+
+新派单同时登记 `sceneScopedCostume=true`。负责人将本场全部衣件、层次、结构和配饰写入当前组的 `outfit`。原帧改款时，`visibleDifference` 摘录其中一句可见的结构变化。以前的穿搭、跨场次背景、服饰判断依据、对照原帧及退回原因留作查证，由当前场次的穿搭决定实际出图内容。已有正脸提供身份参考，包括返校、晚宴等不同场次，逐稿检查衣饰及正侧背观察。原始快照缺少本标记的轮次沿用原来的提示词和验收方式。
+
+1. 确认单人主体后，首次选脸按 `individualMarketBrief.targetCountry` 及本场年代考虑剧情身份、视觉年龄和上镜气质。目标语言单独读取。年代优先使用派单指定的目标年代，其次取成员的 effectiveEra、era，再取派单 sourceEra；结构化年代使用 period。资料未列年代时，用剧情或邻镜推定并写明依据。不要按五官猜测国籍。主角和高频配角按原流程看库图，运行 `face-choice` 时加 `--market-look FILE.json`。文件填 `targetCountry`、`era`、`casting`，推定年代时补 `eraEvidence`。选不到合适候选时记录原创理由。普通配角直接在首稿预检写选角依据。已有已验收正脸的人物沿用同一张参考。
+2. 每次初稿和重绘在 `--costume-review` 填 `marketLook`，包含上述选角字段以及 `storyRole`、`hairMakeup`、`wardrobeBasis`、`garmentType` 和 `keepReasons`。库脸首稿复用本次选脸登记的选角字段。先核对剧情限定的品类与穿戴状态，仅要求赴宴得体则可自由选择款式。若情节明确指定具体衣件，如连身晚礼裙或医师白袍，应按来源在 `sourceAssessment.requiredPieces` 指定对应部位及衣件。原帧偶见的款式可按同年代目标市场重设，在 `sourceAssessment` 写明裁定依据。逐项为最终锁定的品类、衣件及必留特征填 `keepReasons`，结构与群像相同。项目明确保留原服时尊重该要求。`designedCategory` 写大类，`garmentType` 写本稿可辨的具体服饰类型，并在 `outfit` 写明该衣件及剪裁、搭配。换装只改变本场造型。
+3. 打开本稿 PNG、定脸参考及原帧，按现有 `costumeVisual` 核对正侧背、具体必留衣件和剧情色。在 `--face-review` 的 `marketLook` 写本稿 `targetCountry`、`era`、实际可辨的 `casting`、`hairMakeup`、`garmentType`、`wardrobe` 和布尔值 `matchesDesign`。在 wardrobe 写出实际衣件与结构。发现画错品类、年代、妆发或换了脸，记录退回原因，重新预检和出图，按新生成编号及图片摘要验收。
 
 ### 道具与场景的可读文字
 
@@ -302,11 +330,23 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 2. 初稿和每次重绘用 `group-prompt PROJECT_ID INPUT_ID design.txt --text-review plan.json --json`。plan 包含原始派单的 `targetLanguage`、实际查过的镜头及依据 `sourceReview`、译文的语言和剧情核对依据 `languageReview`、以及 `texts` 数组。每处填写唯一 `placement`、`sourceLanguage`、`sourceText`、`targetText`。原样保留且写法适合目标语言的专名或编号可填写 `invariantReason`。同一文字系统的不同语言也须按语义核对。无剧情文字时填 `texts: []`；若来源引文完全出自画外，按原文在 `offscreenQuotes` 逐处填写依据。有字但派单缺语言时，回查派单资料，保留这一组的待核原因。
 3. 用完整提示词出图，再执行 `record-generation PROJECT_ID INPUT_ID GENERATION_ID image.png`。放大打开这份 PNG，独立抄录所有要读的字。用返回的 `inputId`、`generationId`、`sha256` 填写实图验收文件，包含 `targetLanguage`、位置到实图文字的映射 `observedTexts`、其他多出的可读文字数组 `extraReadableText`、语言核对布尔值 `matchesLanguage`、清晰可读布尔值 `legible`、实际所见的 `observation` 和 `decision`。通过填 `approved`，发现错漏填 `rejected` 并如实抄录。无字的实图填空映射和空数组。执行 `accept-group PROJECT_ID INPUT_ID image.png --text-review visual.json --no-deliver`。失败的实图重新走步骤 2；合格图按原派单回传流程核对回执。命令均使用本轮正式派单限定前缀。
 
-### 测试服群像出图与验收
+### 群像出图与验收
+
+#### 群像的目标市场造型
+
+正式部署的 `runs/.dispatch/scheduler.json` 可启用 `groupMarketReview: true`。只在首次登记新版正式派单时写入原始快照，调度唤回、断线和改组后的项目窗口继续读原始快照。取材项带此标记、主体为群像、`costumeLocalization=auto` 且有目标国家时使用以下规则。目标语言独立于选角和穿搭。
+
+1. 初稿与重绘均在 `--costume-review` 添加 `marketLook`。填派单的 `targetCountry`、目标市场对应的故事年代 `era`、本场身份和动作 `storyRole`、有区别的演员选角 `casting`、可见发式与妆容 `hairMakeup`、符合时代和身份的搭配依据 `wardrobeBasis`。实际穿搭仍按原格式写在 `outfit` 和分工 `cohorts`。跨地域时以目标市场同年代为先。原帧和原片衣着说明供查证，由具体剧情判断哪些要保留。选角结合人物的年龄、职业与戏份，避免用五官判断国籍。
+2. 按现有 `sourceAssessment` 核定用途。若原服只是画面里碰巧穿着，按证据将对应品类改为 `free`，清除无依据的锁定并写明 `resolution`。`marketLook.keepReasons` 以最终的每项 `mustKeep`、`requiredPieces` 的衣件值及非 `free` 的品类值作键。每项包含 `source`（`project` 或 `story`）、`reference`（项目指定原文或具体戏份）及 `reason`（换掉会影响什么）；没有必留项填 `{}`。寿宴须正式着装可由仪式佐证，原片出现旗袍本身不足以要求新图保留旗袍。
+3. 核对本剧人物表和镜头，`marketLook.knownPeople` 填实际入画的已定脸 personId 列表，纯群演填 `[]`。执行窗口附上提示词列出的每一张正式参考图，初稿和重绘复用同一张脸。记录中只收应入画者。
+4. 打开本稿 PNG 与参考图，在原有 `groupVisual` 里增加 `marketLook`。填 `targetCountry`、实际看到的 `casting`、`hairMakeup`、`wardrobe`，以及总体是否符合本稿设计的布尔值 `matchesDesign`。在 `knownFaces` 按入画 personId 填 `sha256`（参考图摘要）和 `observation`（站位、可见的同脸细节）；纯群演填 `{}`。实图不符时记录并重绘。人数、服饰品类和剧情必留色按原有群像要求同时核对。
+
+#### 群像构图与人数
 
 - `group-inputs` 对已识别的群像显示 `layout=groupPortrait`。平台的角色子字段 `character.subjectKind` 区分 group 和 individual。同一演员跨集关联的多个资产仍可交付单人设定图。新轮次只要有成员缺字段，清单就显示 `subjectReviewNeeded`。执行窗口核对全组名称、简介和原帧，必要时查邻镜，在服饰预检填 `subjectKind`（`individual` 或 `group`）及 `subjectEvidence`。文字取材路径记下视频查证结果。已标明的成员若与结论矛盾，重新核对分组。首次发号后按该组已核定主体恢复版式。
 - 设计文件写众人如何在浅色背景前横向站成近似一排，留出每张脸；全员正脸、平视镜头、双臂自然下垂。撤掉设计或附加指令里的转头、手势和剧情互动。原片的坐席、通道和主角用于辨认身份，取景改用站立群像。参考图仅提供构图，成员数量、性别、时代和服装采用本组证据。执行窗口将队列生成的完整提示词原样发给图像服务。群像的设计和服饰预检都不能沿用单人模板中的头像区、分栏或旋转展示。群像不套用单人正脸；若有剧情指定的成员，由窗口核对其辨识特征。
 - 启用服饰品类的轮次保留来源裁定。群体穿搭不同且须分别核对时，在 `--costume-review` 的 `cohorts` 中以角色分工为键，为每项填 `category`、`outfit`；总 `outfit` 按相同顺序写成「分工：穿搭；分工：穿搭」。原帧同时包含不同衣件时，用逐成员的 `sourceAssessment` 说明哪些限定适用于整体，哪些只属于其中一类人。
+- 制图前按原帧、邻镜或剧情确认同一画面的主体人数，能确定时在服饰预检填 `expectedPeopleCount` 和 `peopleCountEvidence`。组内关联资产数用于核对跨集成员，不作为人数。来源只能确认多人时写明能辨认的范围。初稿和重绘沿用已核定的人数。
 - 打开本次 PNG，在原有 `--face-review` 中填写 `groupVisual` 的 `peopleCount`、`singleFrame`、`eachPersonOnce`、`composition`、`standingRow`、`allFacingCamera` 和 `atRest`，在 `composition` 记录实际人数、每人的正脸朝向和静立姿态。任何成员侧目、鞠躬或做手势都要退回。多视图、独立头像区或重复人像须重绘。服饰品类验收在 `costumeVisual.ensemble` 记录同框可见结构；若设计使用 `cohorts`，在 `costumeVisual.cohorts` 中用同样的分工逐项记录实际品类和可见穿搭。沿用本稿的生成编号、PNG 摘要和派单回读。
 
 ### 测试分支的断线回归与选脸缓存

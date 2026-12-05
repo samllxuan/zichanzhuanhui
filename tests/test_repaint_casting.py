@@ -13,7 +13,7 @@ import requests
 import test_repaint_artwork as fixture
 from scripts import repaint_artwork as art
 from scripts import repaint_cleanup, repaint_delivery
-from scripts.repaint_face_library import qiniu_etag
+from scripts.repaint_face_library import FaceLibrary, qiniu_etag
 
 
 class CastingTests(unittest.TestCase):
@@ -235,6 +235,87 @@ class CastingTests(unittest.TestCase):
             result = art.casting.options(self.q, "p", self.first["inputId"])
         self.assertEqual(result["categories"], {"local": 1})
         self.assertEqual(self.net.call_count, 2)
+
+    def test_confirmed_external_alias_is_the_face_from_prompt_through_upload(self):
+        c, q = self.studio, self.q
+        q.dispatch("BA", "C")
+        q.dispatch_link_check("p", q.task)
+        q.items["historical"] = dict(q.items["C"], name="第一集人物别名", assetId="historical", episodeNumber=1,
+                                     repaintState="confirmed", primaryImage={"variantId": "face-v1", "url": "https://media.invalid/confirmed"})
+        with self.assertRaisesRegex(ValueError, "补齐"):
+            self.prompt(self.first, "第二集造型")
+        c.cast["assetPersonIds"]["historical"] = "one"
+        self.save_cast()
+        group = art.group_inputs(q, "p")["items"][0]
+        self.assertEqual(group["casting"]["confirmedFaceSources"][0]["assetId"], "historical")
+        with self.assertRaisesRegex(ValueError, "已有确认主图"):
+            self.browse(group)
+        def download(url, *, output):
+            self.assertEqual(url, "https://media.invalid/confirmed")
+            output.write(self.original)
+            return hashlib.sha256(self.original).hexdigest()
+        with patch.object(art, "media_digest", side_effect=download):
+            result = art.artwork_prompt(q, "p", group["inputId"], "第二集换装", costume_review=c.costume(group), structured=True)
+        q.items["later"] = dict(q.items["historical"], assetId="later", episodeNumber=3,
+                                primaryImage={"variantId":"other", "url":"https://media.invalid/other"})
+        c.cast["assetPersonIds"]["later"] = "one"
+        self.save_cast()
+        change = {**c.costume(group), "confirmedFaceAssetId": "later"}
+        with self.assertRaisesRegex(ValueError, "必须沿用"):
+            art.artwork_prompt(q, "p", group["inputId"], "第三套新服装", costume_review=change, preview=True)
+        with patch.object(art, "media_digest", side_effect=AssertionError("应复用原图")):
+            retry = art.artwork_prompt(q, "p", group["inputId"], "重绘衣袖", costume_review=c.costume(group), preview=True)
+        self.assertIn("人物面部参考图", retry)
+        key = group["inputId"]
+        trace = art.record_generation(q, "p", key, result["generationId"], c.png)
+        _, generated = art.generation_record(c.folder, key, result["generationId"], current=True)
+        self.assertEqual(Path(generated["faceReference"]).read_bytes(), self.original)
+        self.assertEqual(generated["castingSelection"]["variantId"], "face-v1")
+        proof = dict(trace, decision="approved", personId="one", observation="与第一集已确认主图的脸形一致",
+                     costumeObservation="敞开夹克露出衬衣", costumeVisual=c.jacket_visual(), sourceSha256="wrong")
+        proof_path = c.png.with_suffix(".json")
+        art.write_record(proof_path, proof)
+        with self.assertRaises(ValueError):
+            art.accept_artwork(q, "p", key, c.png, proof_path, deliver_ready=False)
+        proof["sourceSha256"] = generated["faceReferenceSha256"]
+        art.write_record(proof_path, proof)
+        accepted = art.accept_artwork(q, "p", key, c.png, proof_path, deliver_ready=False)
+        q.items["historical"]["primaryImage"]["variantId"] = "face-v2"
+        item = q.task["items"][0]
+        with self.assertRaisesRegex(ValueError, "主图|参考脸"):
+            art.check_artwork_upload(q, "p", q.task, item, c.png, accepted["sha256"])
+        q.items["historical"]["primaryImage"]["variantId"] = "face-v1"
+        self.assertTrue(art.deliver_groups(q, "p", "r", images={"B": accepted["sha256"]})["delivered"])
+        self.assertEqual(q.uploads, ["B"])
+
+    def test_catalog_uses_configured_qiniu_region(self):
+        with self.path.open("a", encoding="utf-8") as stream:
+            stream.write("QINIU_REGION=as0\n")
+        response = self.get("https://rsf.qiniuapi.com/list", headers={"Authorization": "fake"})
+        self.net.side_effect = [response]
+        self.assertIn(self.key, FaceLibrary(self.path).catalog()["objects"])
+        url, = self.net.call_args.args
+        self.assertTrue(url.startswith("https://rsf-as0.qiniuapi.com/list?"))
+        with self.path.open("a", encoding="utf-8") as stream:
+            stream.write("QINIU_REGION=https://example.invalid/\n")
+        with self.assertRaisesRegex(ValueError, "QINIU_REGION"):
+            FaceLibrary(self.path)
+
+    def test_confirmed_face_crop_pins_both_image_hashes_and_version(self):
+        refs = [dict(assetId="ep1", personId="one", variantId="v1", url="https://media.invalid/face")]
+        def download(url, *, output):
+            output.write(self.original)
+            return hashlib.sha256(self.original).hexdigest()
+        with patch.object(art, "media_digest", side_effect=download):
+            with self.assertRaisesRegex(ValueError, "版本"):
+                art.casting.confirmed_reference(self.faces, refs, "ep1", variant="old", crop=[0, 0, 4, 4])
+            with self.assertRaisesRegex(ValueError, "裁区"):
+                art.casting.confirmed_reference(self.faces, refs, "ep1", variant="v1", crop=[0, 0, 99, 4])
+            binding, file = art.casting.confirmed_reference(self.faces, refs, "ep1", variant="v1", crop=[3, 2, 15, 10])
+        self.assertEqual(binding["sourceSha256"], hashlib.sha256(self.original).hexdigest())
+        self.assertEqual(binding["portraitSha256"], hashlib.sha256(file.read_bytes()).hexdigest())
+        with Image.open(file) as face:
+            self.assertEqual(face.size, (12, 8))
 
     def test_minor_does_not_open_library(self):
         self.studio.cast["castingRoles"]["two"] = "minor"

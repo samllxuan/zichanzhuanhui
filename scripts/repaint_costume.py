@@ -24,9 +24,13 @@ STRUCTURE = {
 }
 
 
+def uses_look_review(queue):
+    return queue.environment == "test" or getattr(queue, "assigned_look_review_version", 1) == 2
+
+
 def project_palette(queue, project, *, initialize=False):
-    """Pin the test project's first wardrobe policy across preparations and runs."""
-    if queue.environment != "test":
+    """Pin the project's first wardrobe policy across preparations and runs."""
+    if initialize and not uses_look_review(queue):
         return None
     rounds = queue.workdir(project)
     prep = rounds.parent / "pre-dispatch"
@@ -46,11 +50,11 @@ def project_palette(queue, project, *, initialize=False):
                     previous = any(next(rounds.glob("*/" + name), None) is not None for name in (
                         "claim.json", "started", "start-receipt.json", "pre-dispatch-links.json", "upload-acks"))
                 policy = "original" if previous else "redesign"
-                write_record(path, {"environment": "test", "projectId": project, "policy": policy})
+                write_record(path, {"environment": queue.environment, "projectId": project, "policy": policy})
     record = read_record(path)
-    if (record.get("projectId") != project or record.get("environment") != "test"
+    if (record.get("projectId") != project or record.get("environment") != queue.environment
             or record.get("policy") not in ("original", "redesign")):
-        raise ValueError("配色规则与测试项目档案不符")
+        raise ValueError("配色规则与当前环境或项目档案不符")
     return record["policy"]
 
 
@@ -195,7 +199,7 @@ def requirement_for(row, members):
 
 
 def requirements(plan):
-    if plan.get("environment") != "test":
+    if plan.get("environment") != "test" and plan.get("lookReviewVersion") != 2:
         return []
     return sorted((sorted(g["assetIds"]), requirement_for(g, g["assetIds"])) for g in plan["groups"]
                   if "costumeRequirement" in g)

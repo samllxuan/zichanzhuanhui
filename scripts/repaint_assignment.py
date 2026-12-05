@@ -7,13 +7,15 @@ from urllib.parse import quote
 from uuid import UUID
 
 if __package__:
-    from .repaint_settings import artwork_version
+    from . import repaint_handoff
+    from .repaint_settings import artwork_version, look_review_version
     from .repaint_artwork import digest_record
     from .repaint_cleanup import read_record
     from .repaint_delivery import check_scope, member_ids, write_record
     from .repaint_lock import acquire
 else:
-    from repaint_settings import artwork_version
+    import repaint_handoff
+    from repaint_settings import artwork_version, look_review_version
     from repaint_artwork import digest_record
     from repaint_cleanup import read_record
     from repaint_delivery import check_scope, member_ids, write_record
@@ -50,9 +52,14 @@ def dispatch_settings(runs, environment):
     if source:
         authorization_ids(source)
     return {"environment": environment, "standingAuthorization": source, "handoff": config.get("handoff"),
-            "artworkVersion": artwork_version(config),
+            "artworkVersion": artwork_version(config), "lookReviewVersion": look_review_version(config),
             "readableTextReview": (environment == "prod" and artwork_version(config) == 2
-                                   and config.get("readableTextReview") is True)}
+                                   and config.get("readableTextReview") is True),
+            "groupMarketReview": (environment == "prod" and look_review_version(config) == 2
+                                  and config.get("groupMarketReview") is True),
+            "individualMarketReview": (environment == "prod" and artwork_version(config) == 2
+                                       and look_review_version(config) == 2 and config.get("individualMarketReview") is True),
+            "claimBeforeGrouping": config.get("claimBeforeGrouping") is True}
 
 
 def dispatch_context(runs, environment, project, run, effective=None):
@@ -128,9 +135,19 @@ class Assignment:
             else:
                 deployment = dispatch_settings(self.runs, "prod")
                 record["artworkVersion"] = deployment["artworkVersion"]
+                record["lookReviewVersion"] = deployment["lookReviewVersion"]
                 if deployment["readableTextReview"]:
                     record["readableTextReview"] = True
                     record["textTargetLanguage"] = task.get("targetLanguage") or detail.get("targetLanguage")
+                if deployment["groupMarketReview"]:
+                    record["groupMarketReview"] = True
+                if deployment["individualMarketReview"]:
+                    record["individualMarketReview"] = True
+                    record["sceneScopedCostume"] = True
+                    record["individualMarketBrief"] = {k: task.get(k) or detail.get(k) for k in
+                                                       ("targetCountry", "targetEra", "sourceEra", "costumeLocalization")
+                                                       if task.get(k) or detail.get(k)}
+                record["claimBeforeGrouping"] = deployment["claimBeforeGrouping"]
                 write_record(path, record)
         return {"projectId": self.project, "runId": self.seed, "members": len(ids), "path": str(path)}
 
@@ -166,10 +183,19 @@ class Assignment:
         except (KeyError, ValueError):
             source = None
         return {**task, "authorizationSource": source, "artworkVersion": artwork_version(record),
+                "lookReviewVersion": look_review_version(record),
                 "readableTextReview": record.get("readableTextReview") is True,
-                "textTargetLanguage": record.get("textTargetLanguage")}
+                "textTargetLanguage": record.get("textTargetLanguage"),
+                "groupMarketReview": record.get("groupMarketReview") is True,
+                "individualMarketReview": record.get("individualMarketReview") is True,
+                "sceneScopedCostume": record.get("sceneScopedCostume") is True,
+                "individualMarketBrief": record.get("individualMarketBrief", {}),
+                "claimBeforeGrouping": record.get("claimBeforeGrouping") is True}
 
     def current_run(self, environment="prod"):
+        dispatch = self.folder / "dispatch.json"
+        if environment == "prod" and dispatch.is_file() and read_record(dispatch).get("runTransfer"):
+            return self.seed  # A round-only transfer never delegates a successor.
         journal = self.folder.parents[1] / "pre-dispatch" / "pending-links.json"
         if journal.exists():
             record = read_record(journal)
@@ -178,10 +204,25 @@ class Assignment:
                 return checked_id(record["runId"])
         return self.seed
 
-    def check_task(self, task, original):
-        if task.get("runId") != self.current_run() or task.get("status") not in (1, 2, 3):
+    def check_task(self, task, original, *, claim_protocol=False):
+        states = (1, 2, 3, 4) if claim_protocol else (1, 2, 3)
+        if task.get("runId") != self.current_run() or task.get("status") not in states:
             raise ValueError("正式服当前轮次与派单或改组回执不一致")
         self.check_members(task, original)
+
+    def reconciled_withdrawals(self, original):
+        path = self.folder / "withdrawn-items.json"
+        if not path.is_file():
+            return set()
+        note = read_record(path)
+        removed = set(member_ids(note["withdrawn"]))
+        if ((note.get("environment"), note.get("projectId"), note.get("runId")) != ("prod", self.project, self.seed)
+                or self.current_run() != self.seed or not removed or not removed < original.keys()
+                or note.get("originalDigest") != digest_record(original)
+                or set(member_ids(note["retained"])) != original.keys() - removed
+                or any(member_ids(original[a]["memberIds"]) != [a] for a in removed)):
+            raise ValueError("撤项对账与本轮原始单项快照不一致")
+        return removed
 
     @staticmethod
     def check_members(task, original):
@@ -189,7 +230,8 @@ class Assignment:
         if live.keys() != original.keys() or any(live[a].get("type") != original[a].get("type") for a in live):
             raise ValueError("正式服当前成员或类型与派单快照不一致")
 
-    def check_request(self, command, original, path, method, kwargs, *, images=None):
+    def check_request(self, command, original, path, method, kwargs, *, images=None, claim_protocol=False,
+                      observed_run=None):
         root = "/projects/" + quote(self.project, safe="")
         if method == "GET" and command in {"candidate-frames", "record-identity-review", "group-prompt"} and path.startswith(root + "/assets/"):
             asset, _, suffix = path[len(root + "/assets/"):].partition("/")
@@ -198,14 +240,48 @@ class Assignment:
         if method == "GET" and (path in (root, root + "/assets", root + "/episodes")
                                 or path.startswith(root + "/assets/") and path[len(root + "/assets/"):] in original):
             return
-        self.check_owner()
+        dispatch_record = self.check_owner()
         run = self.current_run()
+        if command == "correct-confirmed-face" and path.startswith(root + "/assets/"):
+            asset, _, suffix = path[len(root + "/assets/"):].partition("/")
+            if asset in original and asset in (images or {}) and suffix == "candidates":
+                if method == "GET":
+                    return
+                token = kwargs.get("protocol_headers", {}).get("X-Repaint-Correction-Token")
+                data = kwargs.get("data")
+                if (method == "POST" and isinstance(token, str) and token and isinstance(data, bytes)
+                        and data.startswith(b"\x89PNG\r\n\x1a\n") and hashlib.sha256(data).hexdigest() == images[asset]
+                        and kwargs.get("params") == {"setAsPrimary": "true"}):
+                    check_scope(self.folder, self.project, self.seed, original[asset])
+                    check_scope(self.folder.parent / run, self.project, run, original[asset])
+                    return
         if method == "GET" and path == f"/repaint{root}/runs/{run}/claim":
             return
-        if method == "PATCH" and command == "start" and path == root and kwargs.get("json") == {
-                "repaintStatus": 3, "runId": run}:
-            return
         body = kwargs.get("json", {})
+        if claim_protocol:
+            if (method == "GET" and command == "prepare-links" and observed_run
+                    and path == f"/repaint{root}/runs/{observed_run}/claim"):
+                return
+            if (method == "POST" and command == "claim" and run == self.seed
+                    and path == f"/repaint{root}/runs/{self.seed}/claim" and body == {}):
+                request_id = read_record(self.folder / "claim.json")["requestId"]
+                if kwargs.get("protocol_headers") == {"Idempotency-Key": request_id} and UUID(request_id).version == 4:
+                    return
+            if (method == "DELETE" and command == "prepare-links" and path.startswith(root + "/asset-links/")
+                    and kwargs.get("protocol_headers", {}).get("X-Repaint-Run-Id") == run):
+                for asset in original:
+                    if path == root + "/asset-links/" + quote(asset, safe=""):
+                        check_scope(self.folder, self.project, self.seed, original[asset])
+                        return
+        if method == "PATCH" and command == "start" and path == root:
+            expected = {"repaintStatus": 3, "runId": run}
+            if claim_protocol:
+                token = body.get("manifestToken")
+                if not isinstance(token, str) or not token:
+                    raise ValueError("持证开工需要本轮清单核验值")
+                expected["manifestToken"] = token
+            if body == expected:
+                return
         if (method == "POST" and command == "prepare-links" and path == root + "/asset-links"
                 and set(body) == {"groups", "dryRun", "runId"} and type(body["dryRun"]) is bool
                 and body["runId"] == run):
@@ -238,6 +314,13 @@ class Assignment:
                     check_scope(self.folder, self.project, self.seed, original[i])
                 check_scope(work, self.project, run, {"type": original[asset]["type"], "memberIds": ids})
                 approvals = self.folder.parents[1] / "pre-dispatch" / "artwork" / "approvals"
+                transfer = repaint_handoff.transfer_info(dispatch_record)
+                if transfer:
+                    batch = repaint_handoff.load_batch(self.folder, dispatch_record)
+                    target = next((row for row in batch["groups"] if row["assetId"] == asset), None)
+                    if not target or target["sha256"] != digest or member_ids(target["memberIds"]) != ids:
+                        raise ValueError("正式派单回传须匹配本轮独立批次的代表、成员与 PNG 摘要")
+                    approvals = repaint_handoff.batch_preparation_path(self.folder, transfer["batchId"]) / "artwork" / "approvals"
                 approval = read_record(approvals / (digest_record(ids) + ".json"))
                 if approval.get("memberIds") != ids or approval.get("sha256") != digest:
                     raise ValueError("发往正式服的 PNG 与本组验收摘要不符")

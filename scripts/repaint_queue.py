@@ -15,7 +15,7 @@ import requests
 
 if __package__:
     from . import repaint_artwork as artwork
-    from . import repaint_approval
+    from . import repaint_approval, repaint_handoff
     from .repaint_assignment import Assignment, dispatch_context, dispatch_settings, members as assigned_members
     from . import repaint_claim, repaint_dispatch, repaint_pending
     from .repaint_settings import review_receipt_url, settings
@@ -28,7 +28,7 @@ if __package__:
     from .repaint_links import prepare_links, prepared_dispatch, queued_plan
 else:
     import repaint_artwork as artwork
-    import repaint_approval
+    import repaint_approval, repaint_handoff
     from repaint_assignment import Assignment, dispatch_context, dispatch_settings, members as assigned_members
     import repaint_claim
     import repaint_dispatch
@@ -317,16 +317,53 @@ class Queue:
                             occupied = repaint_approval.lock_held(auto / run / "worker.lock")
                         except OSError:
                             occupied = None
-                        waiting_admin.append({**entry, "runId": run, **plan["hold"], "workerLockHeld": occupied,
-                                              "platformDone": task.get("done"), "platformTotal": task.get("total")})
+                        blocked_entry = {**entry, "runId": run, **plan["hold"], "workerLockHeld": occupied,
+                                         "platformDone": task.get("done"), "platformTotal": task.get("total")}
+                        dispatch_path = auto / run / "dispatch.json"
+                        try:
+                            dispatch = read_record(dispatch_path) if dispatch_path.is_file() else {}
+                            if dispatch.get("runTransfer"):
+                                blocked_entry.update(threadId=dispatch["threadId"],
+                                    batchReview=repaint_handoff.held_batch_status(auto / run, dispatch))
+                        except (TypeError, ValueError, KeyError, OSError):
+                            unavailable.append({**entry, "runId": run, "reason": "invalid-batch-review"})
+                            continue
+                        waiting_admin.append(blocked_entry)
                         continue
                     if plan.get("heldUploads"):
                         entry.update(approvalWork=plan, runId=run)
+            if self.environment == "prod" and row["repaintStatus"] in (1, 2, 3):
+                if any(self.workdir(project).glob("*/batch-reviews")):
+                    task = task or lookup(entry)
+                    if not task:
+                        continue
+                    run = task["runId"]
+                    folder = self.workdir(project, run)
+                    try:
+                        if (folder / "batch-reviews").is_dir():
+                            dispatch = read_record(folder / "dispatch.json")
+                            if dispatch.get("runTransfer"):
+                                packet = repaint_handoff.load_batch(folder, dispatch)
+                                repaint_handoff.validate_groups(packet, task, folder)
+                                batch_id = dispatch["runTransfer"]["batchId"]
+                                refusal = repaint_handoff.command_refusal(folder, dispatch)
+                                if refusal and task.get("status") != 2:
+                                    waiting_admin.append({**entry, "runId": run, "threadId": dispatch["threadId"],
+                                                          "reason": "awaiting-admin-review", "batchReview": refusal})
+                                    continue
+                                verification = folder / "batch-reviews" / (batch_id + ".verification.json")
+                                if not verification.is_file() or not read_record(verification).get("complete"):
+                                    resume.append({**entry, "runId": run, "threadId": dispatch["threadId"],
+                                                   "batchForManagedReview": batch_id})
+                                continue
+                    except (TypeError, ValueError, KeyError, OSError):
+                        unavailable.append({**entry, "runId": run, "reason": "invalid-batch-review"})
+                        continue
             pending_links = artwork.unfinished_regroup(self, project)
             if self.claim_protocol and row["repaintStatus"] == 1:
                 pending.append(entry)
                 continue
-            if self.claim_protocol and row["repaintStatus"] == 4:
+            if row["repaintStatus"] == 4:
                 task = task or lookup(entry)
                 if not task or task.get("status") != 4:
                     continue
@@ -338,6 +375,11 @@ class Queue:
                 _, record = repaint_claim.saved(self, project, seed)
                 if not record or record.get("conflict"):
                     continue
+                if self.environment == "prod":
+                    path = self.workdir(project, seed) / "dispatch-inputs.json"
+                    if not path.is_file() or read_record(path).get("claimBeforeGrouping") is not True:
+                        continue
+                    entry = {**entry, "seedRunId": seed}
                 if record.get("claimToken"):
                     owner = lookup(entry, lambda: repaint_claim.inspect(self, project, run, record))
                     if not owner or owner.get("owned") is not True or owner.get("status") != 4:
@@ -428,6 +470,7 @@ class Queue:
                                         resume.append({**entry, "startReadbackOnly": True})
                                 continue
                             resuming = {**entry, "runId": run}
+                            blocked_ids = set()
                             if self.environment == "prod":
                                 try:
                                     if ready_images is None:
@@ -442,9 +485,9 @@ class Queue:
                             dispatch = self.workdir(project, run) / "dispatch.json"
                             if dispatch.is_file():
                                 saved = read_record(dispatch)
-                                if (saved.get("identityReviewPending") and
-                                        (saved.get("environment"), saved.get("projectId"), saved.get("runId")) ==
+                                if ((saved.get("environment"), saved.get("projectId"), saved.get("runId")) ==
                                         (self.environment, project, run)):
+                                    resuming.update(self.continuity_work(project, task, saved, blocked_ids))
                                     resuming.update(self.pending_identity_evidence(project, task, saved))
                             resume.append(resuming)
                         elif task.get("status") == 2 and awaiting_upload_check(self.workdir(project, run)):
@@ -477,10 +520,13 @@ class Queue:
 
     def assignment_problem(self, project, run):
         """Use the dispatch records for this environment, including earlier rounds."""
+        if run == "pre-dispatch" and getattr(self, "batch_preparation", None) and self.assignment.project == project:
+            run = self.assignment.seed
         current = self.workdir(project, run) / "dispatch.json"
         caller = os.environ.get("CODEX_THREAD_ID")
         owners = set()
         pending = False
+        transferred = None
         for path in self.runs_dir.glob("*/auto/*/dispatch.json"):
             record_project = path.parents[2].name
             try:
@@ -498,7 +544,13 @@ class Queue:
                         or (owner is not None and not isinstance(owner, str))):
                     return {"reason": "invalid-dispatch", "projectId": project}
                 if owner:
-                    owners.add(owner)
+                    try:
+                        transfer = repaint_handoff.transfer_info(record)
+                    except (ValueError, KeyError, TypeError):
+                        return {"reason": "invalid-dispatch", "projectId": project}
+                    owners.add(transfer["from"] if transfer else owner)
+                    if transfer and path == current:
+                        transferred = owner
                 elif path == current:
                     return {"reason": "dispatch-pending", "projectId": project}
                 else:
@@ -507,6 +559,8 @@ class Queue:
                 return {"reason": "thread-assigned-elsewhere", "assignedProjectId": record_project}
         if len(owners) > 1:
             return {"reason": "conflicting-dispatch", "projectId": project}
+        if transferred:
+            owners = {transferred}
         if pending and not owners:
             return {"reason": "dispatch-pending", "projectId": project}
         if owners and caller not in owners:
@@ -532,6 +586,26 @@ class Queue:
         frames.sort(key=lambda f: (f["timeMs"] or 0, f["frameId"] or ""))
         evidence = [source, info.get("name"), info.get("description"), frames]
         return {**result, "evidenceSha256": artwork.digest_record(evidence)}
+
+    def continuity_work(self, project, task, saved, held=()):
+        requested = set(saved.get("continuityReviewPending") or [])
+        if not requested or saved.get("hold") or task.get("status") != 3:
+            return {}
+        unknown = set(saved.get("identityReviewPending") or [])
+        redraw, delivered = [], []
+        for item in task["items"]:
+            members = artwork.member_ids(item["memberIds"])
+            if not requested.intersection(members) or item["assetId"] in held or unknown.intersection(members):
+                continue
+            try:
+                check_scope(self.workdir(project, task["runId"]), project, task["runId"], item)
+            except ValueError:
+                continue
+            if item["done"] is True:
+                delivered.append(item["assetId"])
+            elif item["done"] is False:
+                redraw.append(item["assetId"])
+        return {k: v for k, v in (("continuityRedraw", redraw), ("continuityAfterDelivery", delivered)) if v}
 
     def pending_identity_evidence(self, project, task, saved):
         requested = set(saved.get("identityReviewPending") or [])
@@ -601,11 +675,22 @@ class Queue:
 
     def check_write_hold(self, project, run, *, starting=False, **effect):
         self.check_decision(project, run, **effect)
+        if run and self.environment == "prod":
+            path = self.workdir(project, run) / "dispatch.json"
+            record = read_record(path) if path.is_file() else {}
+            refusal = repaint_handoff.command_refusal(path.parent, record)
+            if refusal:
+                raise ValueError("本批正式回传已被拒绝：" + refusal["reason"])
+            if repaint_handoff.transfer_info(record) and (not isinstance(self, AssignedQueue)
+                    or self.assignment.project != project or self.assignment.seed != run
+                    or record["threadId"] != os.environ.get("CODEX_THREAD_ID")
+                    or self.command not in ("start", "deliver-groups")):
+                raise ValueError("移交轮次的写入须由新窗口通过本轮限定派单入口执行")
         if run and not starting:
             return self.check_start_owner(project, run)
 
     def legacy_start(self, project, run):
-        if self.environment != "prod":
+        if self.environment != "prod" or self.claim_protocol:
             return False
         work = self.workdir(project, run)
         if not ((work / "started").is_file() or (work / "start-intent.json").is_file()):
@@ -623,7 +708,7 @@ class Queue:
                 raise ValueError("旧轮开工归属待核，保留原窗口")
             return task
         if (folder / "start-intent.json").exists() and not self.confirmed_start(project, run):
-            if self.claim_protocol and repaint_claim.owned(self, project, run)["status"] == 4:
+            if self.claim_protocol and repaint_claim.owned(self, project, run)["status"] in (3, 4):
                 return  # The platform still permits this owner to reconcile the manifest.
             raise ValueError("本轮领取归属待核，请先用 start 核对平台回执")
 
@@ -850,7 +935,8 @@ class Queue:
             identity = {"environment": self.environment, "projectId": project, "runId": run}
             manifest = None
             if self.claim_protocol and task["status"] in (1, 4):
-                repaint_claim.claim(self, project, run)
+                if self.environment == "test":
+                    repaint_claim.claim(self, project, run)
                 ownership = repaint_claim.owned(self, project, run)
                 manifest = ownership.get("manifestToken")
                 task = self.detail(project)
@@ -994,10 +1080,27 @@ class AssignedQueue(Queue):
         self.assignment = assignment
         self.command = command
         self.original = assigned_members(snapshot)
+        self.withdrawn_items = assignment.reconciled_withdrawals(self.original)
+        if self.withdrawn_items:
+            self.original = {a: row for a, row in self.original.items() if a not in self.withdrawn_items}
         self.assigned_artwork_version = artwork.artwork_version(snapshot)
+        self.assigned_look_review_version = snapshot["lookReviewVersion"]
         self.readable_text_review = snapshot.get("readableTextReview") is True
         self.text_target_language = snapshot.get("textTargetLanguage")
+        self.group_market_review = snapshot.get("groupMarketReview") is True
+        self.individual_market_review = snapshot.get("individualMarketReview") is True
+        self.scene_scoped_costume = snapshot.get("sceneScopedCostume") is True
+        self.individual_market_brief = snapshot.get("individualMarketBrief", {})
+        self.claim_protocol = snapshot.get("claimBeforeGrouping") is True
+        self.observed_run = None
         self.delivery_images = {}
+        record = read_record(assignment.folder / "dispatch.json")
+        transfer = repaint_handoff.transfer_info(record)
+        if transfer and command not in {"stage-review-batch", "start", "deliver-groups", "verify-uploads",
+                                        "review-video", "candidate-frames"}:
+            raise ValueError("本轮交接仅允许指定批次的本地归档、开工、回传与回读")
+        self.batch_preparation = (repaint_handoff.batch_preparation_path(assignment.folder, transfer["batchId"])
+                                  if transfer else None)
 
     def check_group_scope(self, snapshot):
         for member in snapshot["members"]:
@@ -1009,13 +1112,40 @@ class AssignedQueue(Queue):
             check_scope(self.workdir(self.assignment.project, run), self.assignment.project, run, row)
 
     def request(self, path, method="GET", **kwargs):
-        self.assignment.check_request(self.command, self.original, path, method, kwargs, images=self.delivery_images)
+        self.assignment.check_request(self.command, self.original, path, method, kwargs, images=self.delivery_images,
+                                      claim_protocol=self.claim_protocol, observed_run=self.observed_run)
+        if method in {"PATCH", "POST", "DELETE"}:
+            folder = self.assignment.folder
+            dispatch = read_record(folder / "dispatch.json")
+            if repaint_handoff.transfer_info(dispatch):
+                self.check_write_hold(self.assignment.project, self.assignment.seed)
+                batch = repaint_handoff.load_batch(folder, dispatch)
+                task = self.detail(self.assignment.project)
+                repaint_handoff.validate_groups(batch, task, folder)
+                if method == "PATCH":
+                    repaint_handoff.check_staged(self, batch)
+                if method == "POST":
+                    expected = {g["assetId"]: g["sha256"] for g in batch["groups"]}
+                    if self.command != "deliver-groups" or self.delivery_images != expected:
+                        raise ValueError("只能提交本轮复审批次中的代表项和 PNG 摘要")
         reply = super().request(path, method, **kwargs)
         if method == "GET" and path == "/projects/" + self.assignment.project:
             if reply.get("projectId") != self.assignment.project:
                 raise ValueError("平台项目详情与派单项目不符")
+            task = reply.get("repaintTask") or {}
+            if self.withdrawn_items:
+                if task.get("status") not in (2, 3):
+                    raise ValueError("撤项对账仅适用于已开工的原轮次")
+                self.assignment.check_task(task, self.original, claim_protocol=self.claim_protocol)
+                for row in task["items"]:
+                    prior = self.original[row["assetId"]]
+                    if row["assetId"] != prior["assetId"] or artwork.member_ids(row["memberIds"]) != artwork.member_ids(prior["memberIds"]):
+                        raise ValueError("撤项后保留的代表或成员已变化")
             if self.command != "prepare-links":
-                self.assignment.check_task(reply.get("repaintTask") or {}, self.original)
+                self.assignment.check_task(task, self.original, claim_protocol=self.claim_protocol)
+            elif self.claim_protocol:
+                self.assignment.check_members(task, self.original)
+                self.observed_run = task["runId"]
         return reply
 
     def check_artwork_upload(self, project, task, item, file, digest):
@@ -1044,7 +1174,15 @@ def main():
     denied.add_argument("project")
     denied.add_argument("run")
     denied.add_argument("file", type=Path)
+    move = commands.add_parser("transfer-round", help="调度窗口移交一个待领取的轮次，登记单独复审清单；保留系统审批")
+    for arg in ("project", "run", "previous_thread", "new_thread"):
+        move.add_argument(arg)
+    move.add_argument("manifest", type=Path)
+    move.add_argument("sha256")
     commands.add_parser("dispatch-settings", help="只读查询本部署的队列授权出处、交接路径和并发配置")
+    stage = commands.add_parser("stage-review-batch", help="在本轮隔离目录归档已目视验收的图和定脸，平台只读")
+    stage.add_argument("project")
+    stage.add_argument("manifest", type=Path)
     reviewer = commands.add_parser("window-review", help="读取指定执行窗口最近实际生效的审批人")
     reviewer.add_argument("thread_id")
     for name in ("capture-dispatch", "assigned-task", "dispatch-context"):
@@ -1077,6 +1215,7 @@ def main():
             cmd.add_argument("--category", action="append", default=[])
             cmd.add_argument("--catalog-id", required=True)
             cmd.add_argument("--reason", required=True)
+            cmd.add_argument("--market-look", type=Path, help="新版单人首次选脸的目标国家、年代和选角依据 JSON")
     staged_prompt = commands.add_parser("group-prompt", help="按已归组的项目资料生成本地出图提示词")
     staged_prompt.add_argument("project")
     staged_prompt.add_argument("input_id")
@@ -1099,6 +1238,11 @@ def main():
     accept.add_argument("--face-review", type=Path, help="本组人物与项目定脸的目视验收 JSON")
     accept.add_argument("--text-review", type=Path, help="最终 PNG 的逐处文字抄录及语言验收 JSON")
     accept.add_argument("--no-deliver", action="store_true", help="核验输入并归档 PNG，仅返回本地验收记录")
+    correction = commands.add_parser("correct-confirmed-face", help="结轮后按旧主图和本稿摘要修正已确认的单人人物")
+    for name in ("project", "run", "asset", "sha256"):
+        correction.add_argument(name)
+    correction.add_argument("file", type=Path)
+    correction.add_argument("--face-review", type=Path, required=True)
     send_groups = commands.add_parser("deliver-groups", help="匹配当前派单并回传已验收的分组成图")
     send_groups.add_argument("project")
     send_groups.add_argument("run")
@@ -1157,6 +1301,8 @@ def main():
         notice.add_argument(field)
     notice.add_argument("--review-ticket",required=True)
     args = parser.parse_args()
+    if args.cmd == "correct-confirmed-face" and not (args.env == "prod" and args.assigned_run):
+        parser.error("须使用原正式服派单窗口办理结轮修图")
     casting_commands = {"cast-inventory", "face-options", "face-choice", "record-generation"}
     if args.env == "prod" and args.cmd in casting_commands and not args.assigned_run:
         parser.error("正式服须通过 --assigned-run 操作本轮选角与生成记录")
@@ -1197,9 +1343,9 @@ def main():
             args.no_deliver = True
         elif args.cmd == "resume-uploads":
             args.pending_only = True
-    scoped_commands = {"prepare-links", "start", "task-inputs", "review-video", "candidate-frames", "record-identity-review", "group-inputs",
-                       "group-prompt", "redraw-group", "accept-group", "deliver-groups", "resume-uploads", "verify-uploads"} | casting_commands
-    scoped_commands.add("render-prompt")
+    scoped_commands = {"claim", "claim-status", "prepare-links", "start", "task-inputs", "review-video", "candidate-frames", "record-identity-review", "group-inputs",
+                       "group-prompt", "redraw-group", "accept-group", "deliver-groups", "resume-uploads", "verify-uploads", "stage-review-batch"} | casting_commands
+    scoped_commands.update({"correct-confirmed-face", "render-prompt"})
     if args.assigned_run or args.cmd in {"capture-dispatch", "assigned-task"}:
         if args.env != "prod" or (args.assigned_run and args.cmd not in scoped_commands):
             parser.error("该命令不在正式服已派单执行范围内")
@@ -1209,6 +1355,9 @@ def main():
                                 args.assigned_run or args.run)
         if args.cmd == "assigned-task":
             snapshot = assignment.snapshot()
+            batch_source = repaint_handoff.batch_review_source(assignment.folder, assignment.check_owner())
+            if batch_source:
+                snapshot["batchReviewSource"] = batch_source
             snapshot["windowReview"] = repaint_approval.window_review(os.environ.get("CODEX_THREAD_ID"))
             snapshot["projectInstructions"] = dispatch_context(assignment.runs, args.env, args.project,
                                                                assignment.seed, assignment.current_run())["projectInstructions"]
@@ -1251,7 +1400,9 @@ def main():
                 raise ValueError("归组方案必须覆盖原始派单的全部成员")
             # regroup reconciles a lost POST response against the persisted batch.
         else:
-            queue.detail(args.project)
+            task = queue.detail(args.project)
+            if queue.claim_protocol and task.get("status") in (1, 4) and args.cmd not in {"claim", "claim-status", "start"}:
+                repaint_claim.claimed_for_grouping(queue, args.project, assignment.seed, task)
     else:
         queue = Queue(configuration(args.env))
     ticket = getattr(args,"review_ticket",None)
@@ -1263,12 +1414,22 @@ def main():
         result = queue.pending()
     elif args.cmd in ("claim", "claim-status"):
         if not queue.claim_protocol:
-            parser.error("领取协议仅在对应测试部署启用")
+            parser.error("该轮未启用领取协议；正式服须在绑定窗口使用 --assigned-run")
         if args.cmd == "claim":
             result = repaint_claim.claim(queue, args.project, args.run)
         else:
             _, record = repaint_claim.saved(queue, args.project, args.run)
             result = repaint_claim.public(repaint_claim.inspect(queue, args.project, args.run, record))
+    elif args.cmd == "transfer-round":
+        if args.env != "prod" or queue.base != settings["prod"]["assigned_api_base"]:
+            parser.error("交接只适用于登记的正式服地址")
+        assignment = Assignment(queue.runs_dir, args.project, args.run)
+        result = repaint_handoff.transfer(queue, assignment, args.previous_thread, args.new_thread,
+                                         args.manifest, args.sha256)
+    elif args.cmd == "stage-review-batch":
+        if not args.assigned_run or not queue.batch_preparation:
+            parser.error("须由已移交本轮的窗口通过 --assigned-run 归档")
+        result = repaint_handoff.stage_artwork(queue, args.manifest)
     elif args.cmd == "begin-preparation":
         result = artwork.begin_preparation(queue, args.project)
     elif args.cmd == "prepare-links":
@@ -1301,7 +1462,8 @@ def main():
                                          page=args.page, refresh=args.refresh)
     elif args.cmd == "face-choice":
         result = artwork.casting.choose(queue, args.project, args.input_id, key=args.key,
-                                        categories=args.category, reason=args.reason, catalog_id=args.catalog_id)
+                                        categories=args.category, reason=args.reason, catalog_id=args.catalog_id,
+                                        market=read_record(args.market_look) if args.market_look else None)
     elif args.cmd == "redraw-group":
         result = artwork.redraw_group(queue, args.project, args.input_id, args.reason)
     elif args.cmd == "group-prompt":
@@ -1318,6 +1480,9 @@ def main():
         result = artwork.accept_artwork(queue, args.project, args.input_id, args.file, args.face_review,
                                         text_review=args.text_review,
                                         deliver_ready=not args.no_deliver)
+    elif args.cmd == "correct-confirmed-face":
+        queue.delivery_images = {args.asset: args.sha256}
+        result = artwork.correct_confirmed_face(queue, args.project, args.run, args.asset, args.sha256, args.file, args.face_review)
     elif args.cmd == "deliver-groups":
         images = None
         if args.image:
@@ -1331,6 +1496,12 @@ def main():
             queue.delivery_images = images
         queue.check_write_hold(args.project, args.run)
         result = artwork.deliver_groups(queue, args.project, args.run, images=images)
+        dispatch_path = queue.workdir(args.project, args.run) / "dispatch.json"
+        dispatch = read_record(dispatch_path) if dispatch_path.is_file() else {}
+        if repaint_handoff.transfer_info(dispatch):
+            result["batchVerification"] = verify_uploads(queue, args.project, args.run,
+                batch=repaint_handoff.load_batch(dispatch_path.parent, dispatch),
+                batch_id=dispatch["runTransfer"]["batchId"])
     elif args.cmd == "clean-cache":
         result = clean_cache(queue, args.apply)
     elif args.cmd == "start":
@@ -1381,7 +1552,15 @@ def main():
             if delivery is not None:
                 result["delivery"] = delivery
     elif args.cmd == "verify-uploads":
-        result = verify_uploads(queue, args.project, args.run, asset_ids=args.asset)
+        folder = queue.workdir(args.project, args.run)
+        dispatch = read_record(folder / "dispatch.json") if (folder / "dispatch.json").is_file() else {}
+        if repaint_handoff.transfer_info(dispatch):
+            batch = repaint_handoff.load_batch(folder, dispatch)
+            if args.asset is not None and set(args.asset) != {group["assetId"] for group in batch["groups"]}:
+                parser.error("移交批次须核验整份清单")
+            result = verify_uploads(queue, args.project, args.run, batch=batch, batch_id=dispatch["runTransfer"]["batchId"])
+        else:
+            result = verify_uploads(queue, args.project, args.run, asset_ids=args.asset)
     elif args.cmd == "notify-review":
         result = {"reviewNotice":notify_review(ticket,args.project,args.asset,args.variant)}
     elif args.cmd == "assets":

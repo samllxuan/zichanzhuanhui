@@ -19,6 +19,8 @@ from scripts.repaint_assignment import Assignment
 from scripts.repaint_delivery import PlatformError, write_record
 from test_repaint_artwork import Studio
 
+platform_request = repaint_queue.Queue.request
+
 
 class AssignedWorkerTests(unittest.TestCase):
     def setUp(self):
@@ -82,7 +84,21 @@ class AssignedWorkerTests(unittest.TestCase):
     def capture(self):
         self.run_command("capture-dispatch", self.project, self.seed, scoped=False)
 
-    def start_new_window(self, *, expect_text=False):
+    def test_withdrawals_must_match_the_frozen_run_and_singletons(self):
+        self.capture()
+        rows = repaint_queue.assigned_members(self.assignment.snapshot())
+        path = self.assignment.folder / "withdrawn-items.json"
+        note = dict(environment="prod", projectId=self.project, runId=self.seed, withdrawn=["A"],
+                    retained=["B"], originalDigest=repaint_queue.artwork.digest_record(rows))
+        write_record(path, note)
+        self.assertEqual(self.assignment.reconciled_withdrawals(rows), {"A"})
+        for change in ({"runId": self.next_run}, {"retained": ["A"]}, {"originalDigest": ""}):
+            write_record(path, dict(note, **change))
+            with self.assertRaises(ValueError):
+                self.assignment.reconciled_withdrawals(rows)
+
+    def start_new_window(self, *, expect_claim=False, expect_look=False, expect_solo=False, expect_scoped=False,
+                         expect_text=False):
         worker, scheduler = str(uuid4()), str(uuid4())
         owner = dict(self.owner, schedulerThreadId=scheduler, slotReserved=True, reservationId="slot",
                      authorizationThreadId=str(uuid4()), authorizationTurnId=str(uuid4()),
@@ -98,8 +114,13 @@ class AssignedWorkerTests(unittest.TestCase):
             if method == "thread/name/set":
                 return {}
             self.assertEqual(method, "turn/start")
-            self.assertIn("record-generation", params["input"][0]["text"])
-            self.assertEqual("本轮启用 readableTextReview" in params["input"][0]["text"], expect_text)
+            prompt = params["input"][0]["text"]
+            self.assertIn("record-generation", prompt)
+            self.assertEqual("groupVisual.peopleCount" in prompt, expect_look)
+            self.assertEqual("本轮启用 individualMarketReview" in prompt, expect_solo)
+            self.assertEqual("sceneScopedCostume" in prompt, expect_scoped)
+            self.assertEqual("本轮启用 readableTextReview" in prompt, expect_text)
+            self.assertEqual(f"claim {self.project} {self.seed}" in prompt, expect_claim)
             return {"turn": {"id": "isolated-turn"}}
         rpc.call.side_effect = call
         rpc.wait.return_value = "completed"
@@ -136,6 +157,8 @@ class AssignedWorkerTests(unittest.TestCase):
         inventory = self.run_command("cast-inventory", self.project)
         self.assertEqual(inventory["environment"], "prod")
         group, = self.run_command("group-inputs", self.project)["items"]
+        self.assertNotIn("costumeAssessment", group)
+        self.assertNotIn("lookReviewVersion", group)
         key = group["inputId"]
         image = work / "result.png"
         Image.new("RGB", (32, 24), "navy").save(image)
@@ -213,6 +236,259 @@ class AssignedWorkerTests(unittest.TestCase):
         self.assertEqual(self.assignment.snapshot()["artworkVersion"], 1)
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             self.run_command("cast-inventory", self.project)
+
+    def test_new_production_claim_precedes_grouping_and_survives_lost_reply(self):
+        self.run_claimed_project(ensemble=False)
+
+    def test_new_production_ensemble_recovers_and_delivers_only_corrected_png(self):
+        self.run_claimed_project(ensemble=True)
+
+    def test_production_costume_requirement_is_selected_by_dispatch_not_plan(self):
+        config = self.root / "runs" / ".dispatch" / "scheduler.json"
+        write_record(config, {"environment": "prod", "artworkVersion": 2, "lookReviewVersion": 2})
+        for item in self.api.task["items"]:
+            item["type"] = "character"
+        for item in self.api.items.values():
+            item.update(type="character", character={"subjectKind": "individual"})
+        self.capture()
+        rule = {"category": "dress", "purpose": "晚宴", "mustKeep": ["礼裙"],
+                "editable": "配色与衣袖", "memberEvidence": {"A": "入场全身镜头", "B": "同场转身"}}
+        plan = self.assignment.folder / "plan.json"
+        write_record(plan, {"environment": "prod", "projectId": self.project, "runId": self.seed,
+                            "lookReviewVersion": 1, "groups": [{"assetIds": ["A", "B"], "costumeRequirement": rule}]})
+        self.run_command("prepare-links", self.project, plan, "--repaint")
+        group, = self.run_command("group-inputs", self.project)["items"]
+        self.assertEqual((group["lookReviewVersion"], group["costumeRequirement"]), (2, rule))
+        self.assertNotIn("layout", group)
+
+    def run_claimed_project(self, *, ensemble):
+        settings = self.root / "runs" / ".dispatch" / "scheduler.json"
+        write_record(settings, {"environment": "prod", "claimBeforeGrouping": True, "artworkVersion": 2,
+                                "lookReviewVersion": 2 if ensemble else 1, "groupMarketReview": True})
+        if ensemble:
+            self.api.task.update(targetCountry="KR", costumeLocalization="auto")
+            for item in self.api.task["items"]:
+                item["type"] = "character"
+            for item in self.api.items.values():
+                item.update(type="character", character={"subjectKind": "group"}, name="宴会女宾",
+                            description="剧情要求穿橙色礼裙出席晚宴。")
+        self.capture()
+        write_record(settings, {"environment": "prod", "claimBeforeGrouping": True, "artworkVersion": 2})
+        self.capture()
+        self.assertEqual(self.assignment.snapshot()["lookReviewVersion"], 2 if ensemble else 1)
+        self.assertTrue(self.assignment.snapshot()["claimBeforeGrouping"])
+        self.start_new_window(expect_claim=True, expect_look=ensemble)
+        plan = self.assignment.folder / "plan.json"
+        write_record(plan, {"environment": "prod", "projectId": self.project, "runId": self.seed,
+                            "groups": [{"assetIds": ["A", "B"]}]})
+        attempts = []
+        lost_link_reply = True
+        base = repaint_queue.settings["prod"]["assigned_api_base"]
+
+        def server(method, url, *, headers, **kwargs):
+            nonlocal lost_link_reply
+            path = url.removeprefix(base)
+            status = self.api.task["status"]
+            run = self.api.task["runId"]
+            proof = headers.get("X-Repaint-Claim-Token") == "sample-proof"
+            if path.endswith("/claim") and method == "POST":
+                self.assertEqual(kwargs["json"], {})
+                self.assertTrue(path.endswith("/" + self.seed + "/claim"))
+                attempts.append(headers["Idempotency-Key"])
+                self.api.task["status"] = 4
+                if len(attempts) == 1:
+                    raise requests.Timeout()
+                result = {"runId": run, "claimToken": "sample-proof", "status": 4}
+            elif path.endswith("/claim"):
+                self.assertTrue(path.endswith("/" + run + "/claim"))
+                result = {"runId": run, "status": status, "owned": proof, "claimId": "owner",
+                          "manifestToken": "current-manifest" if proof and status == 4 else None}
+            elif path.endswith("/asset-links") and method == "POST":
+                self.assertTrue(proof)
+                self.assertEqual(status, 4)
+                result = {**self.transport(path, method, **kwargs), "status": 4}
+                if not kwargs["json"]["dryRun"] and lost_link_reply:
+                    lost_link_reply = False
+                    raise requests.Timeout()
+            elif method == "PATCH":
+                self.assertTrue(proof)
+                self.assertEqual(status, 4)
+                self.assertEqual(kwargs["json"], {"repaintStatus": 3, "runId": self.next_run,
+                                                  "manifestToken": "current-manifest"})
+                self.api.task["status"] = 3
+                result = {"runId": run, "status": 3}
+            else:
+                if path.endswith("/candidates"):
+                    self.assertTrue(proof)
+                result = self.transport(path, method, **kwargs)
+            return MagicMock(status_code=200, **{"json.return_value": result})
+
+        with patch.object(repaint_queue.Queue, "request", platform_request), \
+                patch.object(repaint_queue.requests, "request", side_effect=server):
+            with self.assertRaisesRegex(ValueError, "先在原派单窗口 claim"):
+                self.run_command("prepare-links", self.project, plan, "--repaint")
+            self.assertEqual(self.api.task["status"], 1)
+            with self.assertRaises(requests.Timeout):
+                self.run_command("claim", self.project, self.seed)
+            picked, = self.run_command("poll", scoped=False)["prepareLinks"]
+            self.assertEqual((picked["seedRunId"], picked["claimed"]), (self.seed, False))
+            receipt = self.run_command("claim", self.project, self.seed)
+            self.assertEqual((receipt["status"], receipt["owned"]), (4, True))
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0], attempts[1])
+            self.assertNotIn("claimToken", receipt)
+            with self.assertRaises(requests.Timeout):
+                self.run_command("prepare-links", self.project, plan, "--repaint")
+            regroup, = self.run_command("poll", scoped=False)["prepareLinks"]
+            self.assertEqual((regroup["runId"], regroup["effectiveRunId"], regroup["claimed"]),
+                             (self.seed, self.next_run, True))
+            linked = self.run_command("prepare-links", self.project, plan, "--repaint")
+            self.assertEqual((linked["dispatch"]["runId"], linked["dispatch"]["status"]), (self.next_run, 4))
+            resumed, = self.run_command("poll", scoped=False)["resume"]
+            self.assertEqual((resumed["seedRunId"], resumed["readyToStart"]), (self.seed, True))
+            with patch("sys.stdin") as stdin, patch("scripts.repaint_approval.wait_for_release",
+                                                    return_value="terminal-closed"):
+                stdin.isatty.return_value = True
+                self.assertTrue(self.run_command("start", self.project, self.next_run, "--no-deliver")["working"])
+            self.assertEqual(self.api.task["status"], 3)
+            group, = self.run_command("group-inputs", self.project)["items"]
+            if ensemble:
+                accepted = self.review_ensemble(group)
+            else:
+                image = self.assignment.folder / "scene.png"
+                Image.new("RGB", (16, 9)).save(image)
+                accepted = self.run_command("accept-group", self.project, group["inputId"], image)
+            self.run_command("deliver-groups", self.project, self.next_run, "--image", "A=" + accepted["sha256"])
+            self.run_command("deliver-groups", self.project, self.next_run, "--image", "A=" + accepted["sha256"])
+            self.assertEqual(self.api.uploads, ["A"])
+            self.assertTrue(self.run_command("verify-uploads", self.project, self.next_run)["complete"])
+            self.assertFalse(self.api.run_tokens)
+
+    def review_ensemble(self, group):
+        self.assertEqual((group["lookReviewVersion"], group["palettePolicy"], group["layout"]),
+                         (2, "redesign", "groupPortrait"))
+        self.assertNotIn("casting", group)
+        self.assertIs(group["groupMarketReview"], True)
+        key = group["inputId"]
+        work = self.assignment.folder
+        design, precheck, proof, png = (work / name for name in ("design.txt", "costume.json", "review.json", "group.png"))
+        design.write_text("三位宾客横向站立，正脸平视", encoding="utf8")
+        review = {"projectId": self.project, "scopeId": key, "assetId": "A", "source": "description",
+                  "evidence": "本场宴会明示着装", "lookupResult": "邻镜未见完整衣身", "constraints": "晚宴着装",
+                  "expectedPeopleCount": 3, "peopleCountEvidence": "邻镜三位宾客一起入场",
+                  "storyColors": {"礼裙": {"color": "橙色", "evidence": "本场剧情规定"}},
+                  "outfit": "橙色单肩礼裙", "designedCategory": "dress"}
+        rule = group["costumeAssessment"]
+        retained = set(rule["mustKeep"]) | set(rule.get("requiredPieces", {}).values()) | {"dress"}
+        review["marketLook"] = {
+            "targetCountry": "KR", "era": "当代", "storyRole": "赴宴女宾", "casting": "三位不同年龄的来宾",
+            "hairMakeup": "简洁的低盘发和自然妆面", "wardrobeBasis": "当地城市正式晚宴的装束",
+            "knownPeople": [], "keepReasons": {k: {"source": "story", "reference": "本场宴会的指定着装",
+                                                  "reason": "橙色礼裙标识应邀入席者"} for k in retained}}
+        args = ["group-prompt", self.project, key, design, "--costume-review", precheck, "--json"]
+        for outfit, category in (("蓝色单肩礼裙", "dress"), ("橙色阔腿裤", "trousers")):
+            write_record(precheck, dict(review, outfit=outfit, designedCategory=category))
+            with self.assertRaises(repaint_queue.artwork.costume.CostumeMismatch):
+                self.run_command(*args)
+        write_record(precheck, review)
+        generated = self.run_command(*args)
+        self.assertIn("3 人同框", generated["prompt"])
+        self.assertIn(review["marketLook"]["hairMakeup"], generated["prompt"])
+        self.assertEqual(self.run_command("group-inputs", self.project)["items"][0]["confirmedLook"]["expectedPeopleCount"], 3)
+        for n in (2, 3):
+            if n == 3:
+                self.run_command("redraw-group", self.project, key, "--reason", "补齐第三位宾客")
+                generated = self.run_command(*args)
+            Image.new("RGB", (32, 20), (200, 100, n)).save(png)
+            trace = self.run_command("record-generation", self.project, key, generated["generationId"], png)
+            visual = {"category": "dress", "ensemble": "橙色礼裙可见连续裙摆", "colors": {"礼裙": "橙色"},
+                      "retained": {k: "全员同款宴会礼裙" for k in group["costumeAssessment"]["mustKeep"]}}
+            write_record(proof, {**trace, "decision": "approved", "observation": "宾客并肩站立",
+                                 "costumeObservation": "橙色礼裙，腰侧斜裁", "costumeVisual": visual,
+                                 "groupVisual": {"peopleCount": n, "composition": f"{n} 人横排静立", "atRest": True,
+                                                 "marketLook": {"targetCountry": "KR", "matchesDesign": True, "knownFaces": {},
+                                                                "casting": "三位年龄有别的女宾", "hairMakeup": "低髻淡妆",
+                                                                "wardrobe": "宴会灯光下可见橙色单肩礼裙"},
+                                                 "standingRow": True, "allFacingCamera": True,
+                                                 "singleFrame": True, "eachPersonOnce": True}})
+            accept = ["accept-group", self.project, key, png, "--face-review", proof, "--no-deliver"]
+            if n == 2:
+                with self.assertRaisesRegex(ValueError, "人数"):
+                    self.run_command(*accept)
+                self.assertEqual(self.api.uploads, [])
+        return self.run_command(*accept)
+
+    def test_old_dispatch_does_not_adopt_new_claim_protocol(self):
+        self.capture()
+        path = self.assignment.folder / "dispatch-inputs.json"
+        old = read_record(path)
+        old.pop("claimBeforeGrouping", None)
+        old.pop("lookReviewVersion", None)
+        old.pop("groupMarketReview", None)
+        write_record(path, old)
+        write_record(self.root / "runs" / ".dispatch" / "scheduler.json",
+                     {"environment": "prod", "claimBeforeGrouping": True, "artworkVersion": 2, "lookReviewVersion": 2})
+        self.capture()
+        self.assertEqual(read_record(path), old)
+        self.assertFalse(self.assignment.snapshot()["claimBeforeGrouping"])
+        self.assertFalse(self.assignment.snapshot()["groupMarketReview"])
+        self.assertEqual(self.assignment.snapshot()["lookReviewVersion"], 1)
+
+    def test_existing_v2_dispatch_keeps_original_ensemble_policy_after_deployment(self):
+        config = self.root / "runs" / ".dispatch" / "scheduler.json"
+        setup = {"environment": "prod", "artworkVersion": 2, "lookReviewVersion": 2}
+        write_record(config, setup)
+        self.capture()
+        original = (self.assignment.folder / "dispatch-inputs.json").read_bytes()
+        write_record(config, dict(setup, groupMarketReview=True, individualMarketReview=True))
+        self.capture()
+        self.assertEqual(original, (self.assignment.folder / "dispatch-inputs.json").read_bytes())
+        self.assertFalse(self.assignment.snapshot()["groupMarketReview"])
+        self.assertFalse(self.assignment.snapshot()["individualMarketReview"])
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            self.run_command("claim", self.project, self.seed)
+        self.assertFalse(self.writes)
+
+    def test_new_solo_market_captured_once_and_forwarded_after_regroup(self):
+        config = self.root / "runs" / ".dispatch" / "scheduler.json"
+        setup = {"environment": "prod", "artworkVersion": 2, "lookReviewVersion": 2, "individualMarketReview": True}
+        write_record(config, setup)
+        self.api.task.update(targetCountry="US", sourceEra={"period": "近代"}, costumeLocalization="auto")
+        for item in self.api.task["items"]:
+            item["type"] = "character"
+        for row in self.api.items.values():
+            row.update(type="character", character={"subjectKind": "individual"})
+        self.capture()
+        self.assertTrue(self.assignment.snapshot()["individualMarketReview"])
+        recorded = (self.assignment.folder / "dispatch-inputs.json").read_bytes()
+        write_record(config, dict(setup, individualMarketReview=False))
+        self.capture()
+        self.assertEqual((self.assignment.folder / "dispatch-inputs.json").read_bytes(), recorded)
+        self.start_new_window(expect_look=True, expect_solo=True, expect_scoped=True)
+        plan = self.assignment.folder / "plan.json"
+        write_record(plan, {"environment": "prod", "projectId": self.project, "runId": self.seed,
+                            "groups": [{"assetIds": ["A", "B"]}]})
+        self.run_command("prepare-links", self.project, plan, "--repaint")
+        group, = self.run_command("group-inputs", self.project)["items"]
+        self.assertTrue(group["individualMarketReview"])
+        self.assertTrue(group["sceneScopedCostume"])
+        self.assertEqual(group["individualMarketBrief"], {"targetCountry": "US", "sourceEra": {"period": "近代"},
+                                                        "costumeLocalization": "auto"})
+        self.assertEqual(self.api.task["runId"], self.next_run)
+
+    def test_existing_solo_dispatch_resumes_without_scene_scoped_costume(self):
+        config = self.root / "runs" / ".dispatch" / "scheduler.json"
+        write_record(config, {"environment": "prod", "artworkVersion": 2, "lookReviewVersion": 2, "individualMarketReview": True})
+        self.capture()
+        snapshot = self.assignment.folder / "dispatch-inputs.json"
+        previous = read_record(snapshot)
+        del previous["sceneScopedCostume"]
+        write_record(snapshot, previous)
+        old_bytes = snapshot.read_bytes()
+        self.capture()
+        self.assertEqual(snapshot.read_bytes(), old_bytes)
+        self.assertFalse(self.assignment.snapshot()["sceneScopedCostume"])
+        self.start_new_window(expect_look=True, expect_solo=True, expect_scoped=False)
 
     def test_existing_dispatch_does_not_acquire_new_text_rule(self):
         self.capture()

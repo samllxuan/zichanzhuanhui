@@ -17,13 +17,14 @@ if __package__:
     from . import repaint_claim
     from . import repaint_casting as casting
     from . import repaint_group_portrait as ensemble
+    from . import repaint_individual_market as individual_market
     from . import repaint_costume as costume
     from . import repaint_readable_text as readable_text
     from .repaint_costume import check_costume
     from .check_scene_ratio import check_scene_header
     from .repaint_cleanup import io_path, read_record
-    from .repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, reconcile_completed, record_name,
-                                   local_ratio_hold, source_version, upload_lock, verified_ratio_crop, write_record)
+    from .repaint_delivery import (MAX_BYTES, PlatformError, check_receipt, check_scope, content_type, media_digest, member_ids, reconcile_completed, record_name,
+                                   local_ratio_hold, primary_digest, source_version, upload_lock, verified_ratio_crop, write_record)
     from .repaint_inputs import project_brief, render_group_prompt, select_source
     from .repaint_links import check_phase, intake_sources, plan_groups
     from .repaint_lock import acquire
@@ -32,24 +33,28 @@ else:
     import repaint_claim
     import repaint_casting as casting
     import repaint_group_portrait as ensemble
+    import repaint_individual_market as individual_market
     import repaint_costume as costume
     import repaint_readable_text as readable_text
     from repaint_costume import check_costume
     from check_scene_ratio import check_scene_header
     from repaint_cleanup import io_path, read_record
-    from repaint_delivery import (MAX_BYTES, PlatformError, check_scope, content_type, media_digest, member_ids, reconcile_completed, record_name,
-                                  local_ratio_hold, source_version, upload_lock, verified_ratio_crop, write_record)
+    from repaint_delivery import (MAX_BYTES, PlatformError, check_receipt, check_scope, content_type, media_digest, member_ids, reconcile_completed, record_name,
+                                  local_ratio_hold, primary_digest, source_version, upload_lock, verified_ratio_crop, write_record)
     from repaint_inputs import project_brief, render_group_prompt, select_source
     from repaint_links import check_phase, intake_sources, plan_groups
     from repaint_lock import acquire
 
 
 def artwork_folder(queue, project):
+    scoped = getattr(queue, "batch_preparation", None)
+    if scoped is not None and project == queue.assignment.project:
+        return scoped / "artwork"
     return queue.workdir(project).parent / "pre-dispatch" / "artwork"
 
 
 def drawing_paused(queue, project):
-    scope = artwork_folder(queue, project) / "scope.json"
+    scope = queue.workdir(project).parent / "pre-dispatch" / "artwork" / "scope.json"
     if not scope.is_file():
         return False
     config = read_record(scope)
@@ -123,9 +128,26 @@ def check_face_review(folder, snapshot, approval, *, for_delivery=False):
     if collective:
         if artwork_version(snapshot) == 2 and generation.get("layout") != "groupPortrait":
             raise ValueError("这份群像沿用了旧版人物视图提示词，请按单画面群像重新生成")
-        ensemble.check_image(review)
+        ensemble.check_image(review, expected_count=generation.get("lookReview", {}).get("expectedPeopleCount"))
+        if snapshot.get("groupMarketReview"):
+            plan = ensemble.market_design(snapshot["projectBrief"], generation["costumeReview"],
+                                          generation.get("costumeRequirement", {}))
+            portraits = casting.ensemble_portraits(folder / "faces", snapshot, plan["knownPeople"])
+            recorded = generation.get("groupFaceDigests")
+            if recorded != {person: ref["sha256"] for person, ref in portraits.items()}:
+                raise ValueError("群像中的已定脸与本次生成使用的参考图不一致")
+            ensemble.check_market_image(review, plan, portraits)
         return
+    if snapshot.get("individualMarketReview"):
+        individual_market.check_image(review, generation["costumeReview"]["marketLook"])
+        if snapshot.get("sceneScopedCostume"):
+            visual = review["costumeVisual"]
+            individual_market.check_scene_fields(generation["costumeReview"]["outfit"], review["marketLook"]["wardrobe"],
+                                                 review["costumeObservation"], *(visual[k] for k in ("front", "side", "back")))
     faces = folder / "faces"
+    if (generation.get("castingSelection") or {}).get("source") == "platform":
+        casting.check_review(faces, snapshot, review, generation=generation)
+        return
     cast = read_record(faces / "cast.json")
     person = review.get("personId")
     assigned = cast.get("assetPersonIds")
@@ -142,7 +164,7 @@ def check_face_review(folder, snapshot, approval, *, for_delivery=False):
             or hashlib.sha256(portrait.read_bytes()).hexdigest() != review.get("portraitSha256")):
         raise ValueError("验收使用的正脸与该人物当前定脸不一致")
     if snapshot["environment"] == "test" or artwork_version(snapshot) == 2:
-        casting.check_review(faces, snapshot, review)
+        casting.check_review(faces, snapshot, review, generation=generation if snapshot.get("individualMarketReview") else None)
 
 
 def approved_image(folder, ids, key):
@@ -284,9 +306,10 @@ def dispatch_problem(queue, project, task, *, require_verified=False):
             coverage = {"expectedAssets": len(required), "receivedAssets": len(seen),
                         "missingMembers": sorted(required - seen)}
         receipt, groups = verified_plan(queue, project)
+        withdrawn = getattr(queue, "withdrawn_items", set())
         if receipt.get("boundRunId") == run and receipt.get("dispatchedItems") is not None:
             current = {row["assetId"]: member_ids(row["memberIds"]) for row in task["items"]}
-            if current != receipt["dispatchedItems"]:
+            if current != {a: ids for a, ids in receipt["dispatchedItems"].items() if a not in withdrawn}:
                 raise ValueError("平台代表项或成员与已核验的派单清单不符")
         if require_verified and receipt.get("afterRunId") == run:
             raise ValueError("关联方案适用于本轮结束后，请先核对当前派单分组")
@@ -310,13 +333,13 @@ def dispatch_problem(queue, project, task, *, require_verified=False):
                 if saved.get("runId") not in (None, run):
                     raise ValueError("原派单已被替换，请核对本次轮次")
                 delivered_to = {row["assetId"]: member_ids(row["memberIds"]) for row in task["items"]}
-                if delivered_to != saved["items"]:
+                if delivered_to != {a: ids for a, ids in saved["items"].items() if a not in withdrawn}:
                     raise ValueError("实际派单代表项或成员与核验预览不一致")
         planned = {a for group in groups for a in group}
         required = set(member_ids(scope["assetIds"])) if scope is not None else planned
         if not required or required - planned:
             raise ValueError("关联方案没有覆盖本次待转绘资产")
-        expected = {tuple(group) for group in groups if required.intersection(group)}
+        expected = {tuple(group) for group in groups if (required - withdrawn).intersection(group)}
         expected_assets = {a for group in expected for a in group}
         if actual != expected:
             return {"reason": "dispatch-groups-mismatch", "detail": "派单清单与核验分组不一致",
@@ -439,17 +462,33 @@ def group_snapshot(queue, project, ids, brief, *, retry_reads=False, plan=None):
     version = artwork_version(plan)
     if getattr(queue, "assigned_artwork_version", version) != version:
         raise ValueError("分组规则版本与原始派单不一致")
+    if getattr(queue, "assigned_look_review_version", plan.get("lookReviewVersion", 1)) != plan.get("lookReviewVersion", 1):
+        raise ValueError("主体与服饰验收版本与原始派单不一致")
     if version == 2:
         snapshot.update(artworkVersion=version, artworkScope=plan.get("preparationId") or plan.get("afterRunId") or "initial")
         if text_review_applies(queue, members[0]):
             snapshot.update(readableTextReview=True, textTargetLanguage=queue.text_target_language)
             snapshot["projectBrief"] = {**brief, "targetLanguage": queue.text_target_language}
-    if queue.environment == "test" and casting.human(snapshot):
+    if (queue.environment == "test" or plan.get("lookReviewVersion") == 2) and casting.human(snapshot):
         if plan.get("lookReviewVersion") == 2 and version == 2:
             snapshot["lookReviewVersion"] = 2
-            if costume.project_palette(queue, project) == "redesign":
+            palette = costume.project_palette(queue, project)
+            if queue.environment == "prod" and palette is None:
+                raise ValueError("缺少本轮配色档案，请核对原领取或准备记录")
+            if palette == "redesign":
                 snapshot["palettePolicy"] = "redesign"
-            ensemble.subject(members)
+            subject = ensemble.subject(members)
+            if (queue.environment == "prod" and getattr(queue, "individual_market_review", False)
+                    and (subject is None or subject["subjectKind"] == "individual")):
+                snapshot["individualMarketReview"] = True
+                if getattr(queue, "scene_scoped_costume", False):
+                    snapshot["sceneScopedCostume"] = True
+                # Keep the source brief unchanged for a possible ensemble with missing subjectKind.
+                snapshot["individualMarketBrief"] = queue.individual_market_brief
+            if (queue.environment == "prod" and getattr(queue, "group_market_review", False)
+                    and brief.get("costumeLocalization") == "auto" and brief.get("targetCountry")
+                    and (subject is None or subject["subjectKind"] == "group")):
+                snapshot["groupMarketReview"] = True
             colors = costume.source_garment_colors(members)
             if colors:
                 snapshot["sourceGarmentColors"] = colors
@@ -458,9 +497,9 @@ def group_snapshot(queue, project, ids, brief, *, retry_reads=False, plan=None):
         rule = next((r for group, r in costume.requirements(plan) if group == sorted(ids)), None)
         if rule:
             if version != 2:
-                raise ValueError("服饰品类检查需要启用逐稿登记的新测试样本")
+                raise ValueError("服饰品类检查需要启用逐稿登记")
             snapshot["costumeRequirement"] = rule
-        elif plan.get("automaticCostume") is True and version == 2:
+        elif (plan.get("automaticCostume") is True or snapshot.get("individualMarketReview")) and version == 2:
             snapshot["costumeAssessment"] = costume.assess_members(members, story_colors="lookReviewVersion" in snapshot)
     return snapshot, sources
 
@@ -494,6 +533,7 @@ def group_inputs(queue, project, *, retry_reads=False):
     if intake.is_file():
         required = set(read_record(intake)["assetIds"])
         groups = [ids for ids in groups if required.intersection(ids)]
+    role_rows = None
     for ids in groups:
         try:
             snapshot, urls = group_snapshot(queue, project, ids, brief, retry_reads=retry_reads, plan=plan)
@@ -524,6 +564,15 @@ def group_inputs(queue, project, *, retry_reads=False):
             items[-1]["layout"] = "groupPortrait"
         elif (queue.environment == "test" or artwork_version(snapshot) == 2) and casting.human(snapshot):
             try:
+                task = detail.get("repaintTask") or {}
+                if snapshot.get("lookReviewVersion") == 2 and task.get("runId"):
+                    if role_rows is None:
+                        role_rows = queue.assets(project, categories=("character",))["items"]
+                    refs = casting.confirmed_sources(queue, project, snapshot, task, folder / "faces", rows=role_rows)
+                    if refs:
+                        items[-1]["casting"] = {"personId": refs[0]["personId"], "confirmedFaceSources":
+                                                [{k: v for k, v in r.items() if k != "url"} for r in refs]}
+                        continue
                 person, choice, portrait = casting.casting_state(folder / "faces", snapshot)
                 items[-1]["casting"] = {"personId": person, "choice": choice, "hasPortrait": bool(portrait)}
             except (ValueError, FileNotFoundError, KeyError) as exc:
@@ -625,13 +674,12 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
     detail = queue.request("/projects/" + quote(project, safe=""))
     sources = validate_input(queue, project, snapshot, detail, brief=preparation_brief(queue, project, detail, plan))
     folder = artwork_folder(queue, project)
-    if not preview and (folder / "approvals" / (digest_record(member_ids(snapshot["members"])) + ".json")).exists():
-        redraw_group(queue, project, key, "已开始生成新版提示词")
     members = snapshot["members"]
     selected = [m for m in members if m["assetId"] == reference_asset] if reference_asset is not None else members
     if not selected:
         raise ValueError("选用的参考资产不在该组")
     look = None
+    brief = snapshot["projectBrief"]
     look_file = folder / "prompts" / key / "look-review.json"
     if snapshot.get("lookReviewVersion") == 2:
         pinned = read_record(look_file) if look_file.is_file() else {}
@@ -643,9 +691,22 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
             raise ValueError("请先查看原帧或邻镜，填写 subjectKind、subjectEvidence 确定单人或群像")
         if subject["subjectKind"] == "individual":
             costume_review = {**costume_review, "constraints": costume.scoped_constraints(members, review_data)}
-        colors = costume.story_colors(members, review_data, keep=snapshot["projectBrief"].get("costumeLocalization") == "keep",
+            if snapshot.get("individualMarketReview"):
+                brief = {**brief, **snapshot["individualMarketBrief"]}
+        colors = costume.story_colors(members, review_data, keep=brief.get("costumeLocalization") == "keep",
                                       redesign=snapshot.get("palettePolicy") == "redesign")
         look = {**subject, "storyColors": colors}
+        if subject["subjectKind"] == "individual" and snapshot.get("individualMarketReview"):
+            casting_plan = individual_market.check_casting(snapshot, costume_review.get("marketLook"))
+            look["marketEra"] = casting_plan["era"]
+        if subject["subjectKind"] == "group" and (not pinned or "expectedPeopleCount" in pinned):
+            look.update(ensemble.source_headcount(members, review_data))
+        if subject["subjectKind"] == "group" and snapshot.get("groupMarketReview"):
+            market = costume_review.get("marketLook")
+            people = market.get("knownPeople") if isinstance(market, dict) else None
+            if not isinstance(people, list) or not all(costume.nonempty(p) for p in people):
+                raise ValueError("本组须填写 marketLook 及实际入画的 knownPeople，纯群演填空数组")
+            look["knownPeople"] = sorted(people)
         if pinned and pinned != look:
             raise ValueError("本组已核定的主体或剧情颜色发生变化，请核对本组来源")
         group_portrait = subject["subjectKind"] == "group"
@@ -660,28 +721,48 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
         if requirement_file.is_file():
             rule = read_record(requirement_file)
             if isinstance(costume_review, dict) and costume_review.get("sourceAssessment") is not None:
-                if costume.resolve_assessment(assessment, costume_review, snapshot["projectBrief"]) != rule:
+                if costume.resolve_assessment(assessment, costume_review, brief) != rule:
                     raise ValueError("本套已核定的来源约束发生变化，请重新核验本组取材")
         else:
-            rule = costume.resolve_assessment(assessment, costume_review, snapshot["projectBrief"])
+            rule = costume.resolve_assessment(assessment, costume_review, brief)
     if rule:
         design, history = costume.current_design(design, costume_review, rule, group_portrait=group_portrait)
         extra.update(costumeRequirement=rule, costumeHistory=history,
-                     keepCostume=snapshot["projectBrief"].get("costumeLocalization") == "keep")
+                     keepCostume=brief.get("costumeLocalization") == "keep")
     prompt_members = [costume.wardrobe_member(m)[0] for m in selected] if look and not group_portrait else selected
+    market = None
+    if group_portrait and snapshot.get("groupMarketReview"):
+        market = ensemble.market_design(snapshot["projectBrief"], costume_review, rule or {})
+    solo_market = not group_portrait and snapshot.get("individualMarketReview")
+    scene_scoped = solo_market and snapshot.get("sceneScopedCostume")
+    market_role = market["storyRole"] if market else None
+    if solo_market:
+        market_direction = individual_market.design(snapshot, costume_review, rule)
+        market_role = costume_review["marketLook"]["storyRole"]
+        if scene_scoped:
+            # Full-series notes can describe the same actor's outfits in other scenes.
+            brief = {**brief, "sourceStorySetting": None}
+            individual_market.check_scene_fields(costume_review["outfit"], design, market_role,
+                                                 costume_review["marketLook"]["hairMakeup"], costume_review["marketLook"]["casting"])
     lettering = None
     if snapshot.get("readableTextReview"):
         extra["textPlan"] = readable_text.check_plan(snapshot["textTargetLanguage"], text_review, design, members)
         lettering = readable_text.direction(text_review)
-    prompt = render_group_prompt(snapshot["projectBrief"], prompt_members, design, group_portrait=group_portrait,
-                                 readable_text=lettering)
-    if snapshot.get("palettePolicy") == "redesign" and snapshot["projectBrief"].get("costumeLocalization") != "keep":
+    prompt = render_group_prompt(brief, prompt_members, design, group_portrait=group_portrait,
+                                 market_role=market_role, readable_text=lettering)
+    if solo_market:
+        prompt += "\n" + market_direction
+    if look and "expectedPeopleCount" in look:
+        prompt += f"\n本组共 {look['expectedPeopleCount']} 人同框，每人只出现一次。"
+    if snapshot.get("palettePolicy") == "redesign" and brief.get("costumeLocalization") != "keep":
         prompt += ("\n服装按本组已结合原片取材、资产简介、人物设定和本场剧情选定的配色与纹样绘制。"
                    "保留项目或剧情指定的局部特征，其余在正常景别应与原片一眼可辨。")
     if (queue.environment == "test" or artwork_version(snapshot) == 2) and casting.human(snapshot):
-        direction, review = check_costume(costume_review, queue, project, key, selected, snapshot["projectBrief"],
+        direction, review = check_costume(costume_review, queue, project, key, selected, brief,
                                           sources, (detail.get("repaintTask") or {}).get("runId"))
-        if rule and rule["category"] == "free" and review["source"] == "frame" and review.get("visibleDifference"):
+        if scene_scoped:
+            direction = individual_market.scene_costume_direction(review, keep=brief.get("costumeLocalization") == "keep")
+        elif rule and rule["category"] == "free" and review["source"] == "frame" and review.get("visibleDifference"):
             comparison = review["visibleDifference"]
             if comparison.startswith(("原帧", "原片", "旧款")):
                 # Source facts remain attached to this generation. The image service
@@ -691,33 +772,61 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
         extra["costumeReview"] = review
     if extra.get("costumeReview") and not group_portrait:
         faces = artwork_folder(queue, project) / "faces"
-        casting.refresh_minor_inventory(queue, project, faces, detail.get("repaintTask") or {}, members=members)
-        person, choice, portrait = casting.casting_state(faces, snapshot)
-        face = casting.selected_reference(faces, choice, portrait)
-        if artwork_version(snapshot) == 2:
-            extra["castingSelection"] = casting.selection(person, choice)
+        task = detail.get("repaintTask") or {}
+        refs = casting.confirmed_sources(queue, project, snapshot, task, faces)
+        if snapshot.get("lookReviewVersion") == 2 and task.get("runId"):
+            extra["confirmedCastChecked"] = True
+        crop = costume_review.get("confirmedFaceCrop")
+        if crop is not None:
+            if (not isinstance(crop, list) or len(crop) != 4 or any(type(n) is not int for n in crop)
+                    or not costume_review.get("confirmedFaceAssetId") or not costume_review.get("confirmedFaceVariantId")):
+                raise ValueError("沿用定脸时须指定已确认的同人主图资产、版本及正脸裁区的四个整数坐标")
+        if refs or crop is not None:
+            extra["castingSelection"], face = casting.confirmed_reference(
+                faces, refs, costume_review.get("confirmedFaceAssetId"),
+                variant=costume_review.get("confirmedFaceVariantId"), crop=crop, pin=not preview)
+        else:
+            casting.refresh_minor_inventory(queue, project, faces, task, members=members)
+            person, choice, portrait = casting.casting_state(faces, snapshot)
+            if (snapshot.get("individualMarketReview") and choice and not choice.get("portraitSha256")
+                    and choice.get("marketCasting") != casting_plan):
+                raise ValueError("首次定脸须与本轮 face-choice 核定的目标国家、年代及选角依据一致")
+            face = casting.selected_reference(faces, choice, portrait)
+            if artwork_version(snapshot) == 2:
+                extra["castingSelection"] = casting.selection(person, choice)
         if face:
             extra["faceReference"] = str(face)
             if artwork_version(snapshot) == 2:
                 extra["faceReferenceSha256"] = hashlib.sha256(face.read_bytes()).hexdigest()
             prompt += f"\n人物面部参考图（作为图像输入附上）：{face}\n沿用参考图的面孔，按本组剧情设计妆发服饰。"
+            if scene_scoped:
+                prompt += "参考只用于五官与面部轮廓，发饰、耳饰、领口和衣件以本场明确选用的造型为准。"
     if look is not None:
         extra["lookReview"] = look
         costume.check_required_palette(rule or {}, look["storyColors"])
         costume.check_story_colors(look["storyColors"], review["outfit"], cohorts=review.get("cohorts"))
 
     if rule:
-        prompt += "\n本场用途与必留特征：" + "、".join([rule["purpose"], *rule["mustKeep"]])
+        if not scene_scoped:
+            prompt += "\n本场用途与必留特征：" + "、".join([rule["purpose"], *rule["mustKeep"]])
         costume.validate_sent(prompt, rule, review, group_portrait=group_portrait)
     if look is not None:
         directions = prompt.partition("\n本组转绘设计\n")[2]
         costume.check_color_directions(look["storyColors"], directions)
     if group_portrait:
+        if market:
+            portraits = casting.ensemble_portraits(folder / "faces", snapshot, market["knownPeople"])
+            prompt += "\n" + ensemble.market_direction(market, portraits)
+            extra["groupFaceDigests"] = {person: ref["sha256"] for person, ref in portraits.items()}
         ensemble.check_layout(prompt.partition("\n本组转绘设计\n")[2])
     record = {"inputId": key, "referenceAssetId": selected[0]["assetId"] if len(selected) == 1 else None,
               "referenceAssetIds": member_ids(selected), **extra, "prompt": prompt}
     if preview:
         return {"prompt": prompt, "generationId": None} if structured else prompt
+    if (folder / "approvals" / (digest_record(member_ids(members)) + ".json")).exists():
+        redraw = redraw_group(queue, project, key, "已开始生成新版提示词")
+        if redraw.get("alreadyDelivered"):
+            record["postCloseDraft"] = True
     traced = artwork_version(snapshot) == 2 and (casting.human(snapshot) or snapshot.get("readableTextReview"))
     if traced:
         record["attemptId"] = uuid.uuid4().hex
@@ -735,8 +844,76 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
                 if requirement_file.exists() and read_record(requirement_file) != rule:
                     raise ValueError("本套造型已有其他已核定的来源约束，请回读取材")
                 write_record(requirement_file, rule)
-            write_record(path.parent / "current-generation.json", {"generationId": digest})
+            if not record.get("postCloseDraft"):
+                write_record(path.parent / "current-generation.json", {"generationId": digest})
     return {"prompt": prompt, "generationId": digest if traced else None} if structured else prompt
+
+
+def correct_confirmed_face(queue, project, run, asset, digest, file, review_path):
+    check_access(queue, project)
+    task = queue.detail(project)
+    work = queue.workdir(project, run)
+    closed = read_record(work / "upload-verification.json")
+    if ((task.get("status"), task.get("runId")) != (2, run) or task["done"] != task["total"]
+            or (closed.get("projectId"), closed.get("runId"), closed.get("complete")) != (project, run, True)):
+        raise ValueError("结轮修图须先核实本轮全部回执")
+    prior = closed.get("verifiedOutputs", {}).get(asset)
+    folder = artwork_folder(queue, project)
+    review = read_record(review_path)
+    key = review["inputId"]
+    snapshot = load_input(queue, project, key)
+    queue.check_group_scope(snapshot)
+    if not prior or member_ids(snapshot["members"]) != [asset] or not casting.human(snapshot):
+        raise ValueError("结轮换脸需要已交的单一人物代表")
+    with file.open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
+    if content_type(data) != "image/png" or hashlib.sha256(data).hexdigest() != digest or digest == prior["sha256"]:
+        raise ValueError("修正版 PNG 与指定的新摘要不符")
+    check_face_review(folder, snapshot, {"inputId": key, "sha256": digest, "faceReview": review})
+    _, gen = generation_record(folder, key, review["generationId"], current=False)
+    selected = gen.get("castingSelection") or {}
+    refs = casting.confirmed_sources(queue, project, snapshot, task, folder / "faces")
+    if (not gen.get("postCloseDraft") or not selected.get("faceCrop")
+            or not any(all(selected.get(k) == ref[k] for k in ("assetId", "variantId", "personId")) for ref in refs)):
+        raise ValueError("须使用已验收的结轮修图草稿，来源人物和主图版本须仍然一致")
+    route = "/projects/" + quote(project, safe="") + "/assets/" + quote(asset, safe="")
+    state_path = work / "post-close-corrections" / (digest + ".json")
+    with upload_lock(work, asset):
+        queue.check_write_hold(project, run, operation="upload-primary", members=[asset], digest=digest)
+        state = read_record(state_path) if state_path.exists() else None
+        info = queue.request(route)
+        if (info.get("assetId") != asset or info.get("linkGroupId") or set(member_ids(info["linkGroupMembers"])) - {asset}
+                or (info.get("sourceImage") or {}).get("variantId") != snapshot["members"][0]["sourceVariantId"]):
+            raise ValueError("修图目标的成员、关联或原图版本发生变化")
+        before = info["primaryImage"]["variantId"]
+        if state is None:
+            baseline = queue.request(route + "/candidates")
+            token = baseline.get("correctionToken")
+            if (before != prior["variantId"] or baseline.get("primaryVariantId") != before or not token
+                    or baseline.get("runId") != run or baseline.get("linkGroupId") or member_ids(baseline["memberIds"]) != [asset]):
+                raise ValueError("平台修图凭证的轮次、主图或成员不符")
+            queue.check_write_hold(project, run, operation="upload-primary", members=[asset], digest=digest)
+            state = dict(projectId=project, runId=run, assetId=asset, memberIds=[asset], previous=prior,
+                         sha256=digest, generationId=review["generationId"], stage="submitted")
+            write_record(state_path, state)
+            receipt = queue.request(route + "/candidates", "POST", data=data, params={"setAsPrimary": "true"},
+                                    protocol_headers={"X-Repaint-Correction-Token": token})
+            state["receipt"] = {k: receipt[k] for k in ("assetId", "variantId", "runId", "done") if k in receipt}
+            write_record(state_path, state)
+            info = queue.request(route)
+        primary = info["primaryImage"]
+        version = primary["variantId"]
+        listed = next((r for r in queue.assets(project, categories=("character",))["items"] if r["assetId"] == asset), {})
+        if (state["assetId"] != asset or state["previous"] != prior or version == prior["variantId"]
+                or info.get("assetId") != asset or info.get("linkGroupId") or set(member_ids(info["linkGroupMembers"])) - {asset}
+                or state.get("receipt", {}).get("assetId", asset) != asset
+                or state.get("receipt", {}).get("variantId", version) != version
+                or (listed.get("primaryImage") or {}).get("variantId") != version
+                or primary_digest(listed["primaryImage"]) != digest):
+            raise ValueError("修图已进入对账，尚未核实新主图和摘要")
+        state.update(stage="verified", variantId=version)
+        write_record(state_path, state)
+        return state
 
 
 def generation_record(folder, key, generation, *, current):
@@ -807,10 +984,10 @@ def check_generation(folder, approval, *, current=False):
     expected = {"inputId": key, "generationId": generation, "sha256": approval["sha256"]}
     if not path.is_file() or read_record(path) != expected:
         raise ValueError("PNG 未与本次生成绑定或摘要已变化")
-    if record.get("layout") == "groupPortrait" and (folder / "rejected-layouts" / key / (approval["sha256"] + ".json")).is_file():
+    if record.get("layout") == "groupPortrait" and rejection_path(folder, "rejected-layouts", key, approval["sha256"]).is_file():
         raise ValueError("这张群像已因分栏或重复展示退回，请重绘后重新验收")
-    if record.get("costumeRequirement"):
-        rejection = folder / "rejected-costumes" / key / (approval["sha256"] + ".json")
+    if record.get("costumeRequirement") or "groupFaceDigests" in record:
+        rejection = rejection_path(folder, "rejected-costumes", key, approval["sha256"])
         if rejection.is_file():
             raise ValueError("这份 PNG 已因服饰不符退回，请重绘后重新验收")
     colors = record.get("lookReview", {}).get("storyColors")
@@ -874,11 +1051,15 @@ def save_approval(queue, project, approval, snapshot):
             return
     with upload_lock(work, asset):
         has_journal = False
+        acknowledged = False
         for log in ("upload-acks", "upload-verified", "upload-pending"):
             record = work / log / record_name(asset)
             if record.is_file():
                 has_journal = True
                 state = read_record(record)
+                if (log == "upload-acks" and state.get("assetId") == asset
+                        and state.get("sha256") == approval["sha256"] and check_receipt(state.get("receipt"), asset, run)):
+                    acknowledged = True
                 submitted = log != "upload-pending" or state.get("attempts") or state.get("readOnly")
                 if submitted and state.get("sha256") != approval["sha256"]:
                     file = folder / "accepted" / approval["inputId"] / (approval["sha256"] + ".png")
@@ -889,6 +1070,11 @@ def save_approval(queue, project, approval, snapshot):
                         has_journal = False  # Queue this new digest for a named, normally reviewed submission.
                         continue
                     raise ValueError("已发起回传或已有回执，请保留原验收图并核对本轮回执")
+        if acknowledged and path.is_file():
+            prior = read_record(path)
+            if not prior.get("redrawPending") and all(prior.get(k) == approval[k] for k in ("inputId", "memberIds", "sha256")):
+                # Keep the accepted generation and its receipt when replaying identical bytes.
+                return
         record_approval()
         if not has_journal and queue.environment == "prod":
             return {"runId": run, "assetId": asset, "memberIds": ids, "sha256": approval["sha256"]}
@@ -927,7 +1113,7 @@ def accept_artwork(queue, project, key, file, face_review=None, *, text_review=N
             rejected = "rejected-text"
         with (folder / "prompts" / key / "generation.lock").open("a+b") as lock:
             acquire(lock)
-            path = (rejection_path(folder, rejected, key, digest) if rejected == "rejected-text"
+            path = (rejection_path(folder, rejected, key, digest) if snapshot.get("lookReviewVersion") == 2 or rejected == "rejected-text"
                     else folder / rejected / key / (digest + ".json"))
             write_record(path, {**approval, "reason": str(exc)})
         raise
@@ -987,7 +1173,11 @@ def dispatch_artwork(queue, project, detail, item):
 
 
 def check_claimed_look_scope(queue, project, run, bound):
-    if queue.environment == "test" and getattr(queue, "claim_protocol", False) and not bound:
+    if bound:
+        return
+    if queue.environment == "prod" and getattr(queue, "assigned_look_review_version", 1) == 2:
+        raise ValueError("本轮派单已固定主体与服饰规则，请先核验本轮归组并开工")
+    if queue.environment == "test" and getattr(queue, "claim_protocol", False):
         _, owner = repaint_claim.saved(queue, project, run)
         if owner.get("lookReviewVersion") == 2:
             raise ValueError("本轮领取已固定主体与服饰规则，请先核验本轮归组并开工")
@@ -1027,6 +1217,19 @@ def check_artwork_upload(queue, project, task, item, file, digest):
     if text_review_applies(queue, item) and not snapshot.get("readableTextReview"):
         raise ValueError("道具或场景缺少本轮的目标语言验收")
     check_face_review(folder, snapshot, approval, for_delivery=True)
+    if snapshot.get("lookReviewVersion") == 2:
+        _, generation = generation_record(folder, key, approval["faceReview"]["generationId"], current=True)
+        dispatch_path = queue.workdir(project, task["runId"]) / "dispatch.json"
+        dispatch = read_record(dispatch_path) if dispatch_path.is_file() else {}
+        pending_face = set(dispatch.get("continuityReviewPending") or []).intersection(ids)
+        if pending_face and (generation.get("castingSelection") or {}).get("source") != "platform":
+            raise ValueError("本组已登记跨集定脸差异，请使用经核实的已确认主图重绘后交付")
+        if generation.get("confirmedCastChecked"):
+            refs = casting.confirmed_sources(queue, project, snapshot, task, folder / "faces")
+            selected = generation["castingSelection"]
+            if refs or selected.get("source") == "platform":
+                if not any(all(selected.get(k) == ref[k] for k in ("personId", "assetId", "variantId")) for ref in refs):
+                    raise ValueError("平台已确认的参考脸发生变化，请按最新主图重新核对并重绘本项")
     detail = queue.request("/projects/" + quote(project, safe=""))
     active = detail.get("repaintTask") or {}
     if active.get("runId") != task["runId"] or active.get("status") != 3:

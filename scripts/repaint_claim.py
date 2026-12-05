@@ -1,15 +1,15 @@
-"""Persistent, run-bound credentials for the test platform's exclusive claim API."""
+"""Persistent, run-bound credentials for the platform's exclusive claim API."""
 from hashlib import sha256
 from urllib.parse import quote
 from uuid import uuid4
 
 if __package__:
-    from .repaint_costume import project_palette
+    from .repaint_costume import project_palette, uses_look_review
     from .repaint_cleanup import read_record
     from .repaint_delivery import PlatformError, write_record
     from .repaint_lock import acquire
 else:
-    from repaint_costume import project_palette
+    from repaint_costume import project_palette, uses_look_review
     from repaint_cleanup import read_record
     from repaint_delivery import PlatformError, write_record
     from repaint_lock import acquire
@@ -56,6 +56,17 @@ def owned(queue, project, run):
     return reply
 
 
+def claimed_for_grouping(queue, project, seed, task):
+    # The grouping response may have been lost before the new run was saved.
+    # Check the live run with the original proof, without adopting it here.
+    _, record = saved(queue, project, seed)
+    if task.get("status") != 4 or not record.get("claimToken"):
+        raise ValueError("请先在原派单窗口 claim，确认已领取后再归组")
+    reply = inspect(queue, project, task["runId"], record)
+    if reply.get("owned") is not True or not reply.get("claimId") or reply.get("status") != 4:
+        raise ValueError("本机未持有当前已领取轮次")
+
+
 def check_access(queue, project, run):
     if not queue.claim_protocol:
         raise ValueError("当前部署未启用独占领取接口")
@@ -96,7 +107,7 @@ def claim(queue, project, run):
             path = queue.workdir(project, run) / "claim.json"
             record = {"environment": queue.environment, "projectId": project, "seed": run, "runs": [run],
                       "operator": queue.operator, "requestId": str(uuid4())}
-            if queue.environment == "test":
+            if uses_look_review(queue):
                 project_palette(queue, project, initialize=True)
                 record["automaticCostume"] = True
                 record["lookReviewVersion"] = 2

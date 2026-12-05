@@ -286,6 +286,27 @@ class DeliveryTests(unittest.TestCase):
             updated, = self.queue.pending()["resume"][0]["identityReviewChanges"]
             self.assertNotEqual(updated["evidenceSha256"], change["evidenceSha256"])
 
+    def test_poll_returns_independent_face_work_with_unresolved_identity_and_delivered_sibling(self):
+        self.queue.environment = "prod"
+        record = {"environment": "prod", "projectId": "p", "runId": "r", "status": "awaiting-item-review",
+                  "identityReviewPending": ["X"], "continuityReviewPending": ["A", "B", "X"]}
+        delivery.write_record(self.folder / "dispatch.json", record)
+        original = self.queue.detail
+        def details(project):
+            task = original(project)
+            task["items"].extend([dict(self.queue.item, assetId="B", memberIds=["B"], done=True),
+                                  dict(self.queue.item, assetId="X", memberIds=["X"])])
+            return task
+        with patch.object(self.queue, "detail", side_effect=details), patch.object(
+                self.queue, "candidate_frames", return_value={"evidenceSha256":"unchanged"}):
+            entry, = self.queue.pending()["resume"]
+            self.assertEqual(entry["continuityRedraw"], ["A"])
+            self.assertEqual(entry["continuityAfterDelivery"], ["B"])
+            self.assertIn("identityReviewChanges", entry)
+            delivery.write_record(self.folder / "scope.json", {"excludedAssetIds":["A"]})
+            self.assertNotIn("continuityRedraw", self.queue.pending()["resume"][0])
+        self.assertFalse(any(method != "GET" for method, _ in self.queue.operations))
+
     def test_review_notification_failure_does_not_repeat_upload(self):
         self.queue.outcomes=["ok"]
         ticket = "0"*32+"."+"f"*64
@@ -541,6 +562,23 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(self.cli("verify-uploads", "p", "r")["complete"])
         self.assertTrue(self.send()["alreadyDelivered"])
         self.assertEqual(self.queue.posts, 0)
+
+    def test_corrected_primary_preserves_closure_and_detects_drift(self):
+        self.queue.outcomes = ["ok"]
+        self.send()
+        self.assertTrue(self.cli("verify-uploads", "p", "r")["complete"])
+        closure = self.folder / "upload-verification.json"
+        original = closure.read_bytes()
+        digest = "c" * 64
+        change = dict(stage="verified", runId="r", projectId="p", assetId="A", memberIds=["A"],
+                      previous=dict(variantId="v1", sha256=DIGEST), sha256=digest, variantId="v2")
+        delivery.write_record(self.folder / "post-close-corrections" / (digest + ".json"), change)
+        self.queue.info["primaryImage"] = {"variantId": "v2", "url": "https://media.invalid/v2"}
+        self.queue.item["currentVariantId"] = "v2"
+        with patch.object(delivery, "primary_digest", side_effect=[digest, "changed"]):
+            self.assertTrue(self.cli("verify-uploads", "p", "r")["complete"])
+            self.assertFalse(self.cli("verify-uploads", "p", "r")["complete"])
+        self.assertEqual(closure.read_bytes(), original)
 
 
 if __name__ == "__main__":
