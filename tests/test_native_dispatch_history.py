@@ -47,7 +47,8 @@ def simulate_delivery(project, run):
         response = request(path, method, **options)
         if method == "POST":
             primary.write_bytes(options["data"])
-            write(state, {"item": queue.item, "asset": queue.info, "posts": queue.posts})
+            write(state, {"item": queue.item, "asset": queue.info, "posts": queue.posts,
+                          "uploadedSha256": hashlib.sha256(options["data"]).hexdigest()})
             raise SystemExit(0)  # Platform committed. The upload process never received its response.
         return response
     queue.outcomes = ["ok"]
@@ -111,20 +112,30 @@ class NativeHistoryTests(unittest.TestCase):
             user, = [i for i in rows[turn] if i["type"] == "userMessage"]
             proposed = next(i["text"] for i in rows[proposal] if i["type"] == "agentMessage"
                             and i.get("phase") == "final_answer")
+            # Give the temporary project's historical dispatch a real durable owner.
+            owner = worker.open_worker(rpc, job.root, project, None)
+            setup_turn = rpc.call("turn/start", {"threadId": owner, "input": [{"type": "text", "text":
+                "这是隔离测试项目的历史执行窗口。请只回复收到。"}]})["turn"]["id"]
+            self.assertEqual(rpc.wait(owner, setup_turn), "completed")
         job.dispatch.update(authorizationThreadId=source, authorizationTurnId=turn,
                             authorizationUserItemId=user["id"], authorizationProposalTurnId=proposal,
                             projectName="QA 模拟派工")
         job.save()
         simulated = delivery_fixture.LocalQueue(job.assignment.runs, job.project, job.seed)
         job.queue.approval_work.side_effect = simulated.approval_work
-        fixtures = Path(__file__).parent / "fixtures" / "legacy-upload"
-        for name in ("approval-block.json", "successor.json"):
-            block = worker.platform.read_record(fixtures / name)
-            if name == "successor.json":
-                block["originalRecord"] = block["originalRecord"].replace(block["projectId"], job.project)
-                block["runId"] = job.seed
-            block["projectId"] = job.project
-            worker.platform.write_record(job.folder.parent / block["runId"] / "approval-block.json", block)
+        fixtures = Path(__file__).parent / "fixtures" / "legacy-dispatch" / "auto"
+        for path in fixtures.glob("*/*.json"):
+            row = worker.platform.read_record(path)
+            run = job.seed if path.parent.name == "r" else path.parent.name
+            row.update(projectId=job.project, runId=run)
+            if "threadId" in row:
+                row["threadId"] = owner
+            for key in ("originalRecord", "priorApprovalBlock"):
+                if key in row:
+                    row[key] = row[key].replace("\\p\\", f"\\{job.project}\\")
+            if run == job.seed and path.name == "dispatch.json":
+                row.update(job.dispatch)
+            worker.platform.write_record(job.folder.parent / run / path.name, row)
         job.task["items"][0].update(simulated.item)
         worker.platform.write_record(job.folder / "dispatch-inputs.json", {**job.dispatch, "task": job.task})
         runner = job.root / "mock_delivery.py"
@@ -172,7 +183,8 @@ class NativeHistoryTests(unittest.TestCase):
                 with patch.object(rpc, "next", collect_review), patch.object(rpc, "wait", interrupt), patch.object(rpc, "call", wraps=rpc.call) as first_calls:
                     first = worker.run_worker(job.queue, job.assignment, job.root, rpc)
                 self.assertEqual(first["status"], "interrupted")
-                self.assertEqual([c.args[0] for c in first_calls.call_args_list].count("thread/start"), 1)
+                self.assertEqual(first["threadId"], owner)
+                self.assertEqual([c.args[0] for c in first_calls.call_args_list].count("thread/start"), 0)
                 item_record = delivery_fixture.delivery.record_name("A")
                 self.assertTrue((job.folder / "upload-pending" / item_record).is_file())
                 self.assertFalse((job.folder / "upload-acks" / item_record).exists())
@@ -209,12 +221,15 @@ class NativeHistoryTests(unittest.TestCase):
         ack = worker.platform.read_record(job.folder / "upload-acks" / item_record)
         self.assertTrue(ack["recoveredFromReadback"])
         self.assertEqual(ack["sha256"], delivery_fixture.DIGEST)
-        self.assertEqual(worker.platform.read_record(job.root / "simulated-platform.json")["posts"], 1)
+        committed = worker.platform.read_record(job.root / "simulated-platform.json")
+        self.assertEqual(committed["posts"], 1)
+        self.assertEqual(committed["uploadedSha256"], ack["sha256"])
         verified = worker.platform.read_record(job.folder / "upload-verification.json")
         self.assertTrue(verified["complete"])
         report = {"project": job.project, "beforeThread": first["threadId"], "afterThread": resumed["threadId"],
                   "interruptedTurn": first["turnId"], "resumedTurn": resumed["turnId"], "resumeFrom": "upload-pending",
                   "newWindowsOnReconnect": methods.count("thread/start"), "receiptFile": item_record, "ack": ack,
+                  "uploadedSha256": committed["uploadedSha256"],
                   "primarySha256": hashlib.sha256((job.root / "simulated-primary.png").read_bytes()).hexdigest(),
                   "primaryVerified": verified["complete"], "issues": verified["issues"],
                   "posts": worker.platform.read_record(job.root / "simulated-platform.json")["posts"],

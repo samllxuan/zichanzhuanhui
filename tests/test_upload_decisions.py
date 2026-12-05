@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -160,6 +161,126 @@ class DecisionTests(unittest.TestCase):
 
     def test_old_block_original_only(self):
         self.verify_old_block_workflow(archive=False)
+
+    def copy_history_records(self, filename):
+        archive = Path(__file__).parent / "fixtures" / "legacy-dispatch" / "auto"
+        for source in archive.glob("*/" + filename):
+            target = self.work.parent / source.relative_to(archive)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+
+    def load_full_dispatch(self, *, include_dispatch=True):
+        self.copy_history_records("approval-block.json")
+        if include_dispatch:
+            self.copy_history_records("dispatch.json")
+        block = delivery.read_record(self.work.parent / "earlier" / "approval-block.json")
+        self.enterContext(patch.dict(os.environ, CODEX_THREAD_ID=block["threadId"]))
+        sets = [g["members"] for g in block["rejectedGroups"]]
+        self.assertEqual((len(sets), sum(map(len, sets))), (6, 23))
+        for members in sets:
+            for asset in members:
+                self.q.items[asset] = dict(self.q.items["C"], assetId=asset, linkGroupId=members[0],
+                    linkGroupMembers=[other for other in members if other != asset])
+        self.q.dispatch(*sets, ["C"])
+        return sets
+
+    def test_full_dispatch_at_poll_start_and_upload(self):
+        groups = self.load_full_dispatch(include_dispatch=False)
+        before = self.poll()["resume"][0]["approvalWork"]
+        self.copy_history_records("dispatch.json")
+        records = {p: p.read_bytes() for p in self.work.parent.glob("*/*.json")
+                   if p.name in ("approval-block.json", "dispatch.json")}
+        self.assertEqual(len(records), 4)
+        report = self.poll()
+        self.assertTrue(report["resume"], report.get("waitingForAdmin"))
+        self.assertEqual(report["resume"][0]["approvalWork"], before)
+        self.assertEqual(report["resume"][0]["approvalWork"]["eligibleRepresentatives"], ["C"])
+        with self.q.start("p", "r", deliver_ready=False) as lease:
+            self.assertTrue(lease["working"])
+        with patch("requests.request") as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {}
+            for run in ("earlier", "r"):
+                self.q.task["runId"] = run
+                for rep, *_ in groups:
+                    with self.assertRaises(approval.LocalHold):
+                        platform.Queue.request(self.q, f"/repaint/projects/p/runs/{run}/assets/{rep}/candidates",
+                                               "POST", data=rep.encode())
+            post.assert_not_called()
+            platform.Queue.request(self.q, "/repaint/projects/p/runs/r/assets/C/candidates", "POST", data=PNG)
+            self.assertEqual(post.call_count, 1)
+        self.assertEqual({p: p.read_bytes() for p in records}, records)
+
+    def test_full_dispatch_denials_stop_post(self):
+        self.load_full_dispatch()
+        with patch("requests.request") as post:
+            self.deny(members=("C",))
+            with self.assertRaises(approval.LocalHold) as denied:
+                platform.Queue.request(self.q, "/repaint/projects/p/runs/r/assets/C/candidates", "POST", data=PNG)
+            self.assertEqual(denied.exception.hold["decisionStage"], "command-approval-denied")
+            post.assert_not_called()
+
+    def test_full_dispatch_project_refusal_and_same_refused_authorization(self):
+        self.load_full_dispatch()
+        old = self.work.parent / "earlier"
+        for reason, scope in (("所引授权仅限测试环境。", "batch"), ("本项目所有回传一律禁止。", "project")):
+            with self.subTest(reason=reason), patch("requests.request") as post:
+                for path, key in ((old / "approval-block.json", "reason"), (old / "dispatch.json", "blockedReason"),
+                                  (self.work / "dispatch.json", "blockedReason")):
+                    delivery.write_record(path, {**delivery.read_record(path), key: reason})
+                self.assertFalse(self.poll()["resume"])
+                with self.assertRaises(approval.LocalHold) as held:
+                    platform.Queue.request(self.q, "/repaint/projects/p/runs/r/assets/C/candidates", "POST", data=PNG)
+                self.assertEqual(held.exception.hold["decisionScope"], scope)
+                self.assertEqual(held.exception.hold["denialReason"], reason)
+                post.assert_not_called()
+
+    def test_sibling_relative_pointer_and_conflicting_origin(self):
+        self.load_full_dispatch()
+        path = self.work / "dispatch.json"
+        row = dict(delivery.read_record(path), priorApprovalBlock=r"..\earlier\approval-block.json")
+        delivery.write_record(path, row)
+        self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=DIGEST)
+        old = self.work.parent / "earlier" / "approval-block.json"
+        second = self.work.parent / "different" / old.name
+        delivery.write_record(second, {**delivery.read_record(old), "runId": "different"})
+        delivery.write_record(path, dict(row, priorApprovalBlock=r"..\different\approval-block.json"))
+        with self.assertRaisesRegex(approval.LocalHold, "priorApprovalBlock conflicts with originalRunId"):
+            self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=DIGEST)
+
+    def test_disputed_authorization_missing_from_referencing_dispatch(self):
+        self.load_full_dispatch()
+        old = self.work.parent / "earlier"
+        reason = "所引授权仅限测试环境。"
+        for path, field in ((old / "approval-block.json", "reason"), (old / "dispatch.json", "blockedReason"),
+                            (self.work / "dispatch.json", "blockedReason")):
+            row = dict(delivery.read_record(path))
+            row[field] = reason
+            if path.parent == self.work:
+                del row["authorizationUserItemId"]
+            delivery.write_record(path, row)
+        with self.assertRaisesRegex(approval.LocalHold, "authorizationUserItemId of blocked dispatch"):
+            self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=DIGEST)
+
+    def test_dispatch_pointer_conflicts_fail_closed(self):
+        self.load_full_dispatch()
+        path = self.work / "dispatch.json"
+        original = delivery.read_record(path)
+        for field, value in (("priorApprovalBlock", None), ("priorApprovalBlock", "other/approval-block.json"),
+                             ("priorApprovalBlock", r"runs\another-project\auto\earlier\approval-block.json"),
+                             ("blockedReason", "another decision"), ("originalRunId", "other-round"),
+                             ("scope", "本项目所有上传都须暂停"), ("rejectedGroups", [])):
+            with self.subTest(field=field, value=value), patch("requests.request") as post:
+                row = dict(original)
+                if value is None:
+                    del row[field]
+                else:
+                    row[field] = value
+                delivery.write_record(path, row)
+                with self.assertRaises(approval.LocalHold) as held:
+                    platform.Queue.request(self.q, "/repaint/projects/p/runs/r/assets/C/candidates", "POST", data=PNG)
+                self.assertIn(field, " ".join(held.exception.hold["missingEvidence"]))
+                post.assert_not_called()
 
     def test_equivalent_scopes_at_poll_start_and_post(self):
         old, original, _, copy = self.old_block_files()

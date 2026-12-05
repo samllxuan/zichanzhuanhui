@@ -1,0 +1,84 @@
+{
+  "environment": "prod",
+  "projectId": "p",
+  "runId": "r",
+  "status": "blocked",
+  "adminReviewRequired": true,
+  "originalRunId": "earlier",
+  "originalReviewId": "review-example-old",
+  "originalTargetItemId": "item-example-old",
+  "originalRecord": "C:\\example\\runs\\p\\auto\\earlier\\approval-block.json",
+  "originalCommand": "示例旧批次操作",
+  "reason": "示例旧批次的审批拒绝已转记。",
+  "administrativeReleaseObserved": false,
+  "scope": "原六组上传和设置主图仍遭拒绝，其他涉及相同项目生产授权拒因的回传等待管理员限定范围的决定。独立本地复核继续。",
+  "rejectedGroups": [
+    {
+      "priorGroupNumber": 1,
+      "assetId": "archived-1-0",
+      "memberIds": [
+        "archived-1-3",
+        "archived-1-2",
+        "archived-1-1",
+        "archived-1-0"
+      ],
+      "sha256": "a771c2ef93242af6e116619804e40dda86fd7728872e90a2226ff28201708084"
+    },
+    {
+      "priorGroupNumber": 2,
+      "assetId": "archived-2-0",
+      "memberIds": [
+        "archived-2-2",
+        "archived-2-1",
+        "archived-2-0"
+      ],
+      "sha256": "d2510c3e9b5e63f493b2fd4023e2b21cb76518a1f0ee2ac7c195e4986b507528"
+    },
+    {
+      "priorGroupNumber": 3,
+      "assetId": "archived-3-0",
+      "memberIds": [
+        "archived-3-3",
+        "archived-3-2",
+        "archived-3-1",
+        "archived-3-0"
+      ],
+      "sha256": "71e5387ad1e5dd4b1ae14042b2f267972439393f700be983c9de01ffa7e686ae"
+    },
+    {
+      "priorGroupNumber": 4,
+      "assetId": "archived-4-0",
+      "memberIds": [
+        "archived-4-3",
+        "archived-4-2",
+        "archived-4-1",
+        "archived-4-0"
+      ],
+      "sha256": "d71eec75487c9c64a61783067cc94141350d5322575abad76997e86a7df4ea0d"
+    },
+    {
+      "priorGroupNumber": 5,
+      "assetId": "archived-5-0",
+      "memberIds": [
+        "archived-5-3",
+        "archived-5-2",
+        "archived-5-1",
+        "archived-5-0"
+      ],
+      "sha256": "97244f4748c3dcbcd652c73db85d95053600838a9e76f5d7698dc115bf0e47eb"
+    },
+    {
+      "priorGroupNumber": 6,
+      "assetId": "archived-6-0",
+      "memberIds": [
+        "archived-6-3",
+        "archived-6-2",
+        "archived-6-1",
+        "archived-6-0"
+      ],
+      "sha256": "c07a3301172e4bf54b837d8c58ad51cda6dd7adc6cd2084508e6404e0ae5656d"
+    }
+  ],
+  "registeredAt": "2026-01-01T10:00:00+08:00",
+  "userSupplementRequired": false
+}

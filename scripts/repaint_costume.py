@@ -428,32 +428,6 @@ def sole(people):
     return next(iter(people)) if len(people) == 1 else "unclear"
 
 
-# In parallel descriptions of two explicitly dressed people, two distinct
-# complete outfits describe separate looks. A jacket can be part of either.
-COMPLETE_OUTFITS = {"西装", "礼裙"}
-
-
-def garment_owner(match, actor, subject, people, parallel_outfits):
-    possessive = (match["possessive_subject"] or match["possessive"] or "").casefold()
-    if not possessive:
-        return actor
-    candidates = possible_wearers(people, possessive)
-    if match["possessive_subject"]:
-        return sole(candidates)
-    if "own" in match["modifiers"].casefold().split():
-        return actor if actor in candidates and POSSESSIVES.get(subject, possessive) == possessive else "unclear"
-    if len(people) == 1 and actor in candidates and possessive not in people[actor]:
-        # Merely naming the person handling a garment doesn't identify its owner.
-        return "unclear"
-    if subject in POSSESSIVES and POSSESSIVES[subject] != possessive:
-        candidates.discard(actor)
-    if len(candidates) > 1 and actor in candidates:
-        garment = wardrobe_text(match["garment"].lower())
-        if garment in COMPLETE_OUTFITS:
-            candidates = {p for p in candidates if p == actor or parallel_outfits.get(p) not in COMPLETE_OUTFITS - {garment}}
-    return sole(candidates)
-
-
 def wearer_text(member, text, people, *, first_field):
     """Keep the garment owner's observations and retain ambiguous source clauses for frame review."""
     character = member.get("character") or {}
@@ -476,7 +450,7 @@ def wearer_text(member, text, people, *, first_field):
     retained, unresolved = [], []
     changed = False
     for sentence in wardrobe_clauses(text):
-        subjects, parallel_outfits = set(), {}
+        subjects = set()
         for clause in outfit_clauses(sentence):
             narrative = NARRATIVE_OUTFIT.search(clause)
             predicate = WEARER.search(clause) or narrative
@@ -526,23 +500,23 @@ def wearer_text(member, text, people, *, first_field):
                 if subject in POSSESSIVES:
                     forms.add(POSSESSIVES[subject])
             owner = actor
-            if narrative and predicate == narrative:
-                owner = garment_owner(narrative, actor, subject, people, parallel_outfits)
-                if not narrative["possessive"] and not narrative["possessive_subject"] and actor != "unclear":
-                    parallel_outfits[actor] = wardrobe_text(narrative["garment"].lower())
+            handling = narrative and predicate == narrative and narrative["possessive"]
+            if handling:
+                # Adjusting a garment establishes an action, not who wears it.
+                # Keep independently observed outfits and let the window resolve
+                # this source sentence from wardrobe evidence or the actual frame.
+                owner = "unclear"
+            elif narrative and predicate == narrative and narrative["possessive_subject"]:
+                owner = sole(possible_wearers(people, narrative["possessive_subject"].casefold()))
             if (WEARER.search(clause, predicate.end()) or NARRATIVE_OUTFIT.search(clause, predicate.end())
                     or narrative and narrative.start() < predicate.start()):
                 owner = "unclear"
             if owner == "self":
-                if actor and actor != owner and narrative:
-                    retained.append(f"This character appears in a {narrative['modifiers']}{narrative['garment']}.")
-                    changed = True
-                else:
-                    retained.append(clause)
+                retained.append(clause)
             else:
                 changed = True
                 if owner == "unclear":
-                    unresolved.append(clause.strip())
+                    unresolved.append(sentence.strip() if handling else clause.strip())
     return (" ".join(retained) if changed else text), unresolved
 
 
@@ -761,11 +735,10 @@ ENGLISH_REQUIRED = re.compile(r"\b(?:must|has to|is required to|shall)\s+wear\b"
 MODIFIER = r"(?!(?:a|an|the|in|on|with|without|beside|holding|carrying|his|her|their|and|or)\b)[a-z-]+"
 GARMENT_PHRASE = re.compile(r"\s*(?:an?\s+|the\s+)?(?P<modifiers>(?:" + MODIFIER + r"\s+){1,8}?)(?P<garment>"
                             + "|".join(GARMENT_ALIASES) + r")\b", re.I)
-# Restrict factual clothing evidence to a worn item or a possessive garment action.
-# Other objects present in the shot (e.g. a suit on a chair) give no wardrobe instruction.
+# A possessive object of an action is retained for review, not as a wearing fact.
 NARRATIVE_OUTFIT = re.compile(
     r"(?:\b(?:enter(?:s|ed)?|arrive[sd]?|appear(?:s|ed)?|walk(?:s|ed)?|sits?|stands?)\s+in"
-    r"|\b(?:adjust(?:s|ed)?|straighten(?:s|ed)?|button(?:s|ed)?|smooth(?:s|ed)?)\s+(?P<possessive>his|her|their)"
+    r"|\b[a-z]+\s+(?P<possessive>his|her|their)"
     r"|(?:^|(?<=[.!?;。；]))\s*(?P<possessive_subject>his|her|their))"
     + GARMENT_PHRASE.pattern, re.I)
 NEGATIVE_PHRASE = r"without|except|not|no|instead of"
@@ -791,6 +764,8 @@ def source_color_pairs(text, entries):
     from PIL.ImageColor import colormap
     colors = set(colormap) | {entry["color"].casefold() for entry in entries.values()}
     for match in NARRATIVE_OUTFIT.finditer(text):
+        if match["possessive"]:
+            continue
         for word in match["modifiers"].casefold().split():
             if word in colors:
                 yield wardrobe_text(match["garment"]), wardrobe_text(word)

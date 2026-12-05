@@ -1,0 +1,21 @@
+{
+  "projectId": "p",
+  "environment": "prod",
+  "threadId": "thread-example-worker",
+  "authorizationThreadId": "thread-example-authorization",
+  "authorizationTurnId": "turn-example-confirmation",
+  "authorizationUserItemId": "item-example-user",
+  "authorizationProposalTurnId": "turn-example-proposal",
+  "directAuthorization": "示例用户已确认本轮交付。",
+  "projectName": "历史派单夹具",
+  "schedulerThreadId": "fixture-scheduler",
+  "hostId": "local",
+  "workerTransport": "codex-app-server",
+  "slotReserved": true,
+  "status": "blocked",
+  "adminReviewRequired": true,
+  "blockedReason": "示例审批拒绝了本次操作。",
+  "runId": "r",
+  "reservationId": "reservation-r",
+  "priorApprovalBlock": "runs\\p\\auto\\earlier\\approval-block.json"
+}

@@ -449,6 +449,80 @@ def legacy_conflicts(copy, old, archives):
     return conflicts, matching[0] if len(matching) == 1 else None
 
 
+def dispatch_origin(row, old_blocks):
+    """Resolve only against indexed records. Never read a supplied machine path."""
+    run = row["recordRunId"]
+    if "priorApprovalBlock" not in row:
+        return old_blocks.get(run)
+    reference = row["priorApprovalBlock"]
+    if not isinstance(reference, str):
+        return None
+    parts = PureWindowsPath(reference).parts
+    if parts == ("approval-block.json",):
+        return old_blocks.get(run)
+    if len(parts) < 2 or parts[-1] != "approval-block.json":
+        return None
+    old = old_blocks.get(parts[-2])
+    if old and (parts == ("..", old["runId"], "approval-block.json")
+                or archive_reference_matches(reference, old)):
+        return old
+
+
+def dispatch_block_conflicts(row, old_blocks, projections, archives, pointers):
+    old = dispatch_origin(row, old_blocks)
+    if not old:
+        return ["priorApprovalBlock: missing or mismatched historical approval-block.json"]
+    run = old["runId"]
+    conflicts = [key for key in ("environment", "projectId") if row.get(key) != old[key]]
+    if row.get("runId") != row["recordRunId"]:
+        conflicts.append("dispatch runId")
+    if not row.get("blockedReason") or row["blockedReason"] != old["reason"]:
+        conflicts.append("blockedReason does not match original reason")
+    if row["recordRunId"] == run:
+        # A blocked dispatch in the original round may have no pointer. Its
+        # recorded executor and reason must corroborate the in-place decision.
+        if row.get("threadId") != old["threadId"]:
+            conflicts.append("threadId of original dispatch")
+        for key in ("sourceRunId", "authorizationThreadId", "authorizationTurnId", "authorizationUserItemId",
+                    "authorizationProposalTurnId"):
+            if key in row and key in old and row[key] != old[key]:
+                conflicts.append(key + " of original dispatch")
+    projection = projections.get(row["recordRunId"])
+    if projection and projection is not old and "originalRunId" in projection and projection["originalRunId"] != run:
+        conflicts.append("priorApprovalBlock conflicts with originalRunId of this round's approval-block.json")
+    # Only compare fields claiming to describe the *decision*. A successor's
+    # reservation, worker and business authorization belong to the successor.
+    fields = (*LEGACY_FIELDS, "originRunId", "scope", "groups", "operation", "destination", "decisionScope",
+              "decisionSource", "decisionStage", "denialReason", "stage", "processStarted", "reviewId", "targetItemId",
+              "originalCommand")
+    assertions = {k: row[k] for k in fields if k in row}
+    if assertions:
+        # A successor can additionally name the original native review or quote
+        # its scope. Validate those claims against the independently read copy.
+        if projection and projection is not old and projection.get("originalRunId") == run:
+            for key in ("originalReviewId", "originalTargetItemId"):
+                if key in assertions and assertions[key] != projection.get(key):
+                    conflicts.append(key)
+            if "scope" in assertions and legacy_scope(assertions["scope"]) != legacy_scope(projection.get("scope")):
+                conflicts.append("scope conflicts with approval-block.json")
+            claimed = {**projection, **assertions}
+            extra, _ = legacy_conflicts(claimed, old, archives.get(run, []))
+            conflicts.extend(extra)
+        else:
+            for key, value in assertions.items():
+                if key in ("groups", "rejectedGroups"):
+                    if group_effects(value) != group_effects(old["groups"]):
+                        conflicts.append(key)
+                else:
+                    conflicts.append("unverified dispatch decision field: " + key)
+    disputed = old.get("refusedAuthorizationReason") or old["denialReason"]
+    if old.get("holdRelatedEffects") and disputes_authorization(disputed) and not authorization_reference(row):
+        conflicts.append("authorizationThreadId/authorizationTurnId/authorizationUserItemId of blocked dispatch")
+    if len(pointers.get(run, ())) > 1:
+        conflicts.append("unique original review and target")
+    return conflicts
+
+
 def decisions(auto, environment, project):
     """Collect local evidence first, then resolve projections independently of scan order."""
     rows, originals, historical, old_blocks, by_run = [], {}, {}, {}, {}
@@ -467,7 +541,7 @@ def decisions(auto, environment, project):
                 if path.name == "dispatch.json" and (r.get("environment"), r.get("projectId"), r.get("runId")) == (
                         environment, project, folder.name):
                     dispatch_sources[folder.name] = authorization_reference(r)
-                linked = any(k in r for k in LEGACY_FIELDS)
+                linked = any(k in r for k in LEGACY_FIELDS) or "priorApprovalBlock" in r
                 block = path.name == "approval-block.json"
                 if not archive and not (r.get("adminReviewRequired") or r.get("status") in ("blocked", "awaiting-admin-review")
                                         or block and linked and "status" not in r and "adminReviewRequired" not in r):
@@ -500,7 +574,8 @@ def decisions(auto, environment, project):
                 if key := origin_key(row):
                     historical.setdefault(key, []).append(row)
 
-    result = []
+    result, dispatches = [], []
+    projections = {r["recordRunId"]: r for r in rows if Path(r["record"]).name == "approval-block.json"}
     pointers = {}
     for row in rows:
         ref = row.get("originalRecord")
@@ -510,6 +585,10 @@ def decisions(auto, environment, project):
                 pointers.setdefault(run, set()).add(tuple(str(row.get(k, "")) for k in LEGACY_FIELDS[1:3]))
     for row in rows:
         path = Path(row["record"])
+        if path.name == "dispatch.json" and ("priorApprovalBlock" in row or
+                ("blockedReason" in row and not source_id(row) and "originalRecord" not in row)):
+            dispatches.append(row)
+            continue
         if path.parent.name == "approval-denials" or old_blocks.get(row["recordRunId"]) is row:
             if len(originals.get(source_id(row), [])) > 1:
                 row["missingEvidence"].append("unique original decision")
@@ -558,10 +637,19 @@ def decisions(auto, environment, project):
                 row["missingEvidence"].append("unique original decision and originRunId")
             elif path.name in ("approval-block.json", "dispatch.json"):
                 row["missingEvidence"].append("linked original denial")
+                if path.name == "dispatch.json" and not has_legacy and not source_id(row):
+                    row["missingEvidence"].append("priorApprovalBlock or native decisionSource")
                 if has_legacy:
                     row["missingEvidence"].append("originalRunId/originalReviewId/originalTargetItemId: no matching archive")
                     row["runId"] = row["recordRunId"]
         result.append(row)
+    # Resolve dispatch references after reading the original decision and all
+    # projections, including any corroborated same-authorization condition.
+    for row in dispatches:
+        conflicts = dispatch_block_conflicts(row, old_blocks, projections, by_run, pointers)
+        if conflicts:
+            row.update(missingEvidence=conflicts, runId=row["recordRunId"])
+            result.append(row)
     for row in result:
         if not row["missingEvidence"] and row.get("decisionScope") == "batch":
             if row.get("stage") == "historical-group-rejection" and any(
