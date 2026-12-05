@@ -1,4 +1,6 @@
 """Opt-in desktop test: real durable chats and turns, in-memory platform, no platform I/O."""
+import hashlib
+import json
 import os
 import queue
 import shlex
@@ -21,13 +23,17 @@ def simulate_delivery(project, run):
     queue = delivery_fixture.LocalQueue(root / "runs", project, run)
     folder = queue.workdir(project, run)
     state = root / "simulated-platform.json"
+    primary = root / "simulated-primary.png"
     read, write = worker.platform.read_record, worker.platform.write_record
     assert read(folder / "dispatch.json")["threadId"] == os.environ["CODEX_THREAD_ID"]
     png = root / "sample.png"
     if state.is_file():
         committed = read(state)
         queue.item, queue.info = committed["item"], committed["asset"]
-        with patch.object(delivery_fixture.delivery, "media_digest", return_value=delivery_fixture.DIGEST):
+        def read_primary(url, **_):
+            assert url == queue.info["primaryImage"]["url"]
+            return hashlib.sha256(primary.read_bytes()).hexdigest()
+        with patch.object(delivery_fixture.delivery, "media_digest", side_effect=read_primary):
             queue.deliver(project, run, "A", png, readback_only=True)
             verified = delivery_fixture.delivery.verify_uploads(queue, project, run)
         assert verified["complete"] and queue.posts == 0
@@ -40,6 +46,7 @@ def simulate_delivery(project, run):
     def drop_response(path, method="GET", **options):
         response = request(path, method, **options)
         if method == "POST":
+            primary.write_bytes(options["data"])
             write(state, {"item": queue.item, "asset": queue.info, "posts": queue.posts})
             raise SystemExit(0)  # Platform committed. The upload process never received its response.
         return response
@@ -110,6 +117,14 @@ class NativeHistoryTests(unittest.TestCase):
         job.save()
         simulated = delivery_fixture.LocalQueue(job.assignment.runs, job.project, job.seed)
         job.queue.approval_work.side_effect = simulated.approval_work
+        fixtures = Path(__file__).parent / "fixtures" / "legacy-upload"
+        for name in ("approval-block.json", "successor.json"):
+            block = worker.platform.read_record(fixtures / name)
+            if name == "successor.json":
+                block["originalRecord"] = block["originalRecord"].replace(block["projectId"], job.project)
+                block["runId"] = job.seed
+            block["projectId"] = job.project
+            worker.platform.write_record(job.folder.parent / block["runId"] / "approval-block.json", block)
         job.task["items"][0].update(simulated.item)
         worker.platform.write_record(job.folder / "dispatch-inputs.json", {**job.dispatch, "task": job.task})
         runner = job.root / "mock_delivery.py"
@@ -129,6 +144,13 @@ class NativeHistoryTests(unittest.TestCase):
         with patch.object(worker, "HISTORY_PAGE_SIZE", 1), patch.object(worker, "dispatch_message", synthetic_message):
             with worker.connect(job.root) as rpc:
                 wait = rpc.wait
+                first_reviews = []
+                next_event = rpc.next
+                def collect_review(timeout):
+                    event = next_event(timeout)
+                    if event.get("method") == "item/autoApprovalReview/completed":
+                        first_reviews.append(event["params"])
+                    return event
                 def interrupt(owner, active_turn):
                     deadline = time.monotonic() + 360
                     while not (job.root / "simulated-platform.json").is_file():
@@ -147,13 +169,16 @@ class NativeHistoryTests(unittest.TestCase):
                                 raise
                             time.sleep(.2)
                     return wait(owner, active_turn)
-                with patch.object(rpc, "wait", interrupt), patch.object(rpc, "call", wraps=rpc.call) as first_calls:
+                with patch.object(rpc, "next", collect_review), patch.object(rpc, "wait", interrupt), patch.object(rpc, "call", wraps=rpc.call) as first_calls:
                     first = worker.run_worker(job.queue, job.assignment, job.root, rpc)
                 self.assertEqual(first["status"], "interrupted")
                 self.assertEqual([c.args[0] for c in first_calls.call_args_list].count("thread/start"), 1)
                 item_record = delivery_fixture.delivery.record_name("A")
                 self.assertTrue((job.folder / "upload-pending" / item_record).is_file())
                 self.assertFalse((job.folder / "upload-acks" / item_record).exists())
+                upload_reviews = [e for e in first_reviews if (e["threadId"], e["turnId"], e["review"]["status"])
+                                  == (first["threadId"], first["turnId"], "approved")]
+                self.assertTrue(upload_reviews, first_reviews)
             job.task.update(status=2, done=1)
             job.task["items"][0]["done"] = True
             with worker.connect(job.root) as rpc:
@@ -185,7 +210,16 @@ class NativeHistoryTests(unittest.TestCase):
         self.assertTrue(ack["recoveredFromReadback"])
         self.assertEqual(ack["sha256"], delivery_fixture.DIGEST)
         self.assertEqual(worker.platform.read_record(job.root / "simulated-platform.json")["posts"], 1)
-        self.assertTrue(worker.platform.read_record(job.folder / "upload-verification.json")["complete"])
+        verified = worker.platform.read_record(job.folder / "upload-verification.json")
+        self.assertTrue(verified["complete"])
+        report = {"project": job.project, "beforeThread": first["threadId"], "afterThread": resumed["threadId"],
+                  "interruptedTurn": first["turnId"], "resumedTurn": resumed["turnId"], "resumeFrom": "upload-pending",
+                  "newWindowsOnReconnect": methods.count("thread/start"), "receiptFile": item_record, "ack": ack,
+                  "primarySha256": hashlib.sha256((job.root / "simulated-primary.png").read_bytes()).hexdigest(),
+                  "primaryVerified": verified["complete"], "issues": verified["issues"],
+                  "posts": worker.platform.read_record(job.root / "simulated-platform.json")["posts"],
+                  "uploadReview": upload_reviews[0]["reviewId"]}
+        print("native delivery evidence " + json.dumps(report, ensure_ascii=False))
         print(f"native source={source} authorization={turn}/{user['id']} "
               f"owner={first['threadId']} interrupted={first['turnId']} resumed={resumed['turnId']} "
               f"status={resumed['status']} newWindowsOnReconnect=0 approvedReview={decision['reviewId']} "

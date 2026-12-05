@@ -307,18 +307,89 @@ def legacy_batch(record, environment, project, run):
             "stage": "historical-group-rejection", "denialReason": record["reason"]}
 
 
+# Old projections use prose to qualify the structured list of rejected effects.
+# Parse the target, operation, condition and disposition separately. Every clause
+# must be accounted for; a project-wide or unrecognized instruction stays held.
+_GROUPS = r"(?:原有|原先|此前|之前|已列|上述|先前|旧|原)(?:[零一二三四五六七八九十百千万两0-9]+|各|有的)?(?:个)?(?:批次|资产组|组|批)"
+_UPLOAD = r"(?:上传|回传|交图)"
+_PRIMARY = r"(?:设置(?:为)?主图|设为主图|主图设置|设主图)"
+_ACTIONS = rf"(?:{_UPLOAD}(?:(?:和|及|与|并|、){_PRIMARY})?|{_PRIMARY}(?:(?:和|及|与|并|、){_UPLOAD})?)"
+_DENIED = r"(?:仍(?:然)?|继续|依旧|保持)?(?:遭(?:到)?|被|予以)?(?:拒绝|禁止|拒批|暂缓|受限)"
+_GROUP_HOLD = rf"(?:针对)?{_GROUPS}(?:的)?(?:{_ACTIONS}(?:操作)?{_DENIED}|{_DENIED}{_ACTIONS})"
+_PROJECT = r"(?:(?:同一|同|本|该)项目(?:中|内)?|该剧|本剧)"
+_REASON = r"(?:相同|同一)(?:的)?(?:项目的?)?(?:生产|正式服)?(?:授权)?(?:拒因|拒绝原因|拒绝理由|拒绝事由)"
+_RELATED = rf"(?:{_PROJECT})?(?:其他|其它|其余)?(?:因|涉及|具有|属于)?{_REASON}(?:受限)?(?:的)?(?:其他|其它|其余)?{_UPLOAD}"
+_CONDITIONAL_UPLOAD = rf"(?:{_PROJECT})?(?:其他|其它|其余){_UPLOAD}(?:如|若|如果|仅当)(?:涉及|属于|具有){_REASON}(?:时)?"
+_WAIT = r"(?:须|需|应)?(?:等待|待|等候|等)(?:由)?管理员(?:明确|限定|确认|核定|裁定)(?:适用|影响|具体)?范围(?:的决定|后再处理)?"
+_RELATED_HOLD = rf"(?:{_RELATED}|{_CONDITIONAL_UPLOAD})[，,]?{_WAIT}"
+_CHECK = r"(?:独立)?(?:本地|本机)(?:复核|核验|检查)(?:工作)?"
+_CONTINUE = r"(?:可以|可)?(?:继续|照常进行)"
+_SCOPE_TERM = re.compile(rf"(?P<batch>{_GROUP_HOLD})|(?P<conditional>{_RELATED_HOLD})|(?P<local>{_CHECK}{_CONTINUE}|{_CONTINUE}{_CHECK})")
+_ALL_UPLOADS = rf"(?:{_PROJECT}(?:的)?(?:全部|所有|任何)|(?:全项目|全剧)(?:的)?(?:全部|所有|任何)?){_ACTIONS}"
+_PROHIBITION = r"(?:禁止|暂停|暂缓|不允许|不得进行)"
+_PROJECT_REFUSAL = re.compile(rf"(?:{_ALL_UPLOADS}(?:操作)?(?:一律|均|都)?{_PROHIBITION}|{_PROHIBITION}{_ALL_UPLOADS}(?:操作)?)")
+
+
 def legacy_scope(value):
     if value == "batch":
         return "batch"
     if not isinstance(value, str):
         return None
-    # Historical prose has no schema. Recognize only the closed set of clauses
-    # describing this projection. Any additional instruction stays unresolved.
-    clauses = [clause.strip() for clause in re.split(r"[。；;]", value) if clause.strip()]
-    conditional = "同项目中涉及相同拒因的其他回传等待管理员明确范围"
-    if (clauses and re.fullmatch(r"(?:旧|原|上述|已列)[一二三四五六七八九十百零两0-9]*组的上传和主图设置仍被拒绝", clauses[0])
-            and all(clause in (conditional, "本地复核继续") for clause in clauses[1:])):
-        return "same-reason" if conditional in clauses else "batch"
+    text = re.sub(r"\s+", "", value)
+    parts = set()
+    pos = 0
+    while pos < len(text):
+        match = _SCOPE_TERM.match(text, pos)
+        if not match:
+            return None
+        parts.add(match.lastgroup)
+        pos = match.end()
+        if pos < len(text):
+            if text[pos] not in "。；;，,.":
+                return None
+            pos += 1
+    if "batch" in parts:
+        return "same-reason" if "conditional" in parts else "batch"
+
+
+def authorization_reference(record):
+    keys = ("authorizationThreadId", "authorizationTurnId", "authorizationUserItemId")
+    reference = tuple(record.get(key) for key in keys)
+    if all(isinstance(v, str) and v.strip() for v in reference):
+        return reference
+
+
+def disputes_authorization(reason):
+    # The conditional projection alone does not establish that the authorization
+    # was defective. Require evidence in the refusal and the same source message.
+    return bool(re.search(
+        r"(?:授权|权限)[^，,。；;\n]{0,24}(?:仅限|不足|缺失|无效|被拒|不适用|未确认|未获确认|未核实|不涵盖|不覆盖|不包括|未覆盖|无法确认)"
+        r"|(?:缺少|缺乏|未获得|未经|未能确认|未核实|没有)[^，,。；;\n]{0,16}(?:授权|权限)", reason))
+
+
+def apply_authorization_condition(row, dispatch_sources, auto):
+    reason = row.get("refusedAuthorizationReason") or row.get("denialReason") or ""
+    if not row.get("holdRelatedEffects") or not disputes_authorization(reason):
+        return
+    source = authorization_reference(row)
+    if not source:
+        row["missingEvidence"].append("authorizationThreadId/authorizationTurnId/authorizationUserItemId of disputed authorization")
+        return
+    affected = {run for run, reference in dispatch_sources.items() if reference == source}
+    # Regrouping may replace the effective run while retaining the seed dispatch
+    # and its exact authorization. Use the same project journal as Assignment.
+    pending = io_path(auto.parent / "pre-dispatch" / "pending-links.json")
+    if affected and pending.is_file():
+        try:
+            link = read_record(pending)
+        except (OSError, ValueError):
+            row["missingEvidence"].append("readable seed/effective run mapping for disputed authorization")
+            return
+        if ((link.get("environment"), link.get("projectId")) == (row["environment"], row["projectId"])
+                and isinstance(link.get("seed"), str) and link["seed"] in affected
+                and isinstance(link.get("runId"), str)):
+            affected.add(link["runId"])
+    row["refusedAuthorizationRuns"] = sorted(affected)
 
 
 def legacy_conflicts(copy, old, archives):
@@ -333,6 +404,9 @@ def legacy_conflicts(copy, old, archives):
         conflicts.append("originalRunId/runId")
     for key in ("environment", "projectId", "threadId"):
         if key in copy and copy[key] != old[key]:
+            conflicts.append(key)
+    for key in ("authorizationThreadId", "authorizationTurnId", "authorizationUserItemId", "authorizationProposalTurnId"):
+        if key in copy and copy[key] != old.get(key):
             conflicts.append(key)
     for key, expected in (("decisionScope", "batch"), ("operation", UPLOAD)):
         if key in copy and copy[key] != expected:
@@ -372,12 +446,13 @@ def legacy_conflicts(copy, old, archives):
                                  "decisionStage", "stage", "processStarted", "denialReason")):
         # The old block cannot corroborate these extra native fields or endpoint.
         conflicts.append("matching native archive for additional decision fields")
-    return conflicts
+    return conflicts, matching[0] if len(matching) == 1 else None
 
 
 def decisions(auto, environment, project):
     """Collect local evidence first, then resolve projections independently of scan order."""
     rows, originals, historical, old_blocks, by_run = [], {}, {}, {}, {}
+    dispatch_sources = {}
     for folder in io_path(auto).glob("*"):
         if not folder.is_dir():
             continue
@@ -389,6 +464,9 @@ def decisions(auto, environment, project):
             archive = path.parent.name in ("approval-denials", "approval-observations")
             try:
                 r = read_record(path)
+                if path.name == "dispatch.json" and (r.get("environment"), r.get("projectId"), r.get("runId")) == (
+                        environment, project, folder.name):
+                    dispatch_sources[folder.name] = authorization_reference(r)
                 linked = any(k in r for k in LEGACY_FIELDS)
                 block = path.name == "approval-block.json"
                 if not archive and not (r.get("adminReviewRequired") or r.get("status") in ("blocked", "awaiting-admin-review")
@@ -445,12 +523,14 @@ def decisions(auto, environment, project):
             if not old:
                 conflicts = ["originalRecord: missing or unverified old approval-block.json"]
             else:
-                conflicts = legacy_conflicts(row, old, by_run.get(run, []))
+                conflicts, archived = legacy_conflicts(row, old, by_run.get(run, []))
                 if len(pointers[run]) != 1:
                     conflicts.append("unique original review and target")
             if not conflicts:
                 if legacy_scope(row.get("scope")) == "same-reason":
                     old["holdRelatedEffects"] = True
+                    if archived and disputes_authorization(archived["denialReason"]):
+                        old["refusedAuthorizationReason"] = archived["denialReason"]
                 continue
             row["missingEvidence"].append("conflicting original: " + ", ".join(conflicts))
             row["runId"] = row["recordRunId"]
@@ -484,8 +564,13 @@ def decisions(auto, environment, project):
         result.append(row)
     for row in result:
         if not row["missingEvidence"] and row.get("decisionScope") == "batch":
+            if row.get("stage") == "historical-group-rejection" and any(
+                    _PROJECT_REFUSAL.fullmatch(clause.strip()) for clause in re.split(r"[。；;\n]", row["denialReason"])):
+                row["decisionScope"] = "project"
+                continue
             row["groups"] = [{"assetId": asset, "memberIds": list(members), "sha256": digest}
                              for asset, members, digest in group_effects(row["groups"])]
+            apply_authorization_condition(row, dispatch_sources, auto)
     return result
 
 
@@ -516,12 +601,16 @@ def restriction(records, run, destination=None, *, operation=None, members=None,
         elif scope == "batch":
             if operation != UPLOAD:
                 continue
-            if not any(batch_matches(r, group, members, digest) for group in r["groups"]):
+            if run not in r.get("refusedAuthorizationRuns", ()) and not any(
+                    batch_matches(r, group, members, digest) for group in r["groups"]):
                 continue
+        same_authorization = run in r.get("refusedAuthorizationRuns", ())
         return {"reason": "awaiting-admin-review", "stage": "local-dispatch-hold",
                 "decisionStage": r.get("stage", "scope-unconfirmed"), "decisionScope": scope or "unknown",
                 "missingEvidence": missing, "record": r["record"], "originRunId": r["runId"],
-                "denialReason": r.get("denialReason"), "decisionSource": r.get("decisionSource"),
+                **({"matchedOn": "refused-authorization"} if same_authorization else {}),
+                "denialReason": (same_authorization and r.get("refusedAuthorizationReason")) or r.get("denialReason"),
+                "decisionSource": r.get("decisionSource"),
                 "processStarted": r.get("processStarted")}
     return None
 

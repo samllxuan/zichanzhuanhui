@@ -683,7 +683,7 @@ class Queue:
                                                 members=artwork.member_ids(item["memberIds"]), digest=digest)
             if hold:
                 held.append({"assetId": asset, **hold})
-                if (not digest and not pending.is_file() and not hold["missingEvidence"]
+                if (not digest and not pending.is_file() and not hold["missingEvidence"] and not hold.get("matchedOn")
                         and hold["decisionScope"] == "batch" and hold["originRunId"] != run):
                     prepare.append(asset)  # Establish this new look before comparing the actual PNG.
             else:

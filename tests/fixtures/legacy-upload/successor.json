@@ -11,7 +11,7 @@
   "originalCommand": "示例旧批次操作",
   "reason": "示例旧批次的审批拒绝已转记。",
   "administrativeReleaseObserved": false,
-  "scope": "旧六组的上传和主图设置仍被拒绝。同项目中涉及相同拒因的其他回传等待管理员明确范围。本地复核继续。",
+  "scope": "原六组上传和设置主图仍遭拒绝，其他涉及相同项目生产授权拒因的回传等待管理员限定范围的决定。独立本地复核继续。",
   "rejectedGroups": [{
     "priorGroupNumber": 7,
     "assetId": "asset-example-a",

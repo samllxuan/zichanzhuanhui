@@ -10,6 +10,7 @@ import test_repaint_artwork as studio
 
 SUBORDINATE_STORY = "As Bob enters, he takes a seat. He must wear a red jacket. Alice must wear a blue gown."
 TWO_OUTFITS = "As Bob enters in a navy suit, Alice adjusts her red evening gown."
+OTHER_POSSESSIVE = "Bob enters in a navy suit. Alice straightens his red jacket."
 
 
 class LookReviewTests(unittest.TestCase):
@@ -386,6 +387,75 @@ class LookReviewTests(unittest.TestCase):
 
     def test_narrative_suit_owner(self):
         self.narrative_outfit("Bob", TWO_OUTFITS, "", "西装", "藏青色", "藏青色短西装叠穿衬衣", "red evening gown")
+
+    def check_unresolved_jacket(self, name):
+        c = self.studio
+        for asset in "AB":
+            self.q.items[asset].update(name=name, description=OTHER_POSSESSIVE)
+        group = c.prepare()[0]
+        key = group["inputId"]
+        review = dict(c.costume(group), constraints=OTHER_POSSESSIVE)
+        with self.assertRaisesRegex(ValueError, "Alice straightens his red jacket"):
+            self.prompt(group, review)
+        for member in "AB":
+            palette = costume.source_garment_colors([self.q.items[member]]).get(member, [])
+            self.assertEqual(palette, [["西装", "藏青色"]] if name == "Bob" else [])
+        # Simulated same-costume frame resolves the jacket for this look.
+        bob = name == "Bob"
+        observed = "邻镜显示这件夹克穿在前一位人物身上，后一位只整理衣领"
+        review["sourceAssessment"] = dict(category="free", purpose="本场穿搭", editable="裁剪",
+            mustKeep=[], memberEvidence={m: observed for m in group["memberIds"]}, resolution=observed)
+        review["outfit"] = "藏青色西装搭配红色夹克" if bob else "绿色夹克叠穿衬衣"
+        if bob:
+            review["storyColors"] = {"夹克": {"color": "红色", "evidence": observed}}
+        for attempt in range(2):
+            if attempt:
+                art.redraw_group(self.q, "p", key, "重新调整外搭剪裁")
+            generated = self.prompt(group, review)
+            self.assertNotIn("Alice straightens his red jacket", generated["prompt"])
+            colors = json.loads((c.folder / "prompts" / key / "look-review.json").read_text(encoding="utf-8"))["storyColors"]
+            self.assertEqual({k: v["color"] for k, v in colors.items()},
+                             {"西装": "藏青色", "夹克": "红色"} if bob else {})
+            Image.new("RGB", (32, 24), ("navy" if bob else "green") if attempt else "white").save(c.png)
+            current = art.record_generation(self.q, "p", key, generated["generationId"], c.png)
+            jacket = "红色" if attempt else "白色"
+            visible = "藏青色西装搭配" + jacket + "夹克，夹克敞开" if bob else "绿色夹克敞开露出衬衣"
+            visual = dict(c.jacket_visual(), front=visible, colors={"西装": "藏青色", "夹克": jacket} if bob else {})
+            proof = c.png.with_suffix(".json")
+            write_record(proof, dict(current, decision="approved", personId="one", observation=visible,
+                         portraitSha256=hashlib.sha256((c.folder / "faces/one.png").read_bytes()).hexdigest(),
+                         costumeObservation=visible, costumeVisual=visual))
+            if bob and not attempt:
+                with self.assertRaises(costume.CostumeMismatch):
+                    art.accept_artwork(self.q, "p", key, c.png, proof, deliver_ready=False)
+            elif attempt:
+                self.assertTrue(art.accept_artwork(self.q, "p", key, c.png, proof, deliver_ready=False)["sha256"])
+
+    def test_actor_adjusts_someones_jacket_alice(self):
+        self.check_unresolved_jacket("Alice")
+
+    def test_actor_adjusts_someones_jacket_bob(self):
+        self.check_unresolved_jacket("Bob")
+
+    def test_named_actor_alone_is_not_possessor_evidence(self):
+        for form in ("his", "her", "their"):
+            line = f"Robin straightens {form} purple jacket."
+            row = {"assetId": "q", "name": "Robin", "description": line}
+            self.assertEqual(costume.wardrobe_member(row)[1], [line])
+            self.assertEqual(costume.source_garment_colors([row]), {})
+
+    def test_explicit_pronoun_evidence_selects_possessor_across_fields(self):
+        for possessive, pronoun in (("his", "he"), ("her", "she"), ("their", "they")):
+            different = "he" if pronoun != "he" else "she"
+            intro = f"Rowan arrives, {pronoun} nods. Morgan enters, {different} smiles."
+            line = f"Morgan straightens {possessive} green jacket."
+            for name in ("Rowan", "Morgan"):
+                row = {"assetId": "q", "name": name, "description": intro, "character": {"wardrobe": line}}
+                with self.subTest(name=name, possessive=possessive):
+                    self.assertEqual(costume.wardrobe_member(row)[1], [])
+                    self.assertEqual(costume.source_garment_colors([row]), {"q": [["夹克", "绿色"]]} if name == "Rowan" else {})
+            row["description"] = intro.replace(f"{different} smiles", f"{pronoun} smiles")
+            self.assertIn(line, costume.wardrobe_member(row)[1])
 
     def test_pronoun_and_possessive_in_later_field(self):
         self.narrative_outfit("Ellis", "When Ellis arrives, she takes a seat.",

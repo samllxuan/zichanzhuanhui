@@ -161,8 +161,106 @@ class DecisionTests(unittest.TestCase):
     def test_old_block_original_only(self):
         self.verify_old_block_workflow(archive=False)
 
+    def test_equivalent_scopes_at_poll_start_and_post(self):
+        old, original, _, copy = self.old_block_files()
+        block = self.work / "approval-block.json"
+        aliases = (copy["scope"], "旧六组的上传和主图设置仍被拒绝。同项目中涉及相同拒因的其他回传等待管理员明确范围。本地复核继续。",
+                   "本地核验可继续；此前各组的回传及设为主图仍被禁止；同一项目中因相同拒绝原因受限的其他上传，须待管理员确认适用范围。",
+                   "原批次继续禁止回传并设置主图。同项目其他上传如涉及同一拒因，需等待管理员确认范围。可继续独立本地复核。")
+        for scope in aliases:
+            with self.subTest(scope=scope):
+                transcribed = dict(copy, scope=scope)
+                delivery.write_record(block, transcribed)
+                report = self.poll()
+                self.assertTrue(report["resume"], report.get("waitingForAdmin"))
+                self.assertEqual(report["resume"][0]["approvalWork"]["eligibleRepresentatives"], ["C"])
+                with self.q.start("p", "r", deliver_ready=False) as lease:
+                    self.assertTrue(lease["working"])
+                with patch("requests.request") as transport:
+                    transport.return_value.status_code = 200
+                    transport.return_value.json.return_value = {}
+                    platform.Queue.request(self.q, "/repaint/projects/p/runs/r/assets/C/candidates", "POST",
+                                           data=artwork_fixtures.ArtworkTests.original_frame("C"))
+                    self.assertEqual(transport.call_count, 1)
+                self.assertEqual(json.loads(block.read_text(encoding="utf-8")), transcribed)
+        self.assertEqual(json.loads(old.read_text(encoding="utf-8")), original)
+
+    def test_project_or_unknown_extra_scope_never_reaches_transport(self):
+        _, _, _, copy = self.old_block_files()
+        route = "/repaint/projects/p/runs/r/assets/C/candidates"
+        png = artwork_fixtures.ArtworkTests.original_frame("C")
+        with patch("requests.request") as transport:
+            for extra in ("本项目所有回传一律暂停。", "还有一类限制，须查原决定。"):
+                with self.subTest(scope=extra):
+                    delivery.write_record(self.work / "approval-block.json", {**copy, "scope": copy["scope"] + extra})
+                    with self.assertRaisesRegex(approval.LocalHold, "scope"):
+                        platform.Queue.request(self.q, route, "POST", data=png)
+            self.deny(scope="project")
+            delivery.write_record(self.work / "approval-block.json", copy)
+            with self.assertRaises(approval.LocalHold) as refused:
+                platform.Queue.request(self.q, route, "POST", data=png)
+            self.assertEqual(refused.exception.hold["decisionScope"], "project")
+            transport.assert_not_called()
+
+    def test_disjoint_candidate_still_using_specifically_refused_authorization(self):
+        old, original, _, copy = self.old_block_files()
+        source = {k: original[k] for k in ("authorizationThreadId", "authorizationTurnId", "authorizationUserItemId")}
+        path = self.work / "dispatch.json"
+        dispatch = dict(source, projectId="p", runId="r", environment="prod", status="dispatched")
+        delivery.write_record(path, dispatch)
+        route = "/repaint/projects/p/runs/r/assets/C/candidates"
+        png = artwork_fixtures.ArtworkTests.original_frame("C")
+        self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=hashlib.sha256(png).hexdigest())
+        original["reason"] = "所引用户授权仅限测试环境，不能用于正式服回传。"
+        delivery.write_record(old, original)
+        with patch("requests.request") as transport:
+            with self.assertRaises(approval.LocalHold) as held:
+                platform.Queue.request(self.q, route, "POST", data=png)
+            self.assertEqual(held.exception.hold["denialReason"], original["reason"])
+            self.assertEqual(held.exception.hold["matchedOn"], "refused-authorization")
+            self.assertFalse(self.poll()["resume"])
+            transport.assert_not_called()
+            # A platform regroup can keep the original dispatch while replacing its run ID.
+            link = self.work.parent.parent / "pre-dispatch" / "pending-links.json"
+            delivery.write_record(link, dict(environment="prod", projectId="p", seed="r", runId="successor"))
+            with self.assertRaises(approval.LocalHold):
+                self.q.check_write_hold("p", "successor", operation=approval.UPLOAD, members=["C"],
+                                        digest=hashlib.sha256(png).hexdigest())
+            link.write_text("{", encoding="utf-8")
+            with self.assertRaisesRegex(approval.LocalHold, "seed/effective run"):
+                platform.Queue.request(self.q, route, "POST", data=png)
+            link.unlink()
+            delivery.write_record(path, dict(dispatch, authorizationTurnId="new-turn", authorizationUserItemId="new-user-item"))
+            transport.return_value.status_code = 200
+            transport.return_value.json.return_value = {}
+            platform.Queue.request(self.q, route, "POST", data=png)
+            self.assertEqual(transport.call_count, 1)
+
     def test_old_block_original_with_matching_modern_archive(self):
         self.verify_old_block_workflow(archive=True)
+
+    def test_explicit_project_refusal_in_original_reason_survives_batch_copy(self):
+        old, original, _, _ = self.old_block_files()
+        delivery.write_record(old, {**original, "reason": "本项目所有回传一律禁止。"})
+        self.assertFalse(self.poll()["resume"])
+        with patch("requests.request") as transport, self.assertRaises(approval.LocalHold) as held:
+            platform.Queue.request(self.q, "/repaint/projects/p/runs/r/assets/C/candidates", "POST",
+                                   data=artwork_fixtures.ArtworkTests.original_frame("C"))
+        transport.assert_not_called()
+        self.assertEqual(held.exception.hold["decisionScope"], "project")
+
+    def test_matching_native_archive_supplies_reason_for_conditional_hold(self):
+        old, origin, modern, _ = self.old_block_files(archive=True)
+        archived, = (old.parent / "approval-denials").glob("*.json")
+        reason = "未获得此项目的生产授权。"
+        delivery.write_record(archived, dict(modern, denialReason=reason))
+        source = {key: origin[key] for key in ("authorizationThreadId", "authorizationTurnId", "authorizationUserItemId")}
+        delivery.write_record(self.work / "dispatch.json", dict(source, projectId="p", runId="r", environment="prod"))
+        with patch("requests.request") as transport, self.assertRaises(approval.LocalHold) as held:
+            platform.Queue.request(self.q, "/repaint/projects/p/runs/r/assets/C/candidates", "POST",
+                                   data=artwork_fixtures.ArtworkTests.original_frame("C"))
+        transport.assert_not_called()
+        self.assertEqual((held.exception.hold["matchedOn"], held.exception.hold["denialReason"]), ("refused-authorization", reason))
 
     def test_verbatim_archive_and_project_restriction(self):
         fixture = Path(__file__).parent / "fixtures" / "legacy-upload"
@@ -223,15 +321,35 @@ class DecisionTests(unittest.TestCase):
 
     def test_transcription_must_agree_on_every_group_and_have_one_review_target(self):
         old, origin, _, copy = self.old_block_files()
-        for num in range(8, 13):
-            asset = f"old-asset-{num}"
-            origin["rejectedGroups"].append({"number": num, "representative": asset, "members": [asset],
-                "sourceVersions": {asset: f"v{num}"}, "status": "approval-rejected", "finalSha256": f"{num:064x}"})
+        images = {"A": PNG}
+        for num, size in enumerate((4, 4, 4, 4, 5), 8):
+            members = [f"asset-{num}-{n}" for n in range(size)]
+            asset = members[0]
+            images[asset] = artwork_fixtures.ArtworkTests.original_frame(asset)
+            digest = hashlib.sha256(images[asset]).hexdigest()
+            for m in members:
+                self.q.items[m] = dict(self.q.items["C"], assetId=m, linkGroupId=str(num),
+                                       linkGroupMembers=[other for other in members if other != m])
+            origin["rejectedGroups"].append({"number": num, "representative": asset, "members": members,
+                "sourceVersions": {m: "v-" + m for m in members}, "status": "approval-rejected", "finalSha256": digest})
             copy["rejectedGroups"].append({"priorGroupNumber": num, "assetId": asset,
-                                           "memberIds": [asset], "sha256": f"{num:064x}"})
+                                           "memberIds": members[::-1], "sha256": digest})
         delivery.write_record(old, origin)
         block = self.work / "approval-block.json"
         delivery.write_record(block, copy)
+        before = old.read_bytes(), block.read_bytes()
+        groups = [g["members"] for g in origin["rejectedGroups"]]
+        self.assertEqual((len(groups), sum(map(len, groups))), (6, 23))
+        self.q.dispatch(*groups, ["C"])
+        self.assertEqual(self.poll()["resume"][0]["approvalWork"]["eligibleRepresentatives"], ["C"])
+        with patch("requests.request") as post:
+            for run in ("earlier", "r"):
+                self.q.task["runId"] = run
+                for asset, png in images.items():
+                    with self.assertRaises(approval.LocalHold):
+                        platform.Queue.request(self.q, f"/repaint/projects/p/runs/{run}/assets/{asset}/candidates", "POST", data=png)
+            post.assert_not_called()
+        self.assertEqual((old.read_bytes(), block.read_bytes()), before)
         def check():
             self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest="b" * 64)
         check()

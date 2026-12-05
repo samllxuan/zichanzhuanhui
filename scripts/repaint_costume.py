@@ -418,8 +418,44 @@ def outfit_clauses(sentence):
     return re.split(r",\s*(?=(?:(?i:he|she|they)|" + PERSON_NAME.pattern + r")\s+[a-z]+\b)", sentence)
 
 
-def wearer_text(member, text, owners, *, first_field):
-    """Track plausible wearers in reading order. Only apply a pronoun with a single attribution."""
+def possible_wearers(people, possessive):
+    # A name is not pronoun evidence. Keep every person who has not been
+    # excluded by the text, including people for whom we have no pronoun yet.
+    return {person for person, forms in people.items() if not forms or possessive in forms}
+
+
+def sole(people):
+    return next(iter(people)) if len(people) == 1 else "unclear"
+
+
+# In parallel descriptions of two explicitly dressed people, two distinct
+# complete outfits describe separate looks. A jacket can be part of either.
+COMPLETE_OUTFITS = {"西装", "礼裙"}
+
+
+def garment_owner(match, actor, subject, people, parallel_outfits):
+    possessive = (match["possessive_subject"] or match["possessive"] or "").casefold()
+    if not possessive:
+        return actor
+    candidates = possible_wearers(people, possessive)
+    if match["possessive_subject"]:
+        return sole(candidates)
+    if "own" in match["modifiers"].casefold().split():
+        return actor if actor in candidates and POSSESSIVES.get(subject, possessive) == possessive else "unclear"
+    if len(people) == 1 and actor in candidates and possessive not in people[actor]:
+        # Merely naming the person handling a garment doesn't identify its owner.
+        return "unclear"
+    if subject in POSSESSIVES and POSSESSIVES[subject] != possessive:
+        candidates.discard(actor)
+    if len(candidates) > 1 and actor in candidates:
+        garment = wardrobe_text(match["garment"].lower())
+        if garment in COMPLETE_OUTFITS:
+            candidates = {p for p in candidates if p == actor or parallel_outfits.get(p) not in COMPLETE_OUTFITS - {garment}}
+    return sole(candidates)
+
+
+def wearer_text(member, text, people, *, first_field):
+    """Keep the garment owner's observations and retain ambiguous source clauses for frame review."""
     character = member.get("character") or {}
     if not text or character.get("subjectKind") == "group":
         return text, []
@@ -439,56 +475,74 @@ def wearer_text(member, text, owners, *, first_field):
 
     retained, unresolved = [], []
     changed = False
-    for clause in (part for sentence in wardrobe_clauses(text) for part in outfit_clauses(sentence)):
-        narrative = NARRATIVE_OUTFIT.search(clause)
-        predicate = WEARER.search(clause) or narrative
-        if not predicate:
-            retained.append(clause)
-            # Narrative can introduce either the referent or several plausible people.
-            for match in PERSON_NAME.finditer(clause):
-                raw = narrative_subject(match[0])
-                if not raw[0].isupper() or raw.casefold() in CLAUSE_MARKERS:
-                    continue
-                before, after = clause[:match.start()], clause[match.end():].lstrip()
-                if (raw.casefold() in names or PERSON_ACTION.match(after) or POSSESSIVE_ACTION.match(after)
-                        or re.match(r"and\s+" + PERSON_NAME.pattern + r"\b", after)
-                        or PERSON_OBJECT.search(before)):
-                    owners.add(named_owner(raw))
-                elif not before.strip() and re.match(r"[a-z]+\b", after):
-                    owners.add("unclear")
-            continue
-        raw = narrative_subject(clause[:predicate.start()].strip(" ,:"))
-        subject = raw.casefold()
-        if subject in {"the character", "this character"}:
-            owner = "self"
-        elif not subject or subject in POSSESSIVES:
-            if len(owners) == 1:
-                owner = next(iter(owners))
+    for sentence in wardrobe_clauses(text):
+        subjects, parallel_outfits = set(), {}
+        for clause in outfit_clauses(sentence):
+            narrative = NARRATIVE_OUTFIT.search(clause)
+            predicate = WEARER.search(clause) or narrative
+            if not predicate:
+                retained.append(clause)
+                pronoun = re.match(r"\s*(he|she|they)\b", clause, re.I)
+                if pronoun:
+                    # "Name enters, he nods" supplies a local antecedent even
+                    # when earlier sentences introduced other characters.
+                    who = sole(subjects or people)
+                    if who != "unclear":
+                        people[who].add(POSSESSIVES[pronoun[1].casefold()])
+                mentioned = set()
+                for match in PERSON_NAME.finditer(clause):
+                    raw = narrative_subject(match[0])
+                    if not raw[0].isupper() or raw.casefold() in CLAUSE_MARKERS:
+                        continue
+                    before, after = clause[:match.start()], clause[match.end():].lstrip()
+                    if (raw.casefold() in names or PERSON_ACTION.match(after) or POSSESSIVE_ACTION.match(after)
+                            or re.match(r"and\s+" + PERSON_NAME.pattern + r"\b", after)
+                            or PERSON_OBJECT.search(before)):
+                        mentioned.add(named_owner(raw))
+                    elif not before.strip() and re.match(r"[a-z]+\b", after):
+                        mentioned.add("unclear")
+                for person in mentioned:
+                    people.setdefault(person, set())
+                if mentioned:
+                    subjects = mentioned
+                continue
+            raw = narrative_subject(clause[:predicate.start()].strip(" ,:"))
+            subject = raw.casefold()
+            if narrative and predicate == narrative and narrative["possessive_subject"]:
+                actor = None  # "His jacket..." mentions the garment and has no actor.
+            elif subject in {"the character", "this character"}:
+                actor = "self"
+            elif subject in POSSESSIVES:
+                actor = sole(possible_wearers(people, POSSESSIVES[subject])) if people or not first_field else "self"
+            elif not subject:
+                actor = sole(people) if people or not first_field else "self"
             else:
-                owner = "self" if not owners and first_field else "unclear"
-        else:
-            actors = {named_owner(part) for part in re.split(r"\s+and\s+", raw, flags=re.I)}
-            owners.update(actors)
-            if "self" in actors:
-                owner = "self"
-            else:
-                owner = next(iter(actors)) if len(actors) == 1 else "unclear"
-        if narrative and predicate == narrative:
-            if narrative["possessive_subject"]:
-                owner = next(iter(owners)) if len(owners) == 1 else "unclear"
-            possessive = (narrative["possessive"] or "").casefold()
-            if subject in POSSESSIVES and possessive and POSSESSIVES[subject] != possessive:
+                subjects = {named_owner(part) for part in re.split(r"\s+and\s+", raw, flags=re.I)}
+                for person in subjects:
+                    people.setdefault(person, set())
+                actor = "self" if "self" in subjects else sole(subjects)
+            if actor is not None and actor != "unclear":
+                forms = people.setdefault(actor, set())
+                if subject in POSSESSIVES:
+                    forms.add(POSSESSIVES[subject])
+            owner = actor
+            if narrative and predicate == narrative:
+                owner = garment_owner(narrative, actor, subject, people, parallel_outfits)
+                if not narrative["possessive"] and not narrative["possessive_subject"] and actor != "unclear":
+                    parallel_outfits[actor] = wardrobe_text(narrative["garment"].lower())
+            if (WEARER.search(clause, predicate.end()) or NARRATIVE_OUTFIT.search(clause, predicate.end())
+                    or narrative and narrative.start() < predicate.start()):
                 owner = "unclear"
-        if (WEARER.search(clause, predicate.end()) or NARRATIVE_OUTFIT.search(clause, predicate.end())
-                or narrative and narrative.start() < predicate.start()):
-            owner = "unclear"
-        if owner == "self":
-            retained.append(clause)
-        else:
-            changed = True
-            if owner == "unclear":
-                unresolved.append(clause.strip())
-        owners.add(owner)
+            if owner == "self":
+                if actor and actor != owner and narrative:
+                    retained.append(f"This character appears in a {narrative['modifiers']}{narrative['garment']}.")
+                    changed = True
+                else:
+                    retained.append(clause)
+            else:
+                changed = True
+                if owner == "unclear":
+                    unresolved.append(clause.strip())
     return (" ".join(retained) if changed else text), unresolved
 
 
@@ -505,7 +559,7 @@ def wardrobe_member(member):
     result = dict(member)
     character = dict(member.get("character") or {})
     unresolved = []
-    for key, _, kept, unclear in wardrobe_fields(member, set()):
+    for key, _, kept, unclear in wardrobe_fields(member, {}):
         (result if key == "description" else character)[key] = kept
         unresolved.extend(unclear)
     if character:
@@ -519,7 +573,7 @@ def scoped_constraints(members, review):
         return text
     statements = []
     for member in members:
-        owners = set()
+        owners = {}
         # When a review quotes a source field, use that field's original discourse context.
         readings = [(kept, unclear) for _, original, kept, unclear in wardrobe_fields(member, owners)
                     if original.strip() == text.strip()]
@@ -533,7 +587,7 @@ def scoped_constraints(members, review):
             raise ValueError("请核对 constraints 中穿戴者不明的原句：" + " ".join(unclear))
         if kept:
             statements.append(kept)
-    return "\n".join(dict.fromkeys(statements))
+    return "\n".join(dict.fromkeys(statements)) or "此段文字未给本组增加已确认的穿搭要求。"
 
 
 def assess_members(members, *, story_colors=False):
