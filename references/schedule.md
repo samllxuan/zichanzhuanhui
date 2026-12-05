@@ -97,13 +97,13 @@
 
 只选一个足以影响画面的结构维度，`before` 和 `after` 从该维度的[结构选项](../scripts/repaint_costume.py)各取一个不同的值。上例的叠穿仅用于说明格式。原片、剧情和项目目标决定实际改动。原先合格的新造型派生变体时，以对应原帧比较，延续已确定的新主衣件和穿戴逻辑。仅换颜色、纹样、配饰或改动镜头外的部位，先重做设计。
 
-平台明确指定 `costumeLocalization=keep` 时，记录原穿搭、保留依据及成图穿搭即可。原图错位或遮挡时先核对候选帧和邻镜。确认画面后，`frameFile` 用项目目录下的相对路径或该文件的绝对路径，命令校验图片并记录其 SHA-256。查过可用素材仍无法确认衣着或平台无原视频时，使用 `source=description`，在 `evidence` 写采用的文字依据，在 `lookupResult` 记查过的镜头及结论，保留 `constraints` 和 `outfit`，省略帧文件、原穿搭和结构对照字段。已定脸的角色仍沿用该脸。执行窗口将设计和核对记录归档，生成完成后照常目视验收。
+平台明确指定 `costumeLocalization=keep` 时，记录原穿搭、保留依据及成图穿搭即可。原图错位或遮挡时先核对候选帧和邻镜。确认画面后，`frameFile` 用项目目录下的相对路径或该文件的绝对路径，原图按所选成员的平台原图字节核对。选用平台候选帧时额外填写该成员的 candidateFrameId，程序核对候选版本和实际字节。邻镜直接使用本轮 review-video 返回的截图路径，包含该成员、原图来源、集数、取帧时间和截图摘要的取材记录由命令生成。老截图缺取材记录时重新取帧。查过可用素材仍无法确认衣着或平台无原视频时，使用 `source=description`，在 `evidence` 写采用的文字依据，在 `lookupResult` 记查过的镜头及结论，保留 `constraints` 和 `outfit`，省略帧文件、原穿搭和结构对照字段。已定脸的角色仍沿用该脸。执行窗口将设计和核对记录归档，生成完成后照常目视验收。
 
 ### 素材库选角
 
 测试服使用 `scripts/repaint_queue.py --env test` 前缀。正式服版本 2 使用 `scripts/repaint_queue.py --env prod --assigned-run SEED_RUN_ID`。对应环境运行目录中的私有文件为 `七牛素材库配置.env`，填写 `QINIU_ACCESS_KEY`、`QINIU_SECRET_KEY`、`QINIU_BUCKET`、`QINIU_PREFIX` 和 `QINIU_DOWNLOAD_DOMAIN`。前缀是相对于空间的对象前缀。使用七牛限制到目标空间的只读凭据，制作机安装 Pillow。保持凭据文件私有。发生超时、429 或 5xx 时客户端退避重试；仍不可用就保留该人物待选，继续其他组。结轮且各项回执与主图一致后，`clean-cache` 可预览候选原图及联系表的清理范围，`--apply` 才删除；已选参考和人物正脸保存在项目内供续跑。
 
-1. 执行窗口在下方的 `faces/cast.json` 记录全剧人形成员到 personId 的映射，并加上 `"castingRoles": {"人物ID":"lead"}`。取值为 `lead`、`recurring`、`minor`。先执行 `cast-inventory PROJECT` 盘点别名合并后的实际出场集数、平台主角标记和未归属成员，补齐归属后可重查。结合剧情及可核实的场次登记高频配角；同人换装和别名指向同一人物。把原片观察、集数或可核实的场次及角色定位理由记入本剧分组记录。尚待定脸时 `portraits` 可为空。旧项目保留已验收的人物正脸和历史回执。
+1. 执行窗口在下方的 `faces/cast.json` 记录全剧人形成员到 personId 的映射，并加上 `"castingRoles": {"人物ID":"lead"}`。取值为 `lead`、`recurring`、`minor`。先执行 `cast-inventory PROJECT` 盘点别名合并后的实际出场集数、平台主角标记和未归属成员，补齐归属后可重查。结合剧情及可核实的场次登记高频配角；同人换装和别名指向同一人物。首次定脸的 minor 若实际跨集，默认走 recurring 的素材库入口。专窗复核为短暂客串时，在 cast.json 的 minorRoleReviews 下以 personId 为键，写入 cast-inventory 返回的 appearanceKey 和说明具体剧情的 reason。成员或集数变化会触发新一轮判断。素材库成功列空时，沿用当前 catalogId 运行 face-choice --no-match 登记原创。尚待定脸时 `portraits` 可为空。旧项目保留已验收的人物正脸和历史回执。
 2. 平台关联回读后运行 `group-inputs PROJECT`。先查人形组的 `casting` 和本剧已登记正脸。首次选角执行 `face-options PROJECT INPUT_ID`，取得完整目录、各目录图片数和 `catalogId`。按本剧创作资料选择适用目录，再用 `face-options PROJECT INPUT_ID --category "实际目录" --page 1` 逐页打开返回的 `sheet`，对照编号和候选条目，打开入围人选的原图 `file`。目录名按实际返回值传入。素材库更新时用 `--refresh` 刷新索引；已选参考图按内容摘要保存在本项目。
 3. 有合适人选时运行 `face-choice PROJECT INPUT_ID --key "实际对象键" --catalog-id CATALOG_ID --reason "候选原图与角色匹配的具体观察"`。同剧其他人物已使用该库图时继续比较其他候选。确实无匹配时，用 `--no-match` 替代 `--key`，用可重复的 `--category` 列出全部适用且已经看完的目录，并写明不匹配原因。目录请求、下载或解码失败时，按服务退避重试，仍失败则保留该人物待选，继续其他组。
 4. 用 `group-prompt` 获取本组完整提示词，把提示中列出的本地面部参考文件作为图像生成工具的**图片输入**一并传入。首套候选退回时先判断是造型应重绘还是选脸不合适；首次验收前允许在原首套组重新浏览并选择（已选时用目录和页码继续浏览）。首套通过后按下文登记已验收的新正脸。库选角色的每份 `--face-review` 须补充 `sourceSha256`（取自 `face-choice`），并在 observation 写明与参考图及已验收正脸实际可见的一致点。首套 `accept-group` 登记后，其他造型的提示词自动引用已验收正脸。工作中断时从本项目 `faces/casting.json` 及 `cast.json` 恢复。验收图仍由平台派单的代表项回传。结轮执行 `verify-uploads` 后再次运行 `cast-inventory PROJECT`，对照每个人物的成员、集数、分组、当前主图版本和 `inDispatch`，逐集打开已展示的主图检查同脸和共图造型。轮外主图需修正时按该项授权处理。
@@ -202,6 +202,10 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 调度从 `poll` 读取 `approvalWork`。有独立项或回读任务时，按现有名额唤回已绑定窗口；仅对 `eligibleRepresentatives` 中已验收的图独立送审。`heldUploads` 带原始拒绝出处。同一目的地、操作、相同图片且任一受影响成员重叠，保留原限制。更换代表、批次编号、轮次或窗口都会重新匹配。新轮尚无图片可比时，`localPreparationRepresentatives` 仅可在原制作授权内取材和本地验收。全部可做工作均受阻时，`waitingForAdmin` 报告原决定及实际持锁状态；后续心跳保留等待，无需用户重复发送同一授权。
 
+### 单项上传记录损坏
+
+遇到 `unreadable-upload-journal` 时，按返回的代表项区分待核成员，继续独立组。轮询与开工只读该范围，实际上传前再次核对。原窗口运行 `resume-uploads PROJECT_ID RUN_ID --pending-only`。若平台已交且回执、所有成员主图及原上传或开工记录足以核对，程序归档损坏的待传记录，保留回执，全程只读平台。证据不足时保留现场，待证据恢复后继续。原生审批拒绝沿用原决定；日常选角、取材、重绘和逐项回读由专窗处理。
+
 持有 `start --no-deliver` 的窗口按同一规则检查剩余工作。确需整轮等待时，等正在进行的上传离开临界区，再释放运行锁和并发名额。正常完成时由原终端释放。
 
 若原始拒绝只涉及正式服写入，原项目窗口仍可在原有制作授权和并发限额内完成独立的制作步骤。先按本轮成员、原图版本和文件摘要盘点已交付、已本地验收、已有候选和缺图的组。优先验收或修正已有候选，再制作缺图组，通过的用 `accept-group --no-deliver` 归档。保留生产审批阻塞，继续遵守项目暂停、取材及图像服务限制。只在还有可做工作时接续原窗口，数清本地剩余组并单列各自的阻塞原因。平台交付数以正式服回执为准。
@@ -232,7 +236,7 @@ Windows 正式服创建项目执行对话及向已有执行对话发起续跑时
 
 1. 运行 `python3 scripts/repaint_queue.py poll`，分页扫描项目列表。pending 是待开工项目，resume 是平台处于处理中且本机留有同轮 started 标记的项目。每次定时扫描在该环境查询成功后执行 `python3 scripts/repaint_queue.py clean-cache --apply`，测试服在子命令前加 `--env test`。空队列也执行清理。省略 `--apply` 可预览文件数和字节数。
 
-   清理按项目和轮次核对平台完成状态、每个任务项的本地回执与平台当前主图，并与执行方共用轮次锁。持锁、待续跑、待确认、轮次已变或回执不全时保留素材，下次扫描重新核验。清理范围是轮次目录中按资产编号命名的下载原图，以及分集源视频和下载分片。查证截图、成图、对照图、交付包及回执继续归档。
+   清理按项目和轮次核对平台完成状态、每个任务项的本地回执与平台当前主图，并与执行方共用轮次锁。全量 verify-uploads 核对所有成员后保存本轮各代表项的版本和摘要，并尝试清理；执行锁仍在时，由下一次 clean-cache --apply 接续。即使已换轮，也可使用旧轮完整核验记录和对应回执。旧版报告须能与本环境的开工记录、逐项上传核验和回执交叉核对。明确暂停、缺证据及无法确认独占的共享缓存继续保留。清理范围是轮次目录中按资产编号命名的下载原图，以及分集源视频和下载分片。查证截图、成图、对照图、交付包及回执继续归档。
 2. 对待处理项目运行 `python3 scripts/repaint_queue.py task PROJECT_ID` 取得平台 runId。在开工前读取该轮已存在的 `runs/PROJECT_ID/auto/RUN_ID/scope.json`，核对 runId，应用 hold、allowedTypes、excludedAssetIds 及该部署的用户限制。hold 为 true 则跳过并继续扫描其他项目。
 
 从当前环境该项目本轮及历轮的 `dispatch.json` 读取已登记的 `hostId` 和 `threadId`。原对话仍在执行时继续由它处理。原对话空闲且有可续跑项时，调度器唤回原对话，并附完整项目 ID 和轮次 ID。原片识别或提交结果不明的项目由原窗口继续查证。待决系统审批按既有决定处理。首次派发时先排他预留并核对已存在的项目对话；创建成功后将绑定记入派单。已预留且创建结果不明时，先对账。

@@ -54,14 +54,34 @@ def appearances(queue, project):
             entry["episodes"].add(str(episode))
         if (row.get("character") or {}).get("leadRole") == "lead":
             entry["platformLead"] = True
-    for entry in people.values():
+    for person, entry in people.items():
         entry["names"] = sorted(entry["names"])
         entry["episodes"] = sorted(entry["episodes"])
         entry["episodeCount"] = len(entry["episodes"])
+        entry["appearanceKey"] = art.digest_record([person, entry["episodes"], sorted(m["assetId"] for m in entry["members"])])
     result = {"projectId": project, "environment": queue.environment, "runId": task.get("runId"), "people": people, "unmapped": unmapped,
               "mappingDigest": art.digest_record(cast["assetPersonIds"])}
     art.write_record(faces / "appearances.json", result)
     return result
+
+
+def refresh_minor_inventory(queue, project, faces, task, *, force=False, members=None):
+    path = faces / "cast.json"
+    if not path.is_file():
+        return
+    cast = art.read_record(path)
+    roles = cast.get("castingRoles") or {}
+    if "minor" not in roles.values() or (members is not None and not any(
+            roles.get(cast["assetPersonIds"].get(m["assetId"])) == "minor" for m in members)):
+        return
+    path = faces / "appearances.json"
+    try:
+        saved = art.read_record(path) if path.is_file() and not force else {}
+    except (ValueError, OSError):
+        saved = {}
+    if (saved.get("runId") != task.get("runId") or saved.get("mappingDigest") != art.digest_record(cast["assetPersonIds"])
+            or any("appearanceKey" not in entry for entry in saved.get("people", {}).values())):
+        appearances(queue, project)
 
 
 def cast_info(faces, snapshot):
@@ -87,7 +107,13 @@ def cast_info(faces, snapshot):
         inventory = art.read_record(counts)
         if inventory["mappingDigest"] != art.digest_record(cast["assetPersonIds"]):
             raise ValueError("人物归属已变化，请重新运行 cast-inventory")
-        lead = lead or inventory["people"].get(person, {}).get("platformLead", False)
+        entry = inventory["people"].get(person, {})
+        lead = lead or entry.get("platformLead", False)
+        if role == "minor" and entry.get("episodeCount", 0) > 1:
+            review = (cast.get("minorRoleReviews") or {}).get(person) or {}
+            if (not entry.get("appearanceKey") or review.get("appearanceKey") != entry["appearanceKey"]
+                    or not isinstance(review.get("reason"), str) or not review["reason"].strip()):
+                role = "recurring"
     if lead:
         role = "lead"
     if not decisions(faces).get(person):
@@ -190,6 +216,7 @@ def context(queue, project, input_id):
     detail = queue.request("/projects/" + project)
     art.validate_input(queue, project, snapshot, detail, brief=art.preparation_brief(queue, project, detail, plan))
     faces = art.artwork_folder(queue, project) / "faces"
+    refresh_minor_inventory(queue, project, faces, detail.get("repaintTask") or {}, members=snapshot["members"])
     person, role, _ = cast_info(faces, snapshot)
     if role not in ("lead", "recurring"):
         raise ValueError("此人物沿用已定正脸或普通配角流程")

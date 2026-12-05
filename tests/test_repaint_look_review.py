@@ -77,7 +77,8 @@ class LookReviewTests(unittest.TestCase):
         self.assertFalse((c.folder / "prompts" / key / "current-generation.json").exists())
         self.q.dispatch("BA", "C")
         self.q.dispatch_link_check("p", self.q.task)
-        generated = self.q.group_prompt("p", "r", "B", "棚拍", costume_review=dict(review, assetId="B"), structured=True)
+        frame = c.costume(locked, "B")["frameFile"]
+        generated = self.q.group_prompt("p", "r", "B", "棚拍", costume_review=dict(review, assetId="B", frameFile=frame), structured=True)
         proof_path = c.png.parent / "actual.json"
         def inspect(generated, colour, visible):
             output = art.record_generation(self.q, "p", key, generated["generationId"], c.png)

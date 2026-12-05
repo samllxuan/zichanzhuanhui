@@ -96,6 +96,9 @@ class ArtworkTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.q = Studio(Path(tmp.name))
+        def platform_frame(url):
+            return hashlib.sha256(self.original_frame(url.rsplit("/", 1)[-1])).hexdigest()
+        self.enterContext(patch.object(artwork.costume, "media_digest", side_effect=platform_frame))
         self.folder = artwork.artwork_folder(self.q, "p")
         self.plan = {"projectId": "p", "environment": "test", "groups": [
             {"assetIds": ["B", "A"]}, {"assetIds": ["C"]}]}
@@ -108,10 +111,16 @@ class ArtworkTests(unittest.TestCase):
         for person in self.cast["portraits"]:
             (faces / (person + ".png")).write_bytes(self.png.read_bytes() + person.encode())
 
+    @staticmethod
+    def original_frame(member):
+        stream = io.BytesIO()
+        Image.new("RGB", (20, 20), tuple(hashlib.sha256(member.encode()).digest()[:3])).save(stream, "PNG")
+        return stream.getvalue()
+
     def costume(self, group, asset=None):
         member = asset or group["memberIds"][0]
         frame = self.q.workdir("p").parent / (member + ".png")
-        Image.new("RGB", (20, 20)).save(frame)
+        frame.write_bytes(self.original_frame(member))
         return {"projectId": "p", "scopeId": group["inputId"], "assetId": member, "storyColors": {}, "frameFile": frame.name,
                 "source": "frame", "evidence": "对应成员正面校门镜头，上半身清楚", "originalOutfit": "单层套头毛衣",
                 "constraints": "在校期间穿着便于活动", "designedCategory": "分层穿搭", "outfit": "衬衣上叠穿短夹克",

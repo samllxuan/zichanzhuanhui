@@ -12,7 +12,7 @@ import requests
 
 import test_repaint_artwork as fixture
 from scripts import repaint_artwork as art
-from scripts import repaint_cleanup
+from scripts import repaint_cleanup, repaint_delivery
 from scripts.repaint_face_library import qiniu_etag
 
 
@@ -186,11 +186,18 @@ class CastingTests(unittest.TestCase):
         for row in self.q.task["items"]:
             a = row["assetId"]
             row.update(done=True, variantId="v1", currentVariantId="v1")
+            digest = hashlib.sha256(self.original).hexdigest()
+            for asset in row["memberIds"]:
+                self.q.items[asset]["primaryImage"] = {"variantId": "v1", "url": "https://media.invalid/final"}
             art.write_record(work / "upload-acks" / art.record_name(a),
-                             {"assetId": a, "receipt": {"assetId": a, "runId": "r", "done": True, "variantId": "v1"}})
+                             {"assetId": a, "sha256": digest, "receipt": {"assetId": a, "runId": "r", "done": True, "variantId": "v1"}})
+            art.write_record(work / "upload-verified" / art.record_name(a),
+                             {"baseline": {"linkGroupId": self.q.items[a]["linkGroupId"], "memberIds": sorted(row["memberIds"])},
+                              "sha256": digest, "verifiedVariantId": "v1", "capturedBeforeUpload": True})
         other = repaint_cleanup.casting_cache_root(self.faces, "next") / "library-cache" / cached.name
         other.parent.mkdir(parents=True)
         other.write_bytes(self.original)
+        self.assertTrue(repaint_delivery.verify_uploads(self.q, "p", "r", cleanup=False)["complete"])
         self.assertEqual(repaint_cleanup.clean_run(self.q, work, False)["files"], 2)
         self.assertEqual(repaint_cleanup.clean_run(self.q, work, True)["files"], 2)
         self.assertFalse(cached.exists())

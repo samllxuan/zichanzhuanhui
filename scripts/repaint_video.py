@@ -14,8 +14,10 @@ import requests
 
 if __package__:
     from .repaint_lock import acquire
+    from .repaint_delivery import source_version, write_record
 else:
     from repaint_lock import acquire
+    from repaint_delivery import source_version, write_record
 
 
 def video_tool(name):
@@ -167,7 +169,7 @@ def review(queue, project, run, asset, whole_episode=False):
     result = {"assetId": asset, "episodeId": episode, "inputTimestampMs": timestamp}
     if item.get("type") == "character" and (whole_episode or timestamp is None or not url):
         result["ifStillUnidentified"] = {
-            "action": "按文字原创配角，已知同人换装沿用已验收的新脸",
+            "action": "先查本剧人物表。已定脸者沿用正脸，已识别的主角和高频配角按素材库选角，其余按文字原创",
             "brief": {key: item.get(key) for key in ("name", "description", "character", "effectiveEra")},
         }
     if not url:
@@ -176,6 +178,10 @@ def review(queue, project, run, asset, whole_episode=False):
         return {**result, "originalVideoPath": None, "durationSeconds": None, "frames": [],
                 "reason": "平台未提供原视频，可结合已有原图和文字完成选角"}
     folder = queue.workdir(project, run) / "video-review"
+    info = item if item.get("sourceImage") else queue.request("/projects/{}/assets/{}".format(
+        quote(project, safe=""), quote(asset, safe="")))
+    if info.get("assetId") != asset or (episode and info.get("episodeId") and info["episodeId"] != episode):
+        raise ValueError("邻镜取材与本成员的资产或集数不符")
     local, duration = media_file(url, folder / "episodes", episode)
     if whole_episode or timestamp is None:
         times = [duration * (i + 0.5) / 24 for i in range(24)]
@@ -199,4 +205,9 @@ def review(queue, project, run, asset, whole_episode=False):
                 frames.append({"timestampMs": ms, "path": str(dest)})
     if not frames:
         raise ValueError("原视频中未能提取核对帧")
+    write_record(output / "frames.json", {"projectId": project, "runId": run, "environment": queue.environment,
+                 "assetId": asset, "episodeId": episode, "sourceVariantId": source_version(info.get("sourceImage")),
+                 "sourceKey": source_version({"url": item.get("inputUrl")}),
+                 "frames": {Path(f["path"]).name: hashlib.sha256(Path(f["path"]).read_bytes()).hexdigest()
+                            for f in frames}})
     return {**result, "durationSeconds": duration, "originalVideoPath": str(local), "frames": frames}

@@ -35,6 +35,8 @@ class PromptTests(unittest.TestCase):
         self.snapshot = self.folder / "task-inputs.json"
         self.frame = self.queue.workdir("p").parent / "ward.png"
         Image.new("RGB", (24, 32)).save(self.frame)
+        self.enterContext(patch("scripts.repaint_costume.media_digest",
+                                return_value=hashlib.sha256(self.frame.read_bytes()).hexdigest()))
         self.costume = {"projectId": "p", "scopeId": "r", "assetId": "a", "source": "frame", "frameFile": self.frame.name,
                         "evidence": "诊室门口邻镜确认工装", "originalOutfit": "直筒工作服",
                         "constraints": "保留医师职业制服", "outfit": "束腰工作服",

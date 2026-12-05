@@ -451,6 +451,12 @@ def group_inputs(queue, project, *, retry_reads=False):
     folder = artwork_folder(queue, project)
     key = plan_key(plan, project, queue.environment)
     intake = folder.parent / "intake-scope.json"
+    inventory_issue = None
+    if queue.environment == "test" or artwork_version(plan) == 2:
+        try:
+            casting.refresh_minor_inventory(queue, project, folder / "faces", detail.get("repaintTask") or {}, force=True)
+        except (ValueError, OSError, KeyError, PlatformError, requests.RequestException) as exc:
+            inventory_issue = type(exc).__name__
     if intake.is_file():
         required = set(read_record(intake)["assetIds"])
         groups = [ids for ids in groups if required.intersection(ids)]
@@ -490,7 +496,10 @@ def group_inputs(queue, project, *, retry_reads=False):
                 items[-1]["casting"] = {"needsReview": True, "reason": str(exc)}
     write_record(folder / "worklist.json", {"planKey": key, "items": [
         {"inputId": item["inputId"], "memberIds": item["memberIds"]} for item in items], "skipped": skipped})
-    return {"projectId": project, "total": len(items), "items": items, "skipped": skipped}
+    result = {"projectId": project, "total": len(items), "items": items, "skipped": skipped}
+    if inventory_issue:
+        result["castingInventoryIssue"] = inventory_issue
+    return result
 
 
 def load_input(queue, project, key):
@@ -579,7 +588,7 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
     check_production_workflow(queue, plan)
     snapshot = load_input(queue, project, key)
     detail = queue.request("/projects/" + quote(project, safe=""))
-    validate_input(queue, project, snapshot, detail, brief=preparation_brief(queue, project, detail, plan))
+    sources = validate_input(queue, project, snapshot, detail, brief=preparation_brief(queue, project, detail, plan))
     folder = artwork_folder(queue, project)
     if not preview and (folder / "approvals" / (digest_record(member_ids(snapshot["members"])) + ".json")).exists():
         redraw_group(queue, project, key, "已开始生成新版提示词")
@@ -623,7 +632,8 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
                      keepCostume=snapshot["projectBrief"].get("costumeLocalization") == "keep")
     prompt = render_group_prompt(snapshot["projectBrief"], selected, design, group_portrait=group_portrait)
     if (queue.environment == "test" or artwork_version(snapshot) == 2) and casting.human(snapshot):
-        direction, review = check_costume(costume_review, queue.workdir(project).parent, key, selected, snapshot["projectBrief"])
+        direction, review = check_costume(costume_review, queue, project, key, selected, snapshot["projectBrief"],
+                                          sources, (detail.get("repaintTask") or {}).get("runId"))
         if rule and rule["category"] == "free" and review["source"] == "frame" and review.get("visibleDifference"):
             comparison = review["visibleDifference"]
             if comparison.startswith(("原帧", "原片", "旧款")):
@@ -634,6 +644,7 @@ def artwork_prompt(queue, project, key, design, reference_asset=None, *, costume
         extra["costumeReview"] = review
     if extra.get("costumeReview") and not group_portrait:
         faces = artwork_folder(queue, project) / "faces"
+        casting.refresh_minor_inventory(queue, project, faces, detail.get("repaintTask") or {}, members=members)
         person, choice, portrait = casting.casting_state(faces, snapshot)
         face = casting.selected_reference(faces, choice, portrait)
         if artwork_version(snapshot) == 2:
@@ -977,7 +988,9 @@ def deliver_groups(queue, project, run, *, images=None):
     if checked["issues"]:
         return {"projectId": project, "runId": run, "delivered": [], "skipped": checked["issues"],
                 "stage": "awaiting-receipt-verification"}
-    return deliver_approved(queue, project, task, images=images)
+    result = deliver_approved(queue, project, task, images=images)
+    result["skipped"].extend(checked["journalIssues"])
+    return result
 
 
 def ready_uploads(queue, project, task):
@@ -1096,11 +1109,15 @@ def auto_deliver(queue, project, run=None, *, only_members=None, skip_pending=Fa
                 or intent.get("preparationId", plan.get("preparationId")) != plan.get("preparationId")
                 or key != plan_key(bound, project, queue.environment) or key != plan_key(plan, project, queue.environment)):
             return None
+        journal_issues = []
         if any(i.get("done") and (work / "upload-pending" / record_name(i["assetId"])).is_file()
                for i in task["items"]):
             checked = reconcile_completed(queue, project, run)
             if checked["issues"]:
                 return {"runId": run, "skipped": checked["issues"], "stage": "awaiting-receipt-verification"}
-        return deliver_approved(queue, project, task, only_members=only_members, automatic=True, skip_pending=skip_pending)
+            journal_issues = checked["journalIssues"]
+        result = deliver_approved(queue, project, task, only_members=only_members, automatic=True, skip_pending=skip_pending)
+        result["skipped"].extend(journal_issues)
+        return result
     except (requests.RequestException, PlatformError, ValueError, OSError, KeyError) as exc:
         return {"runId": run, "deferred": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)}

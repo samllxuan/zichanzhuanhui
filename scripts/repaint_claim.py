@@ -173,8 +173,13 @@ def legacy_owner(queue, project, task):
         path, verified = work / "upload-acks" / name, work / "upload-verified" / name
         if not path.is_file() or not verified.is_file():
             continue
-        ack, state = read_record(path), read_record(verified)
+        try:
+            ack, state = read_record(path), read_record(verified)
+        except (ValueError, OSError):
+            continue  # Another independently verified upload may still establish the original owner.
         receipt = ack.get("receipt") or {}
+        if not isinstance(receipt, dict) or type(state.get("attempts")) is not int:
+            continue
         variant = item.get("variantId")
         if (variant and item.get("currentVariantId") == variant == state.get("verifiedVariantId") == receipt.get("variantId")
                 and ack.get("assetId") == receipt.get("assetId") == state.get("assetId") == asset

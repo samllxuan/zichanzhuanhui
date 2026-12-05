@@ -1,6 +1,14 @@
 """Validate the execution window's wardrobe comparison before issuing a prompt."""
 import hashlib
+import json
 import re
+
+if __package__:
+    from .repaint_cleanup import io_path, read_record
+    from .repaint_delivery import media_digest, source_version, write_record
+else:
+    from repaint_cleanup import io_path, read_record
+    from repaint_delivery import media_digest, source_version, write_record
 
 # Compare shape and construction at the same framing, independently of colour or trim.
 STRUCTURE = {
@@ -14,7 +22,51 @@ STRUCTURE = {
 }
 
 
-def check_costume(review, project_dir, scope, members, brief):
+def check_frame_source(queue, project, run, member, url, frame, fingerprint, candidate_id):
+    asset = member["assetId"]
+    version = member.get("sourceVariantId")
+    if candidate_id is not None:
+        candidates = queue.candidate_frames(project, asset)
+        if version and candidates["sourceImageVariantId"] != version:
+            raise ValueError("候选帧已更换原图版本，请重新取材")
+        matches = [c for c in candidates["frames"] if c.get("frameId") == candidate_id and c.get("url")]
+        if not candidate_id or len(matches) != 1 or media_digest(matches[0]["url"]) != fingerprint:
+            raise ValueError("服饰检查图片与本成员的候选帧不符")
+        return
+    if run:
+        directory = queue.workdir(project, run) / "video-review" / hashlib.sha256(asset.encode()).hexdigest()
+        if frame.parent in ((directory / kind).resolve() for kind in ("nearby", "episode")):
+            index = frame.parent / "frames.json"
+            proof = read_record(index) if index.is_file() else {}
+            same_source = (proof.get("sourceVariantId") == version if version
+                           else url and proof.get("sourceKey") == source_version({"url": url}))
+            if ((proof.get("environment"), proof.get("projectId"), proof.get("runId"), proof.get("assetId"))
+                    == (queue.environment, project, run, asset) and same_source
+                    and proof.get("frames", {}).get(frame.name) == fingerprint):
+                return
+            raise ValueError("邻镜取材记录或图片已变化，请重新运行 review-video")
+    if not url:
+        raise ValueError("本成员没有可核对的平台原图")
+    if version and not version.startswith("url-sha256:"):
+        identity = [queue.environment, project, asset, version]
+        key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        path = io_path(queue.workdir(project).parent / "pre-dispatch" / "frame-digests" / (key + ".json"))
+        try:
+            saved = read_record(path) if path.is_file() else {}
+        except (ValueError, OSError):
+            saved = {}  # A disposable digest cache can be rebuilt from the platform.
+        expected = saved.get("sha256") if saved.get("source") == identity else None
+        if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
+            expected = media_digest(url)
+            write_record(path, {"source": identity, "sha256": expected})
+    else:
+        expected = media_digest(url)
+    if expected != fingerprint:
+        raise ValueError("服饰检查图片与本成员的平台原图不符，请核对取材或使用已查证的邻镜")
+
+
+def check_costume(review, queue, project, scope, members, brief, sources, run):
+    project_dir = queue.workdir(project).parent
     if not isinstance(review, dict):
         raise ValueError("人形角色出图前须提供 --costume-review，先核对本组原片与服饰设计")
     if (review.get("projectId") != project_dir.name or review.get("scopeId") != scope
@@ -56,6 +108,9 @@ def check_costume(review, project_dir, scope, members, brief):
         if review.get("frameSha256", fingerprint) != fingerprint:
             raise ValueError("服饰检查的原帧已变更，请重新核对")
         record.update(frameFile=str(frame.relative_to(project_dir.resolve())), frameSha256=fingerprint)
+        asset = review["assetId"]
+        member = next(m for m in members if m["assetId"] == asset)
+        check_frame_source(queue, project, run, member, sources[asset], frame, fingerprint, review.get("candidateFrameId"))
         if brief.get("costumeLocalization") == "keep":
             if any(review.get(key) for key in comparison_fields):
                 raise ValueError("项目指定保留服饰，请核实当前穿搭并移除结构改动")

@@ -1,6 +1,7 @@
 """Match original refusal evidence to proposed effects and manage the owning lease."""
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -216,14 +217,42 @@ def admin_hold(folder, environment, project, run, destination=None):
     return restriction(decisions(folder.parent, environment, project), run, destination)
 
 
+class UploadJournalError(ValueError):
+    """A local upload record cannot establish the identity or state of its operation."""
+
+
+def upload_record(path, project, run, asset=None):
+    try:
+        state = read_record(path)
+        owner = state.get("assetId")
+        if (not isinstance(owner, str) or not owner or (asset is not None and owner != asset)
+                or hashlib.sha256(owner.encode()).hexdigest() + ".json" != path.name
+                or (state.get("projectId"), state.get("runId")) != (project, run)
+                or not isinstance(state.get("file"), str) or not state["file"]
+                or not re.fullmatch("[0-9a-f]{64}", str(state.get("sha256", "")))
+                or type(state.get("attempts")) is not int or state["attempts"] < 0):
+            raise ValueError
+        for name in ("notBefore", "inFlightUntil"):
+            if name in state and (type(state[name]) not in (float, int) or not math.isfinite(state[name])):
+                raise ValueError
+        if "baseline" in state or state["attempts"]:
+            baseline = state.get("baseline")
+            if (not isinstance(baseline, dict) or not isinstance(baseline.get("memberIds"), list)
+                    or owner not in baseline["memberIds"] or "linkGroupId" not in baseline
+                    or not baseline.get("sourceVariantId") or not baseline.get("primaryVariantId")
+                    or not isinstance(baseline.get("candidates"), list)):
+                raise ValueError
+        return state
+    except (ValueError, OSError) as exc:
+        raise UploadJournalError("本项上传记录损坏或归属不符") from exc
+
+
 def upload_stages(folder, project, run):
     """Report only evidence written by this run's upload process."""
     result = []
     for path in (folder / "upload-pending").glob("*.json"):
         try:
-            state = read_record(path)
-            if (state.get("projectId"), state.get("runId")) != (project, run):
-                continue
+            state = upload_record(path, project, run)
             stage = state.get("stage")
             if (folder / "upload-acks" / path.name).is_file():
                 stage = "awaiting-receipt-verification"

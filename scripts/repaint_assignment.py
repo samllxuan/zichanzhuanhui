@@ -171,7 +171,7 @@ class Assignment:
 
     def check_request(self, command, original, path, method, kwargs, *, images=None):
         root = "/projects/" + quote(self.project, safe="")
-        if method == "GET" and command in {"candidate-frames", "record-identity-review"} and path.startswith(root + "/assets/"):
+        if method == "GET" and command in {"candidate-frames", "record-identity-review", "group-prompt"} and path.startswith(root + "/assets/"):
             asset, _, suffix = path[len(root + "/assets/"):].partition("/")
             if asset in original and suffix == "candidate-frames":
                 return

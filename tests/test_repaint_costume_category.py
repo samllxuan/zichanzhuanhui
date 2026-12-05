@@ -125,8 +125,8 @@ class CostumeCategoryTests(unittest.TestCase):
         pre["originalOutfit"] = pre["outfit"]
         for field in ("axis", "before", "after", "visibleDifference"):
             del pre[field]
-        review, record = wardrobe.check_costume(pre, c.q.workdir("p").parent, self.dress["inputId"],
-                                                self.dress["members"], {"costumeLocalization": "keep"})
+        review, record = wardrobe.check_costume(pre, c.q, "p", self.dress["inputId"], self.dress["members"],
+                                               {"costumeLocalization": "keep"}, self.dress["sourceUrls"], None)
         prompt = "资料\n本组转绘设计\n棚拍。\n" + review
         wardrobe.validate_sent(prompt, self.dress["costumeRequirement"], record)
 

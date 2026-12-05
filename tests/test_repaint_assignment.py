@@ -215,6 +215,11 @@ class AssignedWorkerTests(unittest.TestCase):
 
     def test_candidate_frame_evidence_matches_assigned_asset_and_source(self):
         self.capture()
+        self.assignment.check_request("group-prompt", {"A": {}},
+                                      f"/projects/{self.project}/assets/A/candidate-frames", "GET", {})
+        with self.assertRaises(ValueError):
+            self.assignment.check_request("group-prompt", {"A": {}},
+                                          f"/projects/{self.project}/assets/C/candidate-frames", "GET", {})
         response = {"assetId": "A", "sourceImageVariantId": "A",
                     "frames": [{"timeSeconds": 1.583, "position": "画面右侧"}]}
         original_request = self.api.request
@@ -282,7 +287,8 @@ class AssignedWorkerTests(unittest.TestCase):
         self.assertNotIn("readyUploads", self.run_command("poll", scoped=False)["resume"][0])
         (work / "scope.json").unlink()
         pending = work / "upload-pending" / repaint_queue.artwork.record_name("A")
-        write_record(pending, {"assetId": "A", "attempts": 1, "readOnly": True})
+        write_record(pending, {"projectId": self.project, "runId": self.next_run, "assetId": "A", "attempts": 0,
+                               "readOnly": True, "file": str(image), "sha256": accepted["sha256"]})
         self.assertNotIn("readyUploads", self.run_command("poll", scoped=False)["resume"][0])
         pending.unlink()
         # A legacy worker without the assigned prefix or optional flags must

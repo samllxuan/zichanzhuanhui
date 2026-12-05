@@ -461,7 +461,7 @@ def run_worker(queue, assignment, root, rpc):
     journal = folder / "worker-turn.json"
     previous = platform.read_record(journal) if journal.exists() else {}
     decisions = platform.repaint_approval.decisions(folder.parent, "prod", project)
-    work_plan = queue.approval_work(project, task, decisions) if decisions else {}
+    work_plan = queue.approval_work(project, task, decisions) if decisions or (work / "upload-pending").is_dir() else {}
     if work_plan.get("hold"):
         return {"status": "local-dispatch-hold", "threadId": owner, **work_plan}
     def observe_denial(source):
@@ -497,8 +497,8 @@ def run_worker(queue, assignment, root, rpc):
     context = platform.dispatch_context(assignment.runs, "prod", project, seed, task["runId"])
     text = dispatch_message(assignment, record, task, context["projectInstructions"], source, pending_plan)
     if work_plan.get("heldUploads"):
-        text += ("\n本轮拒绝范围已回读。仅对独立代表项按原授权申请正常命令审批。"
-                 "已拒项保留，上传结果不明先核对回执和全部成员主图。\n" +
+        text += ("\n按逐项记录处理本轮暂缓原因，独立代表项按原授权申请正常命令审批。"
+                 "保留原拒绝决定，上传结果不明先核对回执和全部成员主图。\n" +
                  json.dumps(work_plan, ensure_ascii=False))
     if owner:
         last = rpc.call("thread/turns/list", {"threadId": owner, "limit": 1, "sortDirection": "desc"})

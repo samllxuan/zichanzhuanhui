@@ -191,13 +191,24 @@ class Queue:
     def candidate_proof(self, project, run, asset, data):
         records = repaint_approval.decisions(self.workdir(project), self.environment, project)
         task = self.check_write_hold(project, run, records=records)
+        journal = self.workdir(project, run) / "upload-pending" / artwork.record_name(asset)
+        if journal.exists():
+            repaint_approval.upload_record(journal, project, run, asset)
+        if any((journal.parents[1] / kind / journal.name).exists() for kind in ("upload-acks", "upload-verified")):
+            raise ValueError("本项已有上传回执或核验记录，请回读平台")
         legacy = self.legacy_start(project, run)
         if legacy:
             receipt_path = self.workdir(project, run) / "start-receipt.json"
-            if not self.confirmed_start(project, run) or read_record(receipt_path).get("completedUploadsChecked") is not True:
+            if not self.confirmed_start(project, run):
                 raise ValueError("旧轮须由原窗口先恢复开工回执并核对已交项")
-            if task.get("status") != 3 or not any(i["assetId"] == asset and i.get("done") is False for i in task["items"]):
+            item = next((i for i in task["items"] if i["assetId"] == asset and i.get("done") is False), None)
+            if task.get("status") != 3 or not item:
                 raise ValueError("目标不在当前轮次的待交清单")
+            receipt = read_record(receipt_path)
+            if receipt.get("completedUploadsChecked") is not True:
+                allowed = (receipt.get("independentUploadsChecked") or {}).get(asset)
+                if allowed != artwork.member_ids(item["memberIds"]):
+                    raise ValueError("旧轮须先核对已交项及本组与待核成员的范围")
         proof = {}
         if self.claim_protocol or legacy:
             _, record = repaint_claim.saved(self, project, run)
@@ -282,6 +293,7 @@ class Queue:
             project = row["projectId"]
             entry = {"projectId": project, "name": row.get("name")}
             task = None
+            ready_images = None
             if row["repaintStatus"] in (1, 3, 4):
                 auto = self.workdir(project)
                 records = repaint_approval.decisions(auto, self.environment, project)
@@ -291,12 +303,16 @@ class Queue:
                         continue
                     run = task["runId"]
                     try:
-                        plan = self.approval_work(project, task, records)
+                        ready_images = []
+                        plan = self.approval_work(project, task, records, ready_images=ready_images)
                     except (KeyError, TypeError, ValueError, OSError) as exc:
                         unavailable.append({**entry, "runId": run, "stage": "local-dispatch-hold",
                                             "reason": "审批范围或本轮成员证据无法核对：" + type(exc).__name__})
                         continue
                     if plan.get("hold"):
+                        if plan["hold"].get("reason") == "unreadable-upload-journal":
+                            unavailable.append({**entry, "runId": run, **plan["hold"], "heldUploads": plan["heldUploads"]})
+                            continue
                         try:
                             occupied = repaint_approval.lock_held(auto / run / "worker.lock")
                         except OSError:
@@ -377,6 +393,13 @@ class Queue:
                         stages = repaint_approval.upload_stages(self.workdir(project, run), project, run)
                         if stages:
                             entry["uploadStates"] = stages
+                            if task.get("status") == 3 and not records and any(
+                                    s.get("reason") == "unreadable-upload-journal" for s in stages):
+                                plan = self.approval_work(project, task, [])
+                                if plan.get("hold"):
+                                    unavailable.append({**entry, "runId": run, **plan["hold"], "heldUploads": plan["heldUploads"]})
+                                    continue
+                                entry["approvalWork"] = plan
                         if task.get("status") == 3:
                             work = self.workdir(project, run)
                             intent = work / "start-intent.json"
@@ -407,7 +430,8 @@ class Queue:
                             resuming = {**entry, "runId": run}
                             if self.environment == "prod":
                                 try:
-                                    ready_images = artwork.ready_uploads(self, project, task)
+                                    if ready_images is None:
+                                        ready_images = artwork.ready_uploads(self, project, task)
                                 except (KeyError, ValueError, OSError) as exc:
                                     ready_images = []
                                     resuming["localArchiveIssue"] = type(exc).__name__
@@ -618,17 +642,22 @@ class Queue:
         if hold:
             raise repaint_approval.LocalHold(hold)
 
-    def approval_work(self, project, task, records):
+    def approval_work(self, project, task, records, *, ready_images=None):
         run = task["runId"]
         destination = getattr(self, "base", None)
         broad = repaint_approval.restriction(records, run, destination,
                                              operation="start" if task.get("status") in (1, 4) else None)
         if broad:
             return {"hold": broad}
-        if not records or task.get("status") == 2:
+        if task.get("status") == 2:
             return {}
         work = self.workdir(project, run)
-        ready = {i["assetId"]: i["sha256"] for i in artwork.ready_uploads(self, project, task)}
+        if not records and not (work / "upload-pending").is_dir():
+            return {}
+        images = artwork.ready_uploads(self, project, task) if records else []
+        if ready_images is not None:
+            ready_images.extend(images)
+        ready = {i["assetId"]: i["sha256"] for i in images}
         eligible, held, readback, prepare = [], [], [], []
         for item in task.get("items", []):
             asset = item["assetId"]
@@ -642,10 +671,14 @@ class Queue:
             except ValueError:
                 continue
             digest = ready.get(asset)
-            if not digest and pending.is_file():
-                state = read_record(pending)
-                if (state.get("projectId"), state.get("runId"), state.get("assetId")) == (project, run, asset):
-                    digest = state.get("sha256")
+            if pending.is_file():
+                try:
+                    state = repaint_approval.upload_record(pending, project, run, asset)
+                except repaint_approval.UploadJournalError:
+                    held.append({"assetId": asset, "record": pending.name, "stage": "local-dispatch-hold",
+                                 "reason": "unreadable-upload-journal"})
+                    continue
+                digest = digest or state["sha256"]
             hold = repaint_approval.restriction(records, run, destination, operation=repaint_approval.UPLOAD,
                                                 members=artwork.member_ids(item["memberIds"]), digest=digest)
             if hold:
@@ -754,7 +787,8 @@ class Queue:
         collective = self.environment == "test" and human and artwork.ensemble.applies([item], costume_review)
         prompt = render_prompt(inputs["projectBrief"], item, design, group_portrait=collective)
         if human and self.environment == "test":
-            direction, review = artwork.check_costume(costume_review, self.workdir(project).parent, run, [item], inputs["projectBrief"])
+            direction, review = artwork.check_costume(costume_review, self, project, run, [item], inputs["projectBrief"],
+                                                       {asset: item["inputUrl"]}, run)
             prompt += "\n" + direction
             if collective:
                 artwork.ensemble.check_layout(prompt.partition("\n本组转绘设计\n")[2])
@@ -797,7 +831,7 @@ class Queue:
                 yield {"working": False, "reason": "stale-run"}
                 return
             records = repaint_approval.decisions(folder.parent, self.environment, project)
-            if records:
+            if records or (folder / "upload-pending").is_dir():
                 plan = self.approval_work(project, task, records)
                 if plan.get("hold"):
                     yield {"working": False, **plan["hold"]}
@@ -831,14 +865,25 @@ class Queue:
                         return
                     if receipt_path.is_file():
                         previous = read_record(receipt_path)
-                        if previous.get("completedUploadsChecked"):
-                            write_record(receipt_path, {**previous, "completedUploadsChecked": False})
+                        if previous.get("completedUploadsChecked") or previous.get("independentUploadsChecked"):
+                            write_record(receipt_path, {**previous, "completedUploadsChecked": False, "independentUploadsChecked": {}})
                     checked = reconcile_completed(self, project, run, verify_all=True)
                     if checked["issues"]:
                         yield {"working": False, "reason": "reconcile-completed-uploads", **checked}
                         return
-                    write_record(receipt_path, {**identity, **proof, "status": 3, "source": "legacy-owner-readback",
-                                                "ownershipConfirmed": True, "completedUploadsChecked": True})
+                    receipt = {**identity, **proof, "status": 3, "source": "legacy-owner-readback",
+                               "ownershipConfirmed": True, "completedUploadsChecked": not checked["journalIssues"]}
+                    if checked["journalIssues"]:
+                        damaged = {i["assetId"] for i in checked["journalIssues"]}
+                        groups = {i["assetId"]: artwork.member_ids(i["memberIds"]) for i in task["items"]}
+                        blocked = {member for rep in damaged for member in groups[rep]}
+                        receipt["independentUploadsChecked"] = {
+                            i["assetId"]: groups[i["assetId"]] for i in task["items"]
+                            if i.get("done") is False and blocked.isdisjoint(groups[i["assetId"]])}
+                        if not receipt["independentUploadsChecked"]:
+                            yield {"working": False, "reason": "reconcile-completed-uploads", **checked}
+                            return
+                    write_record(receipt_path, receipt)
                     marker.touch(exist_ok=True)
                 elif self.claim_protocol and repaint_claim.saved(self, project, run)[1].get("claimToken"):
                     ownership = repaint_claim.owned(self, project, run)

@@ -16,12 +16,12 @@ import requests
 if __package__:
     from . import repaint_approval
     from .check_scene_ratio import check_scene_header
-    from .repaint_cleanup import io_path, read_record
+    from .repaint_cleanup import clean_run, io_path, read_record
     from .repaint_lock import acquire
 else:
     import repaint_approval
     from check_scene_ratio import check_scene_header
-    from repaint_cleanup import io_path, read_record
+    from repaint_cleanup import clean_run, io_path, read_record
     from repaint_lock import acquire
 
 
@@ -346,9 +346,7 @@ def reconcile(queue, project, run, asset, file, *, readback_only=False):
     ack_path = folder / "upload-acks" / name
     with upload_lock(folder, asset):
         path = pending if pending.exists() else verified
-        state = read_record(path) if path.exists() else {}
-        if state and (state["projectId"], state["runId"], state["assetId"]) != (project, run, asset):
-            raise ValueError("本地回传记录归属不匹配")
+        state = repaint_approval.upload_record(path, project, run, asset) if path.exists() else {}
         if state.get("notBefore", 0) > time.time():
             raise ValueError(f"本项按退避时间暂缓至 {state['notBefore']} (Unix)")
         if (state.get("sha256") != file.stem and not ack_path.exists() and not verified.exists()
@@ -393,7 +391,7 @@ def deliver_locked(queue, project, run, asset, file, state, pending, verified, a
     asset_route = "/projects/{}/assets/{}".format(quote(project, safe=""), quote(asset, safe=""))
     upload_route = "/repaint/projects/{}/runs/{}/assets/{}/candidates".format(
         quote(project, safe=""), quote(run, safe=""), quote(asset, safe=""))
-    ack = read_record(ack_path) if ack_path.exists() else None
+    ack = read_ack(ack_path) if ack_path.exists() else None
     data = None
     fresh_response = False
     while True:
@@ -549,14 +547,37 @@ def reconcile_completed(queue, project, run, selected=None, *, verify_all=False)
     folder = queue.workdir(project, run)
     done = {i["assetId"] for i in task["items"] if i.get("done") is True
             and (selected is None or i["assetId"] in selected)}
-    confirmed, issues = 0, []
+    confirmed, issues, isolated = 0, [], []
     for asset in sorted(done):
         path = folder / "upload-pending" / record_name(asset)
         if path.is_file():
             try:
-                state = read_record(path)
+                state = repaint_approval.upload_record(path, project, run, asset)
                 queue.deliver(project, run, asset, folder / state["file"], readback_only=True)
                 confirmed += 1
+            except repaint_approval.UploadJournalError:
+                # The durable verified record and receipt can survive a damaged pending copy.
+                # Only retire the latter after a fresh, read-only check of the entire group.
+                with upload_lock(folder, asset):
+                    if not path.is_file():
+                        continue
+                    try:
+                        repaint_approval.upload_record(path, project, run, asset)
+                    except repaint_approval.UploadJournalError:
+                        pass
+                    else:
+                        # Another worker repaired the pending state, or the damaged file was the ack.
+                        isolated.append({"assetId": asset, "stage": "local-dispatch-hold", "reason": "unreadable-upload-journal"})
+                        continue
+                    if path.is_file() and (folder / "upload-acks" / path.name).is_file():
+                        checked = verify_uploads(queue, project, run, asset_ids=[asset], ignore_pending=True)
+                        if checked["batchVerified"]:
+                            archive = folder / "damaged-upload-records" / path.name
+                            archive.parent.mkdir(exist_ok=True)
+                            replace_record(path, archive)
+                            confirmed += 1
+                            continue
+                isolated.append({"assetId": asset, "stage": "local-dispatch-hold", "reason": "unreadable-upload-journal"})
             except (OSError, ValueError, RuntimeError, KeyError, requests.RequestException) as exc:
                 issues.append({"assetId": asset, "stage": "awaiting-receipt-verification",
                                "reason": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)})
@@ -564,10 +585,22 @@ def reconcile_completed(queue, project, run, selected=None, *, verify_all=False)
     has_ack = (any((acks / record_name(a)).is_file() for a in selected)
                if selected is not None else next(acks.glob("*.json"), None) is not None)
     if not issues and (done or has_ack or verify_all):
-        checked = verify_uploads(queue, project, run, completed_only=True,
-                                 asset_ids=list(selected) if selected is not None else None)
-        issues = checked["issues"]
-    return {"confirmed": confirmed, "issues": issues}
+        targets = selected
+        if isolated and not verify_all:
+            targets = done.difference(i["assetId"] for i in isolated)
+        if targets is None or targets:
+            checked = verify_uploads(queue, project, run, completed_only=True,
+                                     asset_ids=list(targets) if targets is not None else None)
+            issues = []
+            damaged_assets = {i["assetId"] for i in isolated}
+            for issue in checked["issues"]:
+                if verify_all and issue.get("assetId") in damaged_assets:
+                    continue  # This entire group's effect remains excluded from recovery.
+                if issue.get("reason") == "unreadable-upload-journal":
+                    isolated.append(issue)
+                else:
+                    issues.append(issue)
+    return {"confirmed": confirmed, "issues": issues, "journalIssues": isolated}
 
 
 def resume_uploads(queue, project, run):
@@ -578,15 +611,18 @@ def resume_uploads(queue, project, run):
     recovered = reconcile_completed(queue, project, run)
     if recovered["issues"]:
         return {**recovered, "reconciliationBlocked": True}
-    issues = []
+    issues = list(recovered["journalIssues"])
+    damaged = {record_name(i["assetId"]) for i in issues}
     confirmed = recovered["confirmed"]
     for path in sorted((folder / "upload-pending").glob("*.json")):
+        if path.name in damaged:
+            continue
         try:
             check_backoff(folder)
         except ValueError as exc:
             return {"confirmed": confirmed, "issues": issues, "deferred": str(exc)}
         try:
-            state = read_record(path)
+            state = repaint_approval.upload_record(path, project, run)
             asset = state["assetId"]
             if (state["projectId"], state["runId"], record_name(asset)) != (project, run, path.name):
                 raise ValueError("待续传记录归属不匹配")
@@ -600,7 +636,19 @@ def resume_uploads(queue, project, run):
     return {"confirmed": confirmed, "issues": issues}
 
 
-def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None):
+def read_ack(path):
+    try:
+        ack = read_record(path)
+        if (not isinstance(ack.get("receipt"), dict) or not isinstance(ack.get("sha256"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", ack["sha256"])):
+            raise ValueError
+        return ack
+    except ValueError as exc:
+        raise repaint_approval.UploadJournalError("本项回执文件损坏") from exc
+
+
+def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None, cleanup=True, persist=True,
+                   ignore_pending=False):
     problem = queue.assignment_problem(project, run)
     if problem:
         raise ValueError(json.dumps(problem, ensure_ascii=False))
@@ -658,11 +706,20 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None)
     local_acks = ({record_name(a) for a in requested if (acks / record_name(a)).is_file()} if scoped
                   else {p.name for p in acks.glob("*.json")})
     for name in sorted(local_acks - expected_acks):
-        ack = read_record(acks / name)
+        try:
+            ack = read_record(acks / name)
+            if not isinstance(ack.get("receipt"), dict) or not ack.get("assetId"):
+                raise ValueError
+        except ValueError:
+            owner = next((a for a in representatives if record_name(a) == name), None)
+            issues.append({"assetId": owner, "stage": "local-dispatch-hold",
+                           "reason": "unreadable-upload-journal" if owner else "unmapped-upload-receipt"})
+            continue
         issues.append({"assetId": ack.get("assetId"), "reason": "本地已交代表项缺少匹配的平台回执"})
     if completed_only:
         items = [i for i in items if i.get("done") is True]
     image_digests = {}
+    verified_outputs = {}
     def read_asset(asset):
         row = queue.request("/projects/{}/assets/{}".format(quote(project, safe=""), quote(asset, safe="")))
         if row.get("assetId") != asset or "linkGroupId" not in row:
@@ -673,10 +730,8 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None)
         asset = item["assetId"]
         name = record_name(asset)
         try:
-            ack = read_record(folder / "upload-acks" / name)
+            ack = read_ack(folder / "upload-acks" / name)
             row = read_asset(asset) if scoped else assets[asset]
-            if not isinstance(ack.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", ack["sha256"]):
-                raise ValueError("代表项回执缺少可核验的成图摘要")
             primary_url = (row.get("primaryImage") or {}).get("url")
             if not isinstance(primary_url, str) or not primary_url.strip():
                 raise ValueError("派单代表项缺少生效主图地址")
@@ -726,14 +781,24 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None)
             opened = version.get("listHasLinkGroupField", "linkGroupId" in version) and "linkGroupId" in version
             if opened and group != version["linkGroupId"]:
                 raise ValueError("实际分组与开工记录不一致")
-            if scoped and not path.exists():
+            if scoped and not path.exists() and not ignore_pending:
                 path = folder / "upload-pending" / name
-            prior = read_record(path) if path.exists() else {}
+            prior = {}
+            if path.exists():
+                try:
+                    prior = read_record(path)
+                    if not isinstance(prior.get("baseline"), dict):
+                        raise ValueError
+                except ValueError as exc:
+                    raise repaint_approval.UploadJournalError("本项上传核验记录损坏") from exc
             if prior and (prior["baseline"]["linkGroupId"] != group or prior["baseline"]["memberIds"] != members
                           or prior["sha256"] != ack.get("sha256") or prior["verifiedVariantId"] != item["variantId"]):
                 raise ValueError("实际分组、成图摘要或回执与上传记录不一致")
             if not prior.get("capturedBeforeUpload") and not (opened and asset in inputs_by_id):
                 raise ValueError("缺少上传前的分组或成员记录")
+            verified_outputs[asset] = {"variantId": item["variantId"], "sha256": ack["sha256"]}
+        except repaint_approval.UploadJournalError:
+            issues.append({"assetId": asset, "stage": "local-dispatch-hold", "reason": "unreadable-upload-journal"})
         except (ValueError, TypeError, KeyError, OSError, requests.RequestException) as exc:
             issues.append({"assetId": asset, "reason": type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)})
     total = len(items)
@@ -753,5 +818,15 @@ def verify_uploads(queue, project, run, *, completed_only=False, asset_ids=None)
                 and task.get("done", total) == total and not next((folder / "upload-pending").glob("*.json"), None))
     result = {"projectId": project, "runId": run, "complete": complete, "total": total,
               "verified": verified, "issues": issues}
-    write_record(folder / "upload-verification.json", result)
+    if complete:
+        result.update(environment=queue.environment, verifiedOutputs=verified_outputs)
+    if persist:
+        write_record(folder / "upload-verification.json", result)
+    if complete and cleanup:
+        try:
+            cleaned = clean_run(queue, queue.runs_dir.resolve() / project / "auto" / run, apply=True)
+            if cleaned:
+                result["cacheCleanup"] = cleaned
+        except (ValueError, OSError, RuntimeError, requests.RequestException) as exc:
+            result["cacheCleanup"] = {"deferred": type(exc).__name__}
     return result
