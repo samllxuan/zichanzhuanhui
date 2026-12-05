@@ -112,6 +112,20 @@ class AutomaticCostumeTests(unittest.TestCase):
         gown = costume.assess_members([{"assetId": "s", "name": "礼裙宾客"}])
         self.assertEqual(costume.resolve_assessment(gown, dict(visual, constraints="剧情要求裙装"), {})["category"], "dress")
 
+    def test_garment_attribution_is_independent_of_color(self):
+        for color in ("粉色", "蓝色", "雾玫瑰色", ""):
+            for separator in ("。", "，"):
+                desc = f"{color}露肩晚礼裙{separator}她身旁另一位女宾穿着西裤。"
+                with self.subTest(desc=desc):
+                    result = costume.assess_members([{"assetId": "s", "name": "来宾", "description": desc}], story_colors=True)
+                    self.assertEqual((result["category"], result["needsReview"]), ("dress", []))
+        for desc in ("旁边的客人正在入场。蓝色露肩晚礼裙。", "旁边的客人正在入场。粉色露肩晚礼裙。",
+                     "蓝色露肩礼裙挂在橱窗里。"):
+            result = costume.assess_members([{"assetId": "s", "name": "来宾", "description": desc}], story_colors=True)
+            self.assertEqual((result["category"], result["needsReview"]), ("free", ["s"]))
+        desc = "蓝色露肩晚礼裙。旁边的客人正式出席，裙裤均可。"
+        self.assertEqual(costume.assess_members([{"assetId": "s", "description": desc}])["category"], "dress")
+
     def test_broad_skirt_requirement_accepts_a_dress_or_separate_skirt(self):
         for garment, details in (("dress", "斜裁连衣裙"), ("skirt", "衬衫配高腰半身裙"), ("skirted", "斜裁连衣裙")):
             with self.subTest(garment=garment):

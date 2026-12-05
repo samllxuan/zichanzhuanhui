@@ -376,24 +376,34 @@ def assess_members(members, *, story_colors=False):
         character = m.get("character") or {}
         clothing = [character.get(k) for k in ("outfit", "costume", "clothing", "wardrobe")]
         source = [name, *(s for s in clothing if nonempty(s))]
-        notes = [s.strip() for s in re.split(r"[。；;\n]", desc) if s.strip()]
+        notes = [s.strip() for s in re.split(r"[。；;！？!?\n]|(?<!\d)\.(?!\d)", desc) if s.strip()]
+        subject_notes = []
+        after_other = False
+        subject_names = tuple(filter(None, (name, "本角色", "该角色", "主体人物")))
         for note in notes:
-            if OPTIONS.search(note) and len(primary_category(note)) >= 2:
+            other = OTHER_PERSON.search(note)
+            subject = note[:other.start()] if other else note
+            ambiguous_owner = after_other and not subject.startswith(subject_names)
+            after_other = bool(other) or ambiguous_owner
+            garment = primary_category(subject)
+            layer = any(x in subject for x in LAYER_ITEMS)
+            if (ambiguous_owner or (other and not SELF.search(subject) and not re.search(r"[,，]\s*(?:她|他|其)?\s*$", subject)
+                                    and not subject.startswith(("穿", "着")))):
+                if garment or layer:
+                    uncertain.append(m["assetId"])
                 continue
-            if OTHER_PERSON.search(note):
-                # A clean subject clause before a separate person is still useful.
-                note = OTHER_PERSON.split(note, 1)[0]
-            if not OTHER_PERSON.search(desc) and not AMBIGUOUS.search(note) and (primary_category(note) or any(x in note for x in LAYER_ITEMS)):
-                source.append(note)
+            subject_notes.append(subject)
+            if OPTIONS.search(subject) and len(garment) >= 2:
                 continue
-            if SELF.search(note) or AMBIGUOUS.search(note) or re.match(r"^(?:着|穿|服装|装束|搭配|粉色|黑色|白色|礼裙|阔腿裤)", note):
-                source.append(note)
+            if garment or layer or SELF.search(subject) or AMBIGUOUS.search(subject) or re.match(r"^(?:着|穿|服装|装束|搭配)", subject):
+                source.append(subject)
         text = "。".join(source)
         # An omitted accessory does not make the main garment's category uncertain.
         category_evidence = WITHOUT_ACCESSORY.sub("", text) if story_colors else text
         garment = primary_category(text)
-        scope_only = re.search(r"(?:只需|只要求|只限定|仅要求|仅限)[^，。；]{0,12}(?:正式|得体|通勤)|不限定?(?:服装)?品类|裙裤均可", desc)
-        if scope_only and not re.search(r"须保留|必须穿|规定穿", desc):
+        subject_text = "。".join(subject_notes)
+        scope_only = re.search(r"(?:只需|只要求|只限定|仅要求|仅限)[^，。；]{0,12}(?:正式|得体|通勤)|不限定?(?:服装)?品类|裙裤均可", subject_text)
+        if scope_only and not re.search(r"须保留|必须穿|规定穿", subject_text):
             # A reference may wear a dress even when the brief only asks for formality.
             garment = set()
         pieces = {} if scope_only and not garment else {slot: item for item, slot in LAYER_ITEMS.items() if item in text}
