@@ -325,3 +325,64 @@ class LookReviewTests(unittest.TestCase):
                     art.accept_artwork(self.q, "p", key, c.png, proof, deliver_ready=False)
                 self.assertIsNone(art.approved_image(c.folder, group["memberIds"], key))
 
+    def check_pronoun_look(self, name, description, wardrobe, english, chinese, expected):
+        c = self.studio
+        for asset in "AB":
+            self.q.items[asset].update(name=name, description=description)
+            self.q.items[asset]["character"]["wardrobe"] = wardrobe
+        group = c.prepare()[0]
+        key = group["inputId"]
+        jacket = "搭配" + expected["夹克"] + "夹克" if "夹克" in expected else ""
+        review = dict(c.costume(group), designedCategory="dress", originalOutfit="双肩礼裙",
+                      outfit=chinese + "单肩礼裙" + jacket, axis="肩部", before="双肩覆盖", after="单肩搭落",
+                      visibleDifference="肩部改成单肩斜裁")
+        first = self.prompt(group, review)
+        if not jacket:
+            self.assertNotIn("red jacket", first["prompt"].lower())
+        self.assertNotIn("red gown", first["prompt"].lower())
+        art.redraw_group(self.q, "p", key, "调整肩部剪裁")
+        current = self.prompt(group, review)
+        self.assertNotEqual(first["generationId"], current["generationId"])
+        look = json.loads((c.folder/"prompts"/key/"look-review.json").read_text(encoding="utf-8"))
+        self.assertEqual({k:v["color"] for k,v in look["storyColors"].items()}, expected)
+        Image.new("RGB", (32, 24), english).save(c.png)
+        bound = art.record_generation(self.q, "p", key, current["generationId"], c.png)
+        visible = chinese + "礼裙的连续裙摆" + jacket
+        visual = dict(category="dress", front=visible, side=visible, back=visible, colors={**expected, "礼裙": chinese},
+                      retained={}, axis="肩部", observedShape="单肩搭落", difference="露出单肩斜裁")
+        proof = c.png.with_suffix(".json")
+        write_record(proof, dict(bound, decision="approved", personId="one", observation=visible,
+                     portraitSha256=hashlib.sha256((c.folder / "faces/one.png").read_bytes()).hexdigest(),
+                     costumeObservation=visible, costumeVisual=visual))
+        self.assertTrue(art.accept_artwork(self.q, "p", key, c.png, proof, deliver_ready=False)["sha256"])
+
+    def test_action_introduces_the_other_wearer(self):
+        self.check_pronoun_look("Alice", "Bob enters. He must wear a red jacket. Alice must wear a blue gown.",
+                                "", "blue", "蓝色", {"礼裙": "蓝色"})
+
+    def test_other_wearer_continues_into_wardrobe_field(self):
+        self.check_pronoun_look("Alice", "Bob must wear a red jacket.", "He must wear a red gown.",
+                                "blue", "蓝色", {})
+
+    def test_other_wearer_then_self_with_different_names_and_colour(self):
+        self.check_pronoun_look("Renée", "Émile straightens his cuffs.", "They must wear a red gown. Renée must wear a green gown without a belt.",
+                                "green", "绿色", {"礼裙": "绿色"})
+
+    def test_single_person_without_belt_reaches_acceptance(self):
+        self.check_pronoun_look("Maya", "Maya enters London. She must wear a blue gown without a belt.",
+                                "", "blue", "蓝色", {"礼裙": "蓝色"})
+
+    def test_one_person_multiple_pieces_reaches_acceptance(self):
+        self.check_pronoun_look("Lin", "Lin arrives. They must wear a green gown and a red jacket.",
+                                "", "green", "绿色", {"礼裙": "绿色", "夹克": "红色"})
+
+    def test_uncertain_cross_field_sentence_is_reported_at_prompt_entry(self):
+        line = "They must wear a red gown."
+        for asset in "AB":
+            self.q.items[asset].update(name="Ellis", description="Robin meets Ellis.")
+            self.q.items[asset]["character"]["outfit"] = line
+        group = self.studio.prepare()[0]
+        with self.assertRaisesRegex(ValueError, line):
+            self.prompt(group, self.studio.costume(group))
+        self.assertFalse((self.studio.folder / "prompts" / group["inputId"] / "current-generation.json").exists())
+

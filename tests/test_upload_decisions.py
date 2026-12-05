@@ -112,6 +112,108 @@ class DecisionTests(unittest.TestCase):
                 with self.assertRaises(approval.LocalHold):
                     self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=DIGEST)
 
+    def historical_copy(self):
+        original = denial("p", "older")
+        source = original["decisionSource"]
+        source["reviewId"] = str(uuid4())
+        saved = approval.record_denial(self.q.workdir("p", "older"), "prod", "p", "older", original)
+        path = Path(saved["record"])
+        return original, {"status": "blocked", "environment": "prod", "projectId": "p", "runId": "r",
+                "originalRunId": "older", "originalReviewId": source["reviewId"],
+                "originalTargetItemId": source["itemId"], "originalRecord": "X:\\other-host\\runs\\p\\auto\\older"
+                + "\\approval-denials\\" + path.name, "rejectedGroups": original["groups"],
+                "destination": original["destination"], "operation": original["operation"]}
+
+    def test_historical_copy_without_decision_source_poll_start_and_upload(self):
+        _, copy = self.historical_copy()
+        self.assertEqual(self.poll()["resume"][0]["approvalWork"]["eligibleRepresentatives"], ["C"])
+        path = self.work / "approval-block.json"
+        delivery.write_record(path, copy)
+        plan = self.poll()["resume"][0]["approvalWork"]
+        self.assertEqual(plan["eligibleRepresentatives"], ["C"])
+        with self.q.start("p", "r", deliver_ready=False) as lease:
+            self.assertTrue(lease["working"])
+        for members in (["A"], ["A", "B"], ["B", "C"]):
+            with self.assertRaises(approval.LocalHold):
+                self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=members, digest=DIGEST)
+        with patch("requests.request") as transport:
+            transport.return_value.status_code = 200
+            transport.return_value.json.return_value = {}
+            for asset in ("A", "C"):
+                route = f"/repaint/projects/p/runs/r/assets/{asset}/candidates"
+                if asset == "A":
+                    with self.assertRaises(approval.LocalHold):
+                        platform.Queue.request(self.q, route, "POST", data=PNG)
+                else:
+                    platform.Queue.request(self.q, route, "POST", data=PNG)
+            self.assertEqual(transport.call_count, 1)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), copy)
+        self.deny(members=("C",))
+        with self.assertRaises(approval.LocalHold):
+            self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=DIGEST)
+
+    def test_new_source_does_not_override_contradictory_historical_fields(self):
+        original, copy = self.historical_copy()
+        copy["decisionSource"] = original["decisionSource"]
+        for field, value in (("originalRunId", "wrong"), ("originalReviewId", "different"),
+                             ("originalTargetItemId", "different"), ("originalRecord", "/other/file.json"),
+                             ("rejectedGroups", [dict(original["groups"][0], sha256="a"*64)])):
+            with self.subTest(field=field):
+                delivery.write_record(self.work / "approval-block.json", {**copy, field: value})
+                with self.assertRaises(approval.LocalHold) as hold:
+                    self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=DIGEST)
+                self.assertIn(field, " ".join(hold.exception.hold["missingEvidence"]))
+
+    def test_historical_review_item_and_separate_target_require_one_intact_original(self):
+        original = denial("p", "older")
+        source = original["decisionSource"]
+        target = str(uuid4())
+        original["targetItemId"] = target
+        receipt = approval.record_denial(self.q.workdir("p", "older"), "prod", "p", "older", original)
+        path = Path(receipt["record"])
+        copy = {"status": "blocked", "originalRunId": "older", "originalReviewId": source["itemId"],
+                "originalTargetItemId": target, "originalRecord": "/previous-host/runs/p/auto/older/approval-denials/" + path.name,
+                "rejectedGroups": [dict(original["groups"][0], memberIds=["B", "A"])]}
+        block = self.work / "approval-block.json"
+        delivery.write_record(block, copy)
+        def check_c():
+            self.q.check_write_hold("p", "r", operation=approval.UPLOAD, members=["C"], digest=DIGEST)
+        check_c()
+        delivery.write_record(block, {**copy, "originalRecord": "/archive-from-previous-host/" + path.name})
+        check_c()
+        for changed in ({"environment": "test"}, {"projectId": "different"}, {"destination": "https://other.invalid"},
+                        {"originalRecord": copy["originalRecord"].replace("/runs/", "/runs-test/")},
+                        {"operation": "start"}, {"rejectedGroups": [dict(original["groups"][0], memberIds="AB")]},
+                        {"rejectedGroups": [dict(original["groups"][0], memberIds=["A"])]},
+                        {"rejectedGroups": [dict(original["groups"][0], assetId="B")]},
+                        {"decisionSource": dict(source, itemId="other")}, {"originalTargetItemId": "missing"}):
+            with self.subTest(fields=changed):
+                delivery.write_record(block, {**copy, **changed})
+                with self.assertRaises(approval.LocalHold):
+                    check_c()
+        delivery.write_record(block, copy)
+        duplicate = path.with_name("other-original.json")
+        delivery.write_record(duplicate, original)
+        with self.assertRaises(approval.LocalHold):
+            check_c()
+        duplicate.unlink()
+        path.unlink()
+        delivery.write_record(block, {k: v for k, v in copy.items() if k != "status"})
+        with self.assertRaises(approval.LocalHold):
+            check_c()
+
+    def test_historical_project_decision_remains_project_wide(self):
+        original = denial("p", "older", scope="project")
+        original["reviewId"] = str(uuid4())
+        receipt = approval.record_denial(self.q.workdir("p", "older"), "prod", "p", "older", original)
+        delivery.write_record(self.work / "approval-block.json", {"status": "blocked", "originalRunId": "older",
+            "originalReviewId": original["reviewId"], "originalTargetItemId": original["decisionSource"]["itemId"],
+            "originalRecord": Path(receipt["record"]).name, "rejectedGroups": []})
+        for run in ("older", "r", "later"):
+            with self.assertRaises(approval.LocalHold) as hold:
+                self.q.check_write_hold("p", run, operation=approval.UPLOAD, members=["C"], digest=DIGEST)
+            self.assertEqual((hold.exception.hold["decisionScope"], hold.exception.hold["missingEvidence"]), ("project", []))
+
     def test_scope_in_a_mutable_summary_alone_cannot_release_other_items(self):
         delivery.write_record(self.work / "approval-block.json", dict(denial("p", "r"), status="blocked"))
         with self.assertRaises(approval.LocalHold) as hold:
@@ -278,3 +380,32 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(self.q.uploads, ["A", "C"])
         self.q.items["B"]["primaryImage"]["url"] = ""
         self.assertFalse(delivery.verify_uploads(self.q, "p", "r")["complete"])
+
+    def test_reconnect_after_one_effective_upload_only_reads_receipt_and_linked_images(self):
+        self.q.dispatch("AB")
+        request = self.q.request
+        def disconnect(path, method="GET", **options):
+            result = request(path, method, **options)
+            if method == "POST":
+                raise SystemExit("platform applied the upload before connection loss")
+            return result
+        with patch.object(self.q, "request", side_effect=disconnect), self.assertRaises(SystemExit):
+            self.q.deliver("p", "r", "A", self.picture)
+        ack = self.work / "upload-acks" / delivery.record_name("A")
+        self.assertFalse(ack.exists())
+        self.assertEqual(self.q.uploads, ["A"])
+        def read_only(path, method="GET", **options):
+            self.assertEqual(method, "GET")
+            return request(path, method, **options)
+        with patch.object(self.q, "request", side_effect=read_only), patch.object(delivery, "media_digest", return_value=DIGEST):
+            self.q.items["B"]["primaryImage"]["url"] = ""
+            self.assertTrue(delivery.resume_uploads(self.q, "p", "r")["issues"])
+            self.q.items["B"]["primaryImage"]["url"] = "https://media.invalid/new"
+            for _ in range(2):
+                self.assertFalse(delivery.resume_uploads(self.q, "p", "r")["issues"])
+            self.assertTrue(delivery.verify_uploads(self.q, "p", "r")["complete"])
+        receipt = json.loads(ack.read_text(encoding="utf-8"))
+        self.assertTrue(receipt["recoveredFromReadback"])
+        self.assertEqual(receipt["sha256"], DIGEST)
+        self.assertEqual(receipt["receipt"]["variantId"], self.q.items["B"]["primaryImage"]["variantId"])
+        self.assertEqual(self.q.uploads, ["A"])

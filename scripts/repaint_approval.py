@@ -6,7 +6,7 @@ import os
 import re
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -15,9 +15,11 @@ import requests
 if __package__:
     from .repaint_cleanup import io_path, read_record
     from .repaint_lock import acquire
+    from .repaint_settings import settings
 else:
     from repaint_cleanup import io_path, read_record
     from repaint_lock import acquire
+    from repaint_settings import settings
 
 
 def window_review(thread_id, sessions=None):
@@ -89,6 +91,60 @@ def source_id(record):
         return tuple(source[k] for k in ("threadId", "turnId", "itemId"))
 
 
+LEGACY_FIELDS = ("originalRunId", "originalReviewId", "originalTargetItemId", "originalRecord", "rejectedGroups")
+
+
+def review_target(record):
+    """A native review may be the source item or carry a separate reviewId on the command item."""
+    source = record.get("decisionSource") or {}
+    target = source.get("targetItemId", record.get("targetItemId"))
+    review = source.get("reviewId", record.get("reviewId"))
+    if target is not None and review is None:
+        review = source.get("itemId")
+    return review, target if target is not None else source.get("itemId")
+
+
+def archive_reference_matches(reference, original):
+    if not isinstance(reference, str) or not reference:
+        return False
+    # Never open a path supplied by a copied record. Only compare the portable archive identifiers.
+    parts = PureWindowsPath(reference).parts
+    if not parts or ".." in parts or parts[-1] != Path(original["record"]).name:
+        return False
+    if len(parts) == 1:
+        return True
+    if parts[-2] != "approval-denials":
+        # An export can use a different directory tree. The filename corroborates the
+        # separately matched native identifiers. A recognizable conflicting tree does not.
+        return not {"auto", "approval-observations", "approval-denials"}.intersection(parts[:-1])
+    if len(parts) >= 3 and parts[-3] != original["runId"]:
+        return False
+    if len(parts) >= 5 and parts[-4] == "auto":
+        if parts[-5] != original["projectId"]:
+            return False
+        if len(parts) >= 6:
+            environments = {env for env in settings.sections() if settings.get(env, "runs_directory", fallback=None) == parts[-6]}
+            if environments and original["environment"] not in environments:
+                return False
+    return True
+
+
+def group_effects(groups):
+    if not isinstance(groups, list) or not groups:
+        return None
+    effects = []
+    for group in groups:
+        if not isinstance(group, dict):
+            return None
+        members, representative, digest = group.get("memberIds"), group.get("assetId"), group.get("sha256")
+        if (not isinstance(members, list) or not all(isinstance(v, str) and v.strip() for v in members)
+                or representative not in members or len(set(members)) != len(members)
+                or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
+            return None
+        effects.append((representative, tuple(sorted(members)), digest))
+    return tuple(sorted(effects))
+
+
 def missing_evidence(record):
     missing = []
     scope = record.get("decisionScope")
@@ -97,6 +153,12 @@ def missing_evidence(record):
         missing.extend(k for k in ("destination", "operation", "groups") if not record.get(k))
     if not source_id(record):
         missing.append("decisionSource.threadId/turnId/itemId")
+    else:
+        source = record["decisionSource"]
+        for field in ("reviewId", "targetItemId"):
+            values = [obj[field] for obj in (source, record) if field in obj]
+            if values and (any(not isinstance(v, str) or not v.strip() for v in values) or values[0] != values[-1]):
+                missing.append(field)
     if not isinstance(record.get("denialReason"), str) or not record["denialReason"].strip():
         missing.append("denialReason")
     if scope == "batch" or "destination" in record:
@@ -107,13 +169,7 @@ def missing_evidence(record):
     if scope == "batch":
         if record.get("operation") != UPLOAD:
             missing.append("operation")
-        groups = record.get("groups")
-        if not isinstance(groups, list) or not groups or any(
-                not isinstance(g, dict) or not isinstance(g.get("memberIds"), list)
-                or not all(isinstance(v, str) and v.strip() for v in g["memberIds"])
-                or g.get("assetId") not in g["memberIds"] or len(set(g["memberIds"])) != len(g["memberIds"])
-                or not isinstance(g.get("sha256"), str) or not re.fullmatch("[a-f0-9]{64}", g["sha256"])
-                for g in groups):
+        if group_effects(record.get("groups")) is None:
             missing.append("groups.assetId/memberIds/sha256")
     return missing
 
@@ -132,7 +188,7 @@ def record_denial(folder, environment, project, run, decision):
     if missing and not unknown:
         raise ValueError("原决定缺少 " + ", ".join(missing))
     fields = ("environment", "projectId", "runId", "stage", "processStarted", "decisionSource",
-              "denialReason", "decisionScope", "destination", "operation", "groups")
+              "denialReason", "decisionScope", "destination", "operation", "groups", "reviewId", "targetItemId")
     record = {k: decision[k] for k in fields if k in decision}
     key = hashlib.sha256(json.dumps(source_id(record)).encode()).hexdigest()
     directory = folder / ("approval-observations" if unknown else "approval-denials")
@@ -152,11 +208,11 @@ def conflicting_fields(summary, original):
     """Compare every stated scope field; the summary's enclosing run is only its location."""
     conflicts = []
     for field in ("environment", "projectId", "stage", "processStarted", "decisionScope", "destination",
-                  "operation", "groups", "denialReason"):
+                  "operation", "groups", "rejectedGroups", "denialReason"):
         if field not in summary or field == "decisionScope" and summary[field] in (None, "unknown"):
             continue
         value = summary[field]
-        expected = original.get(field)
+        expected = original.get("groups" if field == "rejectedGroups" else field)
         if field == "stage" and value == "local-dispatch-hold":
             # A projected block describes the scheduler here. decisionStage refers to the original.
             continue
@@ -164,14 +220,13 @@ def conflicting_fields(summary, original):
             continue
         if field == "destination" and destination_key(expected) and destination_key(expected) == destination_key(value):
             continue
-        if field == "groups" and isinstance(value, list) and isinstance(expected, list):
-            def effects(groups):
-                return sorted((g["assetId"], sorted(g["memberIds"]), g["sha256"]) for g in groups)
-            try:
-                if effects(value) == effects(expected):
-                    continue
-            except (TypeError, KeyError):
-                pass
+        if field in ("groups", "rejectedGroups"):
+            if field == "rejectedGroups" and value == [] and original["decisionScope"] in ("project", "run"):
+                continue
+            effects = group_effects(value)
+            if effects is None or effects != group_effects(expected):
+                conflicts.append(field)
+            continue
         if type(value) is not type(expected) or value != expected:
             conflicts.append(field)
     if "decisionStage" in summary and summary["decisionStage"] not in ("scope-unconfirmed", original["stage"]):
@@ -179,12 +234,25 @@ def conflicting_fields(summary, original):
     if ("originRunId" in summary and summary["originRunId"] != original["runId"]
             or summary.get("runId") not in (summary["recordRunId"], original["runId"])):
         conflicts.append("originRunId")
+    review, target = review_target(original)
+    for field, expected in (("originalRunId", original["runId"]), ("originalReviewId", review),
+                            ("originalTargetItemId", target)):
+        if field in summary and (not expected or summary[field] != expected):
+            conflicts.append(field)
+    if "originalRecord" in summary and not archive_reference_matches(summary["originalRecord"], original):
+        conflicts.append("originalRecord")
+    if "decisionSource" in summary and source_id(summary) != source_id(original):
+        conflicts.append("decisionSource")
+    for field, expected in (("reviewId", review), ("targetItemId", target)):
+        for obj in (summary, summary.get("decisionSource")):
+            if isinstance(obj, dict) and field in obj and obj[field] != expected:
+                conflicts.append(field)
     return conflicts
 
 
 def decisions(auto, environment, project):
     """Read all original rounds. A mutable dispatch summary is never an approval."""
-    found, originals = [], {}
+    found, originals, historical = [], {}, {}
     for folder in io_path(auto).glob("*"):
         if not folder.is_dir():
             continue
@@ -196,11 +264,13 @@ def decisions(auto, environment, project):
             archive = path.parent.name in ("approval-denials", "approval-observations")
             try:
                 r = read_record(path)
-                if not archive and not (r.get("adminReviewRequired") or r.get("status") in ("blocked", "awaiting-admin-review")):
+                legacy_block = (path.name == "approval-block.json" and "status" not in r and "adminReviewRequired" not in r
+                                and any(k in r for k in LEGACY_FIELDS))
+                if not archive and not legacy_block and not (r.get("adminReviewRequired") or r.get("status") in ("blocked", "awaiting-admin-review")):
                     continue
                 source = source_id(r)
                 foreign = r.get("environment", environment) != environment or r.get("projectId", project) != project
-                if foreign and (archive or not source):
+                if foreign and (archive or not source and not any(k in r for k in LEGACY_FIELDS)):
                     continue
                 if archive and r.get("runId", folder.name) != folder.name:
                     raise ValueError("拒绝记录归属不符")
@@ -211,7 +281,11 @@ def decisions(auto, environment, project):
                     if r.get("stage") != "command-approval-denied" or r.get("processStarted") is not False:
                         missing.append("native command denial before process start")
                     if not missing:
-                        originals.setdefault(source, []).append(r)
+                        original = {**r, "record": str(path)}
+                        originals.setdefault(source, []).append(original)
+                        review, target = review_target(r)
+                        if review and target:
+                            historical.setdefault((folder.name, review, target), []).append(original)
             except (OSError, ValueError, TypeError):
                 r, missing = {}, ["readable original decision"]
             found.append({**r, "runId": r.get("runId", folder.name), "recordRunId": folder.name,
@@ -219,10 +293,20 @@ def decisions(auto, environment, project):
     result = []
     for row in found:
         candidates = originals.get(source_id(row), [])
+        has_legacy = any(k in row for k in LEGACY_FIELDS)
+        if has_legacy and not candidates:
+            key = tuple(row.get(k) for k in LEGACY_FIELDS[:3])
+            if all(isinstance(v, str) and v.strip() for v in key):
+                candidates = historical.get(key, [])
         if not candidates and (row.get("environment", environment) != environment or row.get("projectId", project) != project):
             continue
         if len(candidates) == 1 and Path(row["record"]).parent.name != "approval-denials":
-            conflicts = conflicting_fields(row, candidates[0])
+            original = candidates[0]
+            conflicts = conflicting_fields(row, original)
+            if len(originals[source_id(original)]) != 1:
+                conflicts.append("unique original decision")
+            if not source_id(row) and original["decisionScope"] == "batch" and "rejectedGroups" not in row:
+                conflicts.append("rejectedGroups")
             if conflicts:
                 row["missingEvidence"].append("conflicting original: " + ", ".join(conflicts))
                 row["runId"] = row["recordRunId"]
@@ -233,6 +317,9 @@ def decisions(auto, environment, project):
             row["missingEvidence"].append("unique original decision and originRunId")
         elif not candidates and Path(row["record"]).name in ("approval-block.json", "dispatch.json"):
             row["missingEvidence"].append("linked original denial")
+            if has_legacy:
+                row["missingEvidence"].append("originalRunId/originalReviewId/originalTargetItemId: no matching archive")
+                row["runId"] = row["recordRunId"]
         result.append(row)
     return result
 

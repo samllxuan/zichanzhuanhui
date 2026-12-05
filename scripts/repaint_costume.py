@@ -370,7 +370,8 @@ LAYER_ITEMS = {"白大褂": "outer", "反光背心": "outer", "防弹背心": "o
 # Split coordinated clauses only when the next phrase introduces another wearer.
 WEAR_PREDICATE = r"(?:(?:must|shall|should|has to|have to|is required to|are required to)\s+(?:not\s+)?wear|wears?|(?:is|are)\s+(?:wearing|dressed in))\b"
 WEARER = re.compile(r"\b" + WEAR_PREDICATE, re.I)
-NAME_WORD = r"[A-Z][^\W\d_]*(?:[-’'][^\W\d_]+)*"
+# Include capitalized non-ASCII names in English prose (e.g. Latin accents).
+NAME_WORD = r"(?:[A-Z]|[^\x00-\x7f\W\d_])[^\W\d_]*(?:[-’'][^\W\d_]+)*"
 PERSON_NAME = re.compile(NAME_WORD + r"(?:\s+" + NAME_WORD + r")*")
 NEXT_WEARER = re.compile(r"(?:,\s*(?:(?i:and|but)\s+)?|\s+(?i:and|but|while|whereas)\s+)(?=(?:"
                          + PERSON_NAME.pattern + r"|(?i:she|he|they))\s+(?i:" + WEAR_PREDICATE + "))")
@@ -387,55 +388,98 @@ def wardrobe_clauses(text):
             yield sentence[start:]
 
 
-def wearer_text(member, text):
-    """Keep this person's wardrobe clauses, returning unresolved clauses verbatim for review."""
+WEARER_PRONOUNS = {"he", "she", "they"}
+# These verbs establish a person as the subject even if this sentence says nothing about clothing.
+PERSON_ACTION = re.compile(r"\b(?:enter|arrive|leave|walk|run|return|approach|sit|stand|speak|say|"
+                           r"greet|meet|watch|join|wait|smile|nod|look|turn|follow|ask|answer|cross|wave|step)"
+                           r"(?:s|es|d|ed|ing)?\b|\b(?:left|sat|stood|said|spoke|met|ran|came)\b", re.I)
+PERSON_OBJECT = re.compile(r"\b(?:meet|greet|join|follow|ask|watch|met|with|beside)(?:s|ed)?\s*$", re.I)
+POSSESSIVE_ACTION = re.compile(r"[a-z]+(?:s|ed)\s+(?:his|her|their|himself|herself|themselves)\b", re.I)
+SENTENCE_OPENERS = {"a", "an", "the", "at", "in", "on", "when", "as", "after", "before",
+                    "then", "meanwhile", "later", "he", "she", "they", "it", "his", "her", "their"}
+
+
+def wearer_text(member, text, owners, *, first_field):
+    """Track plausible wearers in reading order. Only apply a pronoun with a single attribution."""
     character = member.get("character") or {}
-    if not text or not WEARER.search(text) or character.get("subjectKind") == "group":
+    if not text or character.get("subjectKind") == "group":
         return text, []
     labels = [s.strip() for s in (member.get("name"), character.get("personName"), character.get("parentAssetName"))
               if nonempty(s)]
     names = {s.casefold() for s in labels}
-    named_member = any(PERSON_NAME.fullmatch(label) for label in labels)
+    named_member = any(label[0].isupper() and PERSON_NAME.fullmatch(label) for label in labels)
     name_words = {word for name in names for word in re.findall(r"[^\W\d_]+", name)}
+
+    def named_owner(raw):
+        if raw.casefold() in names:
+            return "self"
+        if (named_member and raw[:1].isupper() and PERSON_NAME.fullmatch(raw)
+                and not name_words.intersection(re.findall(r"[^\W\d_]+", raw.casefold()))):
+            return "other"
+        return "unclear"
+
     retained, unresolved = [], []
-    other_seen = False
     changed = False
     for clause in wardrobe_clauses(text):
         predicate = WEARER.search(clause)
         if not predicate:
             retained.append(clause)
-            mentioned = {m[0].casefold() for m in PERSON_NAME.finditer(clause)}
-            if mentioned & names and mentioned - names:
-                other_seen = True
+            # Narrative can introduce either the referent or several plausible people.
+            for match in PERSON_NAME.finditer(clause):
+                raw = match[0]
+                if not raw[0].isupper() or raw.split()[0].casefold() in SENTENCE_OPENERS:
+                    continue
+                before, after = clause[:match.start()], clause[match.end():].lstrip()
+                if (raw.casefold() in names or PERSON_ACTION.match(after) or POSSESSIVE_ACTION.match(after)
+                        or PERSON_OBJECT.search(before)):
+                    owners.add(named_owner(raw))
+                elif not before.strip() and re.match(r"[a-z]+\b", after):
+                    owners.add("unclear")
             continue
-        subject = clause[:predicate.start()].strip(" ,:").casefold()
-        subjects = set(re.split(r"\s+and\s+", subject))
-        if subjects & names and not WEARER.search(clause, predicate.end()):
-            retained.append(clause)
-            other_seen |= len(subjects) > 1
-            continue
-        if subject in ("", "he", "she", "they", "the character", "this character") and not other_seen:
-            retained.append(clause)
-            continue
-        changed = True
-        # A distinct proper name can be excluded when the asset has an identifiable
-        # English name. Pronouns after a second wearer require visual/source evidence.
         raw = clause[:predicate.start()].strip(" ,:")
-        if (not named_member or not PERSON_NAME.fullmatch(raw) or subject in ("he", "she", "they")
-                or name_words.intersection(re.findall(r"[^\W\d_]+", subject))):
-            unresolved.append(clause.strip())
-        other_seen = True
+        subject = raw.casefold()
+        if subject in {"the character", "this character"}:
+            owner = "self"
+        elif not subject or subject in WEARER_PRONOUNS:
+            if len(owners) == 1:
+                owner = next(iter(owners))
+            else:
+                owner = "self" if not owners and first_field else "unclear"
+        else:
+            actors = {named_owner(part) for part in re.split(r"\s+and\s+", raw, flags=re.I)}
+            owners.update(actors)
+            if "self" in actors:
+                owner = "self"
+            else:
+                owner = "other" if actors == {"other"} else "unclear"
+        if WEARER.search(clause, predicate.end()):
+            owner = "unclear"
+        if owner == "self":
+            retained.append(clause)
+        else:
+            changed = True
+            if owner == "unclear":
+                unresolved.append(clause.strip())
+        owners.add(owner)
     return (" ".join(retained) if changed else text), unresolved
+
+
+def wardrobe_fields(member, owners):
+    character = member.get("character") or {}
+    for key in ("description", "outfit", "costume", "clothing", "wardrobe"):
+        value = (member if key == "description" else character).get(key)
+        if nonempty(value):
+            kept, unclear = wearer_text(member, value, owners, first_field=key == "description")
+            yield key, value, kept, unclear
 
 
 def wardrobe_member(member):
     result = dict(member)
     character = dict(member.get("character") or {})
     unresolved = []
-    for fields, key in [(result, "description"), *((character, k) for k in ("outfit", "costume", "clothing", "wardrobe"))]:
-        if nonempty(fields.get(key)):
-            fields[key], uncertain = wearer_text(member, fields[key])
-            unresolved.extend(uncertain)
+    for key, _, kept, unclear in wardrobe_fields(member, set()):
+        (result if key == "description" else character)[key] = kept
+        unresolved.extend(unclear)
     if character:
         result["character"] = character
     return result, unresolved
@@ -447,7 +491,16 @@ def scoped_constraints(members, review):
         return text
     statements = []
     for member in members:
-        kept, unclear = wearer_text(member, text)
+        owners = set()
+        # When a review quotes a source field, use that field's original discourse context.
+        readings = [(kept, unclear) for _, original, kept, unclear in wardrobe_fields(member, owners)
+                    if original.strip() == text.strip()]
+        if readings and all(value == readings[0] for value in readings):
+            kept, unclear = readings[0]
+        elif readings:
+            kept, unclear = "", [text]
+        else:
+            kept, unclear = wearer_text(member, text, owners, first_field=False)
         if unclear and not (review.get("sourceAssessment") or {}).get("resolution"):
             raise ValueError("请核对 constraints 中穿戴者不明的原句：" + " ".join(unclear))
         if kept:

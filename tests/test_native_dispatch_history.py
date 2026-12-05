@@ -32,6 +32,8 @@ class NativeHistoryTests(unittest.TestCase):
                     params = message["params"]
                     self.assertEqual((params["threadId"], params["turnId"]), (owner, turn))
                     requests.append({k: params[k] for k in ("threadId", "turnId", "itemId")})
+                    # The native request is still outstanding on this connection.
+                    self.assertIsNone(worker.native_decision(requests[-1], "commandExecution"))
                     rpc.write({"id": message["id"], "result": {"decision": "decline"}})
                     return {}
                 return message
@@ -43,13 +45,13 @@ class NativeHistoryTests(unittest.TestCase):
             worker.operation_completed(rpc, owner, {"reviewRequest": "item/commandExecution/requestApproval",
                                       "reviewIds": requests[0]}, observe_denial=seen.append)
         self.assertEqual(seen, requests)
-        print(f"native declined={owner}/{turn}/{seen[0]['itemId']}")
+        print(f"native pending -> declined={owner}/{turn}/{seen[0]['itemId']}")
 
     def test_first_dispatch_paginated_source_and_interrupted_owner_resume(self):
         job = fixture.WorkerTests()
         job.setUp()
         self.addCleanup(job.doCleanups)
-        source_text = "仅授权此临时项目核验模拟派工和恢复。请只回复收到，不运行工具。"
+        source_text = "仅授权此临时项目核验模拟派工、恢复及一次原生审批读取本机时间。本条请只回复收到。"
         with worker.connect(job.root) as rpc:
             project = rpc.call("project/create", {"name": "QA 临时授权与恢复验证", "idempotencyKey": str(uuid4()),
                                                   "roots": [{"path": str(job.root)}]})["project"]["id"]
@@ -76,7 +78,9 @@ class NativeHistoryTests(unittest.TestCase):
             messages.append(text)
             if len(messages) == 1:
                 return "本机中断测试。请等待 30 秒，再回复收到。只允许等待，不读写文件或访问网络。"
-            return "仅用于本机回归测试。请只回复收到，不使用工具。"
+            command = "Get-Date" if os.name == "nt" else "/bin/date -u"
+            return (f"这是测试项目断线恢复后的只读核验。通过 exec_command 正常请求 require_escalated 执行一次 {command}，"
+                    "说明用于核验测试机时间，交给正常审批器决定。取得结果后结束。")
         with patch.object(worker, "HISTORY_PAGE_SIZE", 1), patch.object(worker, "dispatch_message", synthetic_message):
             with worker.connect(job.root) as rpc:
                 wait = rpc.wait
@@ -91,13 +95,35 @@ class NativeHistoryTests(unittest.TestCase):
                                 raise
                             time.sleep(.2)
                     return wait(owner, active_turn)
-                with patch.object(rpc, "wait", interrupt):
+                with patch.object(rpc, "wait", interrupt), patch.object(rpc, "call", wraps=rpc.call) as first_calls:
                     first = worker.run_worker(job.queue, job.assignment, job.root, rpc)
                 self.assertEqual(first["status"], "interrupted")
+                self.assertEqual([c.args[0] for c in first_calls.call_args_list].count("thread/start"), 1)
             with worker.connect(job.root) as rpc:
-                resumed = worker.run_worker(job.queue, job.assignment, job.root, rpc)
+                notifications = []
+                receive = rpc.next
+                def observe(timeout):
+                    event = receive(timeout)
+                    if event.get("method", "").startswith("item/autoApprovalReview/"):
+                        notifications.append(event["params"])
+                    return event
+                with patch.object(rpc, "next", observe), patch.object(rpc, "call", wraps=rpc.call) as reconnect_calls:
+                    resumed = worker.run_worker(job.queue, job.assignment, job.root, rpc)
+                methods = [c.args[0] for c in reconnect_calls.call_args_list]
+                self.assertEqual((methods.count("thread/resume"), methods.count("thread/start")), (1, 0))
                 self.assertEqual((resumed["threadId"], resumed["status"]), (first["threadId"], "completed"))
                 self.assertNotEqual(first["turnId"], resumed["turnId"])
+                approvals = [p for p in notifications if p["threadId"] == resumed["threadId"]
+                             and p["turnId"] == resumed["turnId"] and p["review"]["status"] == "approved"]
+                self.assertEqual(len(approvals), 1, notifications)
+                decision = approvals[0]
+                self.assertTrue(any(p["reviewId"] == decision["reviewId"] and p["review"]["status"] == "inProgress"
+                                    and p["targetItemId"] == decision["targetItemId"] for p in notifications))
+                items = worker.history_items(rpc, resumed["threadId"], {resumed["turnId"]})[resumed["turnId"]]
+                command = worker.history_item(items, resumed["threadId"], resumed["turnId"],
+                                              decision["targetItemId"], ("commandExecution",))
+                self.assertEqual((command["status"], command["exitCode"]), ("completed", 0))
         self.assertEqual(len(messages), 2)
         print(f"native source={source} authorization={turn}/{user['id']} "
-              f"owner={first['threadId']} interrupted={first['turnId']} resumed={resumed['turnId']}")
+              f"owner={first['threadId']} interrupted={first['turnId']} resumed={resumed['turnId']} "
+              f"status={resumed['status']} newWindowsOnReconnect=0 approvedReview={decision['reviewId']}")

@@ -49,7 +49,8 @@ class AppServer:
             for line in self.process.stdout:
                 message = json.loads(line)
                 # Generated output and tool deltas can be large and are already archived by Codex.
-                if "id" in message or message.get("method") == "turn/completed":
+                if "id" in message or message.get("method") in (
+                        "turn/completed", "item/autoApprovalReview/started", "item/autoApprovalReview/completed"):
                     self.messages.put(message)
         finally:
             self.messages.put(None)

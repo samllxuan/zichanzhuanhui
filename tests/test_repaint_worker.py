@@ -175,11 +175,16 @@ class WorkerTests(unittest.TestCase):
         self.rpc.call.assert_not_called()
         record = denial(self.project, self.seed, members=("A",))
         record["decisionSource"] = ids
-        worker.platform.repaint_approval.record_denial(self.folder, "prod", self.project, self.seed, record)
+        record["reviewId"] = str(uuid4())
+        saved = worker.platform.repaint_approval.record_denial(self.folder, "prod", self.project, self.seed, record)
         successor = str(uuid4())
         worker.platform.write_record(self.folder.parent / successor / "approval-block.json",
             {"environment": "prod", "projectId": self.project, "runId": successor, "status": "blocked",
              "decisionSource": ids, "originRunId": self.seed})
+        worker.platform.write_record(self.folder.parent / successor / "dispatch.json",
+            {"environment": "prod", "projectId": self.project, "runId": successor, "status": "blocked",
+             "originalRunId": self.seed, "originalReviewId": record["reviewId"], "originalTargetItemId": ids["itemId"],
+             "originalRecord": Path(saved["record"]).name, "rejectedGroups": record["groups"]})
         self.assertEqual(self.run_job()["status"], "completed")
         calls = [c.args for c in self.rpc.call.call_args_list]
         self.assertEqual([p["threadId"] for method, p in calls if method == "thread/resume"], [self.thread])
