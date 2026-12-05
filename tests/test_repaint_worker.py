@@ -145,6 +145,39 @@ class WorkerTests(unittest.TestCase):
             self.run_job()
         self.rpc.call.assert_not_called()
 
+    def test_historical_group_block_dispatches_independent_group_for_its_own_review(self):
+        fixtures = Path(__file__).parent / "fixtures" / "legacy-upload"
+        old = json.loads((fixtures / "approval-block.json").read_text(encoding="utf-8"))
+        copy = json.loads((fixtures / "successor.json").read_text(encoding="utf-8"))
+        copy["originalRecord"] = copy["originalRecord"].replace(copy["projectId"], self.project)
+        copy.update(projectId=self.project, runId=self.seed)
+        old["projectId"] = self.project
+        worker.platform.write_record(self.folder.parent / old["runId"] / "approval-block.json", old)
+        worker.platform.write_record(self.folder / "approval-block.json", copy)
+        self.dispatch.update(threadId=self.thread, hostId="local", workerTransport=worker.ROUTE)
+        self.save()
+        plan = worker.platform.Queue.__new__(worker.platform.Queue)
+        plan.runs_dir = self.assignment.runs
+        self.queue.approval_work.side_effect = plan.approval_work
+        held = old["rejectedGroups"][0]
+        self.task["items"] = [{**self.task["items"][0], "assetId": held["representative"], "memberIds": held["members"]},
+                              {**self.task["items"][0], "assetId": "C", "memberIds": ["C"]}]
+        self.task["total"] = 2
+        worker.platform.write_record(self.folder / "dispatch-inputs.json", {**self.dispatch, "task": self.task})
+        self.task["status"] = 3
+        self.rpc.wait.side_effect = worker.ReviewRequired("item/commandExecution/requestApproval",
+            {"threadId": self.thread, "turnId": "turn", "itemId": "new-command"})
+        with self.assertRaises(worker.ReviewRequired):
+            self.run_job()
+        calls = [c.args for c in self.rpc.call.call_args_list]
+        self.assertEqual([p["threadId"] for m, p in calls if m == "thread/resume"], [self.thread])
+        message = next(p["input"][0]["text"] for m, p in calls if m == "turn/start")
+        self.assertIn('"eligibleRepresentatives": ["C"]', message)
+        self.assertIn(self.dispatch["authorizationUserItemId"], message)
+        self.assertEqual(worker.platform.read_record(self.folder / "worker-turn.json")["status"], "waiting-on-runtime")
+        self.assertTrue(all(call.args[0].startswith("/projects/") and len(call.args) == 1
+                            for call in self.queue.request.call_args_list))
+
     def test_declined_native_command_then_independent_batch_wakes_original_owner(self):
         self.task["items"].append({**self.task["items"][0], "assetId": "B", "memberIds": ["B"]})
         self.task["total"] = 2

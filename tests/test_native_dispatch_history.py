@@ -1,5 +1,8 @@
 """Opt-in desktop test: real durable chats and turns, in-memory platform, no platform I/O."""
 import os
+import queue
+import shlex
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -9,6 +12,40 @@ from uuid import uuid4
 
 from scripts import repaint_worker as worker
 import test_repaint_worker as fixture
+import test_repaint_delivery as delivery_fixture
+
+
+def simulate_delivery(project, run):
+    """Invoked by the real worker in its temporary project. All platform data stays here."""
+    root = Path.cwd()
+    queue = delivery_fixture.LocalQueue(root / "runs", project, run)
+    folder = queue.workdir(project, run)
+    state = root / "simulated-platform.json"
+    read, write = worker.platform.read_record, worker.platform.write_record
+    assert read(folder / "dispatch.json")["threadId"] == os.environ["CODEX_THREAD_ID"]
+    png = root / "sample.png"
+    if state.is_file():
+        committed = read(state)
+        queue.item, queue.info = committed["item"], committed["asset"]
+        with patch.object(delivery_fixture.delivery, "media_digest", return_value=delivery_fixture.DIGEST):
+            queue.deliver(project, run, "A", png, readback_only=True)
+            verified = delivery_fixture.delivery.verify_uploads(queue, project, run)
+        assert verified["complete"] and queue.posts == 0
+        return
+    (folder / "started").touch()
+    write(folder / "start-receipt.json", {"runId": run, "environment": "prod", "projectId": project,
+                                          "status": 3, "ownershipConfirmed": True})
+    png.write_bytes(delivery_fixture.PNG)
+    request = queue.request
+    def drop_response(path, method="GET", **options):
+        response = request(path, method, **options)
+        if method == "POST":
+            write(state, {"item": queue.item, "asset": queue.info, "posts": queue.posts})
+            raise SystemExit(0)  # Platform committed. The upload process never received its response.
+        return response
+    queue.outcomes = ["ok"]
+    with patch.object(queue, "request", drop_response):
+        queue.deliver(project, run, "A", png)
 
 
 @unittest.skipUnless(os.environ.get("REPAINT_TEST_NATIVE_HISTORY") == "1", "requires a signed-in desktop runtime")
@@ -51,7 +88,7 @@ class NativeHistoryTests(unittest.TestCase):
         job = fixture.WorkerTests()
         job.setUp()
         self.addCleanup(job.doCleanups)
-        source_text = "仅授权此临时项目核验模拟派工、恢复及一次原生审批读取本机时间。本条请只回复收到。"
+        source_text = "仅授权此临时项目核验模拟派工、模拟交图和恢复回读，使用正常命令审批。本条请只回复收到。"
         with worker.connect(job.root) as rpc:
             project = rpc.call("project/create", {"name": "QA 临时授权与恢复验证", "idempotencyKey": str(uuid4()),
                                                   "roots": [{"path": str(job.root)}]})["project"]["id"]
@@ -71,21 +108,36 @@ class NativeHistoryTests(unittest.TestCase):
                             authorizationUserItemId=user["id"], authorizationProposalTurnId=proposal,
                             projectName="QA 模拟派工")
         job.save()
+        simulated = delivery_fixture.LocalQueue(job.assignment.runs, job.project, job.seed)
+        job.queue.approval_work.side_effect = simulated.approval_work
+        job.task["items"][0].update(simulated.item)
+        worker.platform.write_record(job.folder / "dispatch-inputs.json", {**job.dispatch, "task": job.task})
+        runner = job.root / "mock_delivery.py"
+        runner.write_text("import sys\n" + f"sys.path[:0] = {[str(Path(p).resolve()) for p in sys.path]!r}\n"
+                          + "from test_native_dispatch_history import simulate_delivery\n"
+                          + f"simulate_delivery({job.project!r}, {job.seed!r})\n", encoding="utf-8")
+        command = (f'& "{sys.executable}" -B mock_delivery.py' if os.name == "nt" else
+                   f"{shlex.quote(sys.executable)} -B mock_delivery.py")
         messages = []
         def synthetic_message(_assignment, _record, _task, _rules, text, _plan):
             self.assertIn(source_text, text)
             self.assertIn(proposed, text)
             messages.append(text)
-            if len(messages) == 1:
-                return "本机中断测试。请等待 30 秒，再回复收到。只允许等待，不读写文件或访问网络。"
-            command = "Get-Date" if os.name == "nt" else "/bin/date -u"
-            return (f"这是测试项目断线恢复后的只读核验。通过 exec_command 正常请求 require_escalated 执行一次 {command}，"
-                    "说明用于核验测试机时间，交给正常审批器决定。取得结果后结束。")
+            purpose = "模拟交图，完成后等待 45 秒再结束" if len(messages) == 1 else "只读回模拟平台已生效的主图并补记本地回执，完成后结束"
+            return (f"仅在当前临时测试目录，用 exec_command 正常请求 require_escalated 执行一次 {command}。"
+                    f"用途为{purpose}。脚本和模拟平台由测试夹具预置，不访问外部转绘平台。")
         with patch.object(worker, "HISTORY_PAGE_SIZE", 1), patch.object(worker, "dispatch_message", synthetic_message):
             with worker.connect(job.root) as rpc:
                 wait = rpc.wait
                 def interrupt(owner, active_turn):
-                    deadline = time.monotonic() + 30
+                    deadline = time.monotonic() + 360
+                    while not (job.root / "simulated-platform.json").is_file():
+                        if (owner, active_turn) in rpc.completed or time.monotonic() >= deadline:
+                            self.fail(f"模拟上传在中断前未生效，原生记录 {owner}/{active_turn}")
+                        try:
+                            rpc.next(.2)
+                        except queue.Empty:
+                            pass
                     while True:
                         try:
                             rpc.call("turn/interrupt", {"threadId": owner, "turnId": active_turn})
@@ -99,6 +151,11 @@ class NativeHistoryTests(unittest.TestCase):
                     first = worker.run_worker(job.queue, job.assignment, job.root, rpc)
                 self.assertEqual(first["status"], "interrupted")
                 self.assertEqual([c.args[0] for c in first_calls.call_args_list].count("thread/start"), 1)
+                item_record = delivery_fixture.delivery.record_name("A")
+                self.assertTrue((job.folder / "upload-pending" / item_record).is_file())
+                self.assertFalse((job.folder / "upload-acks" / item_record).exists())
+            job.task.update(status=2, done=1)
+            job.task["items"][0]["done"] = True
             with worker.connect(job.root) as rpc:
                 notifications = []
                 receive = rpc.next
@@ -124,6 +181,12 @@ class NativeHistoryTests(unittest.TestCase):
                                               decision["targetItemId"], ("commandExecution",))
                 self.assertEqual((command["status"], command["exitCode"]), ("completed", 0))
         self.assertEqual(len(messages), 2)
+        ack = worker.platform.read_record(job.folder / "upload-acks" / item_record)
+        self.assertTrue(ack["recoveredFromReadback"])
+        self.assertEqual(ack["sha256"], delivery_fixture.DIGEST)
+        self.assertEqual(worker.platform.read_record(job.root / "simulated-platform.json")["posts"], 1)
+        self.assertTrue(worker.platform.read_record(job.folder / "upload-verification.json")["complete"])
         print(f"native source={source} authorization={turn}/{user['id']} "
               f"owner={first['threadId']} interrupted={first['turnId']} resumed={resumed['turnId']} "
-              f"status={resumed['status']} newWindowsOnReconnect=0 approvedReview={decision['reviewId']}")
+              f"status={resumed['status']} newWindowsOnReconnect=0 approvedReview={decision['reviewId']} "
+              f"resumeAt=upload-pending recoveredReceipt={ack['receipt']} sha256={ack['sha256']} posts=1")

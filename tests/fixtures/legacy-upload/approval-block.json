@@ -1,0 +1,28 @@
+{
+  "environment": "prod",
+  "projectId": "project-example",
+  "sourceRunId": "run-example-source",
+  "runId": "run-example-old",
+  "threadId": "thread-example-worker",
+  "authorizationThreadId": "thread-example-authorization",
+  "authorizationTurnId": "turn-example-confirmation",
+  "authorizationUserItemId": "item-example-user",
+  "authorizationProposalTurnId": "turn-example-proposal",
+  "directAuthorization": "示例用户已确认本轮交付。",
+  "status": "blocked",
+  "phase": "accept-group",
+  "command": "示例批次操作",
+  "reason": "示例审批拒绝了本次操作。",
+  "rejectedGroups": [{
+    "number": 7,
+    "representative": "asset-example-a",
+    "members": ["asset-example-a", "asset-example-b"],
+    "sourceVersions": {
+      "asset-example-a": "version-example-a",
+      "asset-example-b": "version-example-b"
+    },
+    "status": "approval-rejected",
+    "finalSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }],
+  "adminReviewRequired": true
+}

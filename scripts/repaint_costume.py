@@ -388,7 +388,7 @@ def wardrobe_clauses(text):
             yield sentence[start:]
 
 
-WEARER_PRONOUNS = {"he", "she", "they"}
+POSSESSIVES = {"he": "his", "she": "her", "they": "their"}
 # These verbs establish a person as the subject even if this sentence says nothing about clothing.
 PERSON_ACTION = re.compile(r"\b(?:enter|arrive|leave|walk|run|return|approach|sit|stand|speak|say|"
                            r"greet|meet|watch|join|wait|smile|nod|look|turn|follow|ask|answer|cross|wave|step)"
@@ -397,6 +397,25 @@ PERSON_OBJECT = re.compile(r"\b(?:meet|greet|join|follow|ask|watch|met|with|besi
 POSSESSIVE_ACTION = re.compile(r"[a-z]+(?:s|ed)\s+(?:his|her|their|himself|herself|themselves)\b", re.I)
 SENTENCE_OPENERS = {"a", "an", "the", "at", "in", "on", "when", "as", "after", "before",
                     "then", "meanwhile", "later", "he", "she", "they", "it", "his", "her", "their"}
+
+
+# Clause markers aren't part of the following person's name. Keep complete multi-word
+# names after them, including accented names and names on either side of a comma.
+CLAUSE_MARKERS = SENTENCE_OPENERS | {"although", "while", "once", "since", "until", "whenever",
+                                     "because", "if", "unless", "though"}
+
+
+def narrative_subject(text):
+    words = text.strip().split()
+    while (len(words) > 1 and words[0].casefold() in CLAUSE_MARKERS
+           and (words[1][:1].isupper() or words[1].casefold() in POSSESSIVES)):
+        words.pop(0)
+    return " ".join(words)
+
+
+def outfit_clauses(sentence):
+    # Split at a comma only if what follows has its own subject and predicate.
+    return re.split(r",\s*(?=(?:(?i:he|she|they)|" + PERSON_NAME.pattern + r")\s+[a-z]+\b)", sentence)
 
 
 def wearer_text(member, text, owners, *, first_field):
@@ -415,32 +434,34 @@ def wearer_text(member, text, owners, *, first_field):
             return "self"
         if (named_member and raw[:1].isupper() and PERSON_NAME.fullmatch(raw)
                 and not name_words.intersection(re.findall(r"[^\W\d_]+", raw.casefold()))):
-            return "other"
+            return "other:" + raw.casefold()
         return "unclear"
 
     retained, unresolved = [], []
     changed = False
-    for clause in wardrobe_clauses(text):
-        predicate = WEARER.search(clause)
+    for clause in (part for sentence in wardrobe_clauses(text) for part in outfit_clauses(sentence)):
+        narrative = NARRATIVE_OUTFIT.search(clause)
+        predicate = WEARER.search(clause) or narrative
         if not predicate:
             retained.append(clause)
             # Narrative can introduce either the referent or several plausible people.
             for match in PERSON_NAME.finditer(clause):
-                raw = match[0]
-                if not raw[0].isupper() or raw.split()[0].casefold() in SENTENCE_OPENERS:
+                raw = narrative_subject(match[0])
+                if not raw[0].isupper() or raw.casefold() in CLAUSE_MARKERS:
                     continue
                 before, after = clause[:match.start()], clause[match.end():].lstrip()
                 if (raw.casefold() in names or PERSON_ACTION.match(after) or POSSESSIVE_ACTION.match(after)
+                        or re.match(r"and\s+" + PERSON_NAME.pattern + r"\b", after)
                         or PERSON_OBJECT.search(before)):
                     owners.add(named_owner(raw))
                 elif not before.strip() and re.match(r"[a-z]+\b", after):
                     owners.add("unclear")
             continue
-        raw = clause[:predicate.start()].strip(" ,:")
+        raw = narrative_subject(clause[:predicate.start()].strip(" ,:"))
         subject = raw.casefold()
         if subject in {"the character", "this character"}:
             owner = "self"
-        elif not subject or subject in WEARER_PRONOUNS:
+        elif not subject or subject in POSSESSIVES:
             if len(owners) == 1:
                 owner = next(iter(owners))
             else:
@@ -451,8 +472,15 @@ def wearer_text(member, text, owners, *, first_field):
             if "self" in actors:
                 owner = "self"
             else:
-                owner = "other" if actors == {"other"} else "unclear"
-        if WEARER.search(clause, predicate.end()):
+                owner = next(iter(actors)) if len(actors) == 1 else "unclear"
+        if narrative and predicate == narrative:
+            if narrative["possessive_subject"]:
+                owner = next(iter(owners)) if len(owners) == 1 else "unclear"
+            possessive = (narrative["possessive"] or "").casefold()
+            if subject in POSSESSIVES and possessive and POSSESSIVES[subject] != possessive:
+                owner = "unclear"
+        if (WEARER.search(clause, predicate.end()) or NARRATIVE_OUTFIT.search(clause, predicate.end())
+                or narrative and narrative.start() < predicate.start()):
             owner = "unclear"
         if owner == "self":
             retained.append(clause)
@@ -487,7 +515,7 @@ def wardrobe_member(member):
 
 def scoped_constraints(members, review):
     text = review.get("constraints") or ""
-    if not text or not members or not WEARER.search(text):
+    if not text or not members or not (WEARER.search(text) or NARRATIVE_OUTFIT.search(text)):
         return text
     statements = []
     for member in members:
@@ -557,7 +585,10 @@ def assess_members(members, *, story_colors=False):
         layers.update(pieces)
         if ((AMBIGUOUS.search(category_evidence) and (garment or pieces)) or len(garment) > 1
                 or (not scope_only and not garment and not pieces and (SELF.search(text) or any(clothing) or re.search(r"服饰|制服|套装|工装|盔甲|戏服|甲胄", text))
-                    and not re.search(r"正装|礼服|正式|formal attire", text, re.I))):
+                    and not re.search(r"正装|礼服|正式|formal attire", text, re.I)
+                    and not (story_colors and any(clothing) and all(
+                        nonempty(value) and NARRATIVE_OUTFIT.match(value) and any(source_color_pairs(value, {}))
+                        for value in clothing if value)))):
             uncertain.append(m["assetId"])
         families.update(garment)
         if not scope_only and not story_colors:
@@ -669,12 +700,20 @@ COLOR_NEGATION = re.compile(r"(?:取消|不能|不得|无需|不必|未|非|不|
 # Other CSS colours and the executor's own shade names keep their original names.
 COLOR_ALIASES = dict(red="红色", blue="蓝色", green="绿色", black="黑色", white="白色",
                      pink="粉色", yellow="黄色", orange="橙色", purple="紫色", brown="棕色",
-                     grey="灰色", gray="灰色", gold="金色", silver="银色")
+                     grey="灰色", gray="灰色", navy="藏青色", gold="金色", silver="银色")
 GARMENT_ALIASES = {"gown": "礼裙", "dress": "礼裙", "trousers": "裤装", "pants": "裤装",
-                   "skirt": "半身裙", "shirt": "衬衫", "jacket": "夹克", "coat": "外套", "robe": "长袍"}
+                   "skirt": "半身裙", "shirt": "衬衫", "jacket": "夹克", "coat": "外套", "robe": "长袍", "suit": "西装"}
 ENGLISH_REQUIRED = re.compile(r"\b(?:must|has to|is required to|shall)\s+wear\b", re.I)
-GARMENT_PHRASE = re.compile(r"\s*(?:an?\s+|the\s+)?((?:[a-z-]+\s+){1,8}?)("
+MODIFIER = r"(?!(?:a|an|the|in|on|with|without|beside|holding|carrying|his|her|their|and|or)\b)[a-z-]+"
+GARMENT_PHRASE = re.compile(r"\s*(?:an?\s+|the\s+)?(?P<modifiers>(?:" + MODIFIER + r"\s+){1,8}?)(?P<garment>"
                             + "|".join(GARMENT_ALIASES) + r")\b", re.I)
+# Restrict factual clothing evidence to a worn item or a possessive garment action.
+# Other objects present in the shot (e.g. a suit on a chair) give no wardrobe instruction.
+NARRATIVE_OUTFIT = re.compile(
+    r"(?:\b(?:enter(?:s|ed)?|arrive[sd]?|appear(?:s|ed)?|walk(?:s|ed)?|sits?|stands?)\s+in"
+    r"|\b(?:adjust(?:s|ed)?|straighten(?:s|ed)?|button(?:s|ed)?|smooth(?:s|ed)?)\s+(?P<possessive>his|her|their)"
+    r"|(?:^|(?<=[.!?;。；]))\s*(?P<possessive_subject>his|her|their))"
+    + GARMENT_PHRASE.pattern, re.I)
 NEGATIVE_PHRASE = r"without|except|not|no|instead of"
 LIST_BOUNDARY = re.compile(r"\s*(,\s*(?:and\b|or\b)?|\b(?:and|or|with|over|under|" + NEGATIVE_PHRASE + r")\b)\s*", re.I)
 END_REQUIREMENT = re.compile(r"[.;!?。；\n]|\b(?:but|beside|"
@@ -697,6 +736,10 @@ def wardrobe_text(text):
 def source_color_pairs(text, entries):
     from PIL.ImageColor import colormap
     colors = set(colormap) | {entry["color"].casefold() for entry in entries.values()}
+    for match in NARRATIVE_OUTFIT.finditer(text):
+        for word in match["modifiers"].casefold().split():
+            if word in colors:
+                yield wardrobe_text(match["garment"]), wardrobe_text(word)
     for required in ENGLISH_REQUIRED.finditer(text):
         subject = re.split(r"[.;!?。；\n]", text[:required.start()])[-1]
         if OTHER_PERSON.search(subject):

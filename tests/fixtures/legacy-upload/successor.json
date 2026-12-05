@@ -1,0 +1,23 @@
+{
+  "environment": "prod",
+  "projectId": "project-example",
+  "runId": "run-example-new",
+  "status": "blocked",
+  "adminReviewRequired": true,
+  "originalRunId": "run-example-old",
+  "originalReviewId": "review-example-old",
+  "originalTargetItemId": "item-example-old",
+  "originalRecord": "C:\\example\\runs\\project-example\\auto\\run-example-old\\approval-block.json",
+  "originalCommand": "示例旧批次操作",
+  "reason": "示例旧批次的审批拒绝已转记。",
+  "administrativeReleaseObserved": false,
+  "scope": "旧六组的上传和主图设置仍被拒绝。同项目中涉及相同拒因的其他回传等待管理员明确范围。本地复核继续。",
+  "rejectedGroups": [{
+    "priorGroupNumber": 7,
+    "assetId": "asset-example-a",
+    "memberIds": ["asset-example-b", "asset-example-a"],
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }],
+  "registeredAt": "2026-01-01T10:00:00+08:00",
+  "userSupplementRequired": false
+}

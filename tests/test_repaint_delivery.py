@@ -51,8 +51,9 @@ class UploadTransportTests(unittest.TestCase):
 class LocalQueue(repaint_queue.Queue):
     """In-memory platform. Exercise Queue, its public CLI and its real disk journal."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, project="p", run="r"):
         self.runs_dir = directory
+        self.project, self.run = project, run
         self.item = {"assetId": "A", "type": "character", "inputUrl": "https://media.invalid/source",
                      "memberIds": ["A"], "done": False, "variantId": None, "currentVariantId": "v0"}
         self.info = {"assetId": "A", "type": "character", "linkGroupId": None, "linkGroupMembers": [],
@@ -69,17 +70,17 @@ class LocalQueue(repaint_queue.Queue):
             raise requests.Timeout()
         status = 2 if self.item["done"] else 3
         if method == "GET":
-            if path == "/projects/p":
-                return {"projectId": "p", "repaintStatus": status, "repaintTask": {
-                    "runId": "r", "status": status, "done": int(self.item["done"]),
+            if path == f"/projects/{self.project}":
+                return {"projectId": self.project, "repaintStatus": status, "repaintTask": {
+                    "runId": self.run, "status": status, "done": int(self.item["done"]),
                     "items": [copy.deepcopy(self.item)]}}
             if path == "/projects":
-                return {"items": [{"projectId": "p", "repaintStatus": status}]}
-            if path == "/projects/p/assets/A":
+                return {"items": [{"projectId": self.project, "repaintStatus": status}]}
+            if path == f"/projects/{self.project}/assets/A":
                 return copy.deepcopy(self.info)
-            if path == "/projects/p/assets":
+            if path == f"/projects/{self.project}/assets":
                 return {"items": [copy.deepcopy(self.info)]}
-        if method != "POST" or path != "/repaint/projects/p/runs/r/assets/A/candidates":
+        if method != "POST" or path != f"/repaint/projects/{self.project}/runs/{self.run}/assets/A/candidates":
             raise AssertionError((method, path))
         assert kwargs["data"] == PNG and kwargs["params"] == {"setAsPrimary": "true"}
         assert kwargs["content_type"] == "image/png"
@@ -104,7 +105,7 @@ class LocalQueue(repaint_queue.Queue):
             raise requests.Timeout()
         if action == "ack_then_disconnect":
             self.fail_next_read = True
-        return {"assetId": "A", "runId": "r", "done": True, "variantId": "v1"}
+        return {"assetId": "A", "runId": self.run, "done": True, "variantId": "v1"}
 
     @property
     def posts(self):
